@@ -396,6 +396,40 @@ struct OutlineRow {
     kids: bool,
     open: bool,
     can_hide: bool,
+    /// with a filter: this row has the text (not: it is there for a row
+    /// under it that has)
+    found: bool,
+}
+
+/// The object list shows its filter from this many objects on.
+const FILTER_FROM: usize = 10;
+
+/// Of all the rows (every node's, as if all were open), those that `has`
+/// says have the filter's text, and the rows each is under, in order.
+fn outline_matching(mut rows: Vec<OutlineRow>, has: &dyn Fn(&OutlineRow) -> Option<bool>) -> Vec<OutlineRow> {
+    let mut keep = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        rows[i].found = has(&rows[i]).unwrap_or(false);
+        if !rows[i].found {
+            continue;
+        }
+        keep[i] = true;
+        // the rows it is under: back up the list, each the nearest one a
+        // level less deep, within its object
+        let mut depth = rows[i].depth;
+        for j in (0..i).rev() {
+            if depth == 0 || rows[j].top != rows[i].top {
+                break;
+            }
+            if rows[j].depth < depth {
+                keep[j] = true;
+                depth = rows[j].depth;
+            }
+        }
+    }
+    let mut keep = keep.into_iter();
+    rows.retain(|_| keep.next().unwrap_or(false));
+    rows
 }
 
 /// What modifier `n` changes (its one child); none when it is not a modifier.
@@ -441,7 +475,7 @@ fn outline_rows(objects: &[Value], is_open: &dyn Fn(usize, &[usize]) -> bool) ->
         let hidden = n.get("disabled").and_then(Value::as_bool).unwrap_or(false);
         // (a list of them: a group's or a boolean's; an emitter has one object)
         let many = base.get("children").is_some();
-        out.push(OutlineRow { top, path: at.clone(), whole: Some(path), depth, name, ty, hidden, kids, open, can_hide });
+        out.push(OutlineRow { top, path: at.clone(), whole: Some(path), depth, name, ty, hidden, kids, open, can_hide, found: false });
         if !open {
             return;
         }
@@ -458,7 +492,7 @@ fn outline_rows(objects: &[Value], is_open: &dyn Fn(usize, &[usize]) -> bool) ->
             // (the outermost's name heads the rows)
             let (name, ty) = row_label(m.get("name").and_then(Value::as_str).filter(|_| k > 0), ty);
             let open = k > 0 && is_open(top, p);
-            out.push(OutlineRow { top, path: p.clone(), whole: None, depth: depth + mods.len() - k, name, ty, hidden, kids: k > 0, open, can_hide: false });
+            out.push(OutlineRow { top, path: p.clone(), whole: None, depth: depth + mods.len() - k, name, ty, hidden, kids: k > 0, open, can_hide: false, found: false });
             if !open {
                 break;
             }
@@ -628,18 +662,49 @@ impl App {
             reveal = true;
         }
         let is_open = |top: usize, path: &[usize]| ctx.data(|d| d.get_temp::<bool>(open_id(top, path))).unwrap_or(false);
-        let rows = outline_rows(self.doc.objects(), &is_open);
+        // with a filter: of every row there is (as if all were open), those
+        // with the text in their name, type or material, under their own
+        let needle = self.outline_filter.trim().to_lowercase();
+        let filtering = !needle.is_empty();
+        let rows = if filtering {
+            let objects = self.doc.objects();
+            outline_matching(outline_rows(objects, &|_, _| true), &|r| -> Option<bool> {
+                // (the node's own material, by its name in the scene's materials)
+                let node = r.path.iter().try_fold(objects.get(r.top)?, |n, &k| doc::child(n, k));
+                let material = node.and_then(|n| n.get("material")).and_then(Value::as_str).unwrap_or("");
+                Some([r.name.as_str(), r.ty.as_str(), material].iter().any(|t| t.to_lowercase().contains(&needle)))
+            })
+        } else {
+            outline_rows(self.doc.objects(), &is_open)
+        };
+        let found = if filtering { rows.iter().filter(|r| r.found).count() } else { 0 };
         let mut toggle: Option<(usize, Vec<usize>)> = None;
         let mut flip: Option<(usize, Vec<usize>, bool)> = None;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(format!("Objects ({})", self.doc.objects().len())).strong())
+            let count = if filtering { format!("Objects ({found} found)") } else { format!("Objects ({})", self.doc.objects().len()) };
+            ui.label(egui::RichText::new(count).strong())
                 .on_hover_text("Top-level objects, and inside them (▶ opens one) the members of groups, the parts of booleans and the modifiers of a shape, each modifier under what it modifies: click one to edit it, tick to show or hide it (a modifier goes with its shape).");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
                 style::note(ui, "CPU cost").on_hover_text("Each object's share of the last frame's CPU time (intersections, shadows, AO, normals); a group's members each have their own.");
             });
         });
+        // the filter: there when the list is long enough to look through
+        // (or has one set)
+        if self.doc.objects().len() >= FILTER_FROM || !self.outline_filter.is_empty() {
+            ui.horizontal(|ui| {
+                let clear_w = if self.outline_filter.is_empty() { 0.0 } else { 26.0 };
+                let field = egui::TextEdit::singleline(&mut self.outline_filter).hint_text("filter: name, type or material").desired_width(ui.available_width() - clear_w - 8.0);
+                let r = ui.add(field).on_hover_text("Show only the objects and parts with this in their name, type or material name, under the objects they belong to. Esc clears it.");
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.outline_filter.clear();
+                }
+                if !self.outline_filter.is_empty() && ui.small_button("✕").on_hover_text("Clear the filter: every object again.").clicked() {
+                    self.outline_filter.clear();
+                }
+            });
+        }
         let (bar_w, pct_w, arrow_w, indent) = (48.0, 42.0, 14.0, 14.0);
         let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
         let max_h = (ui.ctx().content_rect().height() * 0.38).clamp(150.0, 560.0);
@@ -657,8 +722,8 @@ impl App {
                     ui.add_space(indent * r.depth as f32);
                     // open / close (a node with parts or members)
                     let h = ui.spacing().interact_size.y;
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(arrow_w, h), if r.kids { egui::Sense::click() } else { egui::Sense::hover() });
-                    if r.kids {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(arrow_w, h), if r.kids && !filtering { egui::Sense::click() } else { egui::Sense::hover() });
+                    if r.kids && !filtering {
                         let col = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
                         ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, if r.open { "▼" } else { "▶" }, egui::FontId::proportional(10.0), col);
                         if resp.on_hover_text(if r.open { "Close: hide its parts and modifiers" } else { "Open: show its parts and modifiers" }).clicked() {
@@ -680,7 +745,8 @@ impl App {
                     let name_w = ui.available_width() - bar_w - pct_w - gap * 2.0;
                     let desc = schema::shape(if r.ty.is_empty() { &r.name } else { &r.ty }).map(|s| s.desc).unwrap_or("");
                     let here = Selection::Node { top: r.top, sub: r.path.clone() };
-                    let resp = style::list_row(ui, self.sel == here, &r.name, &r.ty, name_w, r.hidden);
+                    // (a row that is only there for what is under it: dim, as a hidden one)
+                    let resp = style::list_row(ui, self.sel == here, &r.name, &r.ty, name_w, r.hidden || (filtering && !r.found));
                     // the cost: an object's (its members' summed), a member's own,
                     // or, for a part of a shape (a modifier too), its share of
                     // the shape's
@@ -1476,6 +1542,36 @@ mod tests {
     /// The rows' (top, path, depth).
     fn layout(rows: &[OutlineRow]) -> Vec<(usize, Vec<usize>, usize)> {
         rows.iter().map(|r| (r.top, r.path.clone(), r.depth)).collect()
+    }
+
+    /// The object list's filter: the rows that have the text, whatever was
+    /// open, each under the rows it belongs to (which are marked as not
+    /// having it), and nothing of the objects without it.
+    #[test]
+    fn the_object_list_filters() {
+        let objects = vec![
+            json!({ "type": "sphere", "name": "ball" }),
+            json!({ "type": "union", "name": "lamp", "children": [
+                { "type": "box", "name": "shade" },
+                { "type": "twist", "child": { "type": "cylinder", "name": "stem" } }
+            ]}),
+            json!({ "type": "group", "name": "pair", "children": [{ "type": "box" }, { "type": "sphere", "name": "ball two" }] }),
+            json!({ "type": "box", "name": "crate" }),
+        ];
+        let all = || outline_rows(&objects, &|_, _| true);
+        let names = |text: &'static str| -> Vec<(String, bool)> {
+            outline_matching(all(), &|r| Some(r.name.contains(text) || r.ty.contains(text))).into_iter().map(|r| (r.name, r.found)).collect()
+        };
+        let row = |n: &str, found: bool| (n.to_string(), found);
+        // a name: the object, and the part of another under its group
+        assert_eq!(names("ball"), vec![row("ball", true), row("pair", false), row("ball two", true)]);
+        // a part two levels down: under its object; a modifier: under its shape
+        assert_eq!(names("stem"), vec![row("lamp", false), row("stem", true)]);
+        assert_eq!(names("twist"), vec![row("lamp", false), row("stem", false), row("twist", true)]);
+        // a type: every row of it, each under its own
+        assert_eq!(names("box"), vec![row("lamp", false), row("shade", true), row("pair", false), row("box", true), row("crate", true)]);
+        assert!(names("nothing").is_empty());
+        assert_eq!(names("").len(), all().len());
     }
 
     /// The object list's tree: every object; under an open one its parts

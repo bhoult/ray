@@ -580,6 +580,9 @@ pub struct App {
     /// the headlight's strength when L last turned it off
     headlight_was: f32,
     lib_filter: String,
+    /// the object list's filter: only the rows with this in their name,
+    /// type or material show (and the rows they are under)
+    outline_filter: String,
     lib_edit: Option<library::LibEdit>,
     previews: previews::Previews,
     render: RenderThread,
@@ -869,6 +872,7 @@ impl App {
             show_env: false,
             headlight_was: 1.0,
             lib_filter: String::new(),
+            outline_filter: std::env::var("RAY_TEST_FILTER").unwrap_or_default(),
             lib_edit: None,
             previews: previews::Previews::new(ctx.clone()),
             render: RenderThread::start(ctx.clone()),
