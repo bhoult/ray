@@ -18,6 +18,7 @@
 #   WHEEL=notches     the wheel turned over the middle of the view
 #   VIEWS=1           the view saved, the camera moved, the view gone back to
 #   AROUND=1          the camera sent once around (View > Go once around)
+#   FRAME=1           Frame (Period): the selection, or everything
 #   NUDGE=r,a,u[,1]   Ctrl + arrows: so many presses right, away and up
 #                     (negative: the other way; 1: with Shift)
 #   LOOK_FROM=+x      a click on that end of the axes (-x, +y, -y, +z, -z)

@@ -134,7 +134,7 @@ fn why_not(act: Act) -> &'static str {
     match act {
         Act::Undo => "Nothing to undo.",
         Act::Redo => "Nothing to redo.",
-        Act::Duplicate | Act::Delete | Act::Frame | Act::Copy | Act::Cut => "Select an object first.",
+        Act::Duplicate | Act::Delete | Act::Copy | Act::Cut => "Select an object first.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
         Act::Recover => "No unsaved edits were kept for this scene.",
         Act::RecordAround => "Not while recording, nor in game mode.",
@@ -3748,6 +3748,7 @@ impl App {
         match act {
             Act::Panels if !(self.show_scene || self.show_render || self.show_perf) => "Show panels".into(),
             Act::Pause if self.paused.is_some() => "Resume".into(),
+            Act::Frame if !matches!(self.sel, Selection::Node { .. }) => "Frame everything".into(),
             Act::Recover => match &self.recovery {
                 Some((_, when)) => format!("Recover unsaved edits ({})", recover::ago(*when)),
                 None => actions::get(act).name.into(),
@@ -3780,7 +3781,7 @@ impl App {
         match act {
             Act::Undo => self.doc.can_undo(),
             Act::Redo => self.doc.can_redo(),
-            Act::Duplicate | Act::Delete | Act::Frame | Act::Copy | Act::Cut => node,
+            Act::Duplicate | Act::Delete | Act::Copy | Act::Cut => node,
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
             Act::RecordAround => self.recorder.is_none() && self.game.is_none(),
@@ -3932,10 +3933,26 @@ impl App {
 
     /// Points the camera at the selected object from a distance that fits it.
     fn frame_selected(&mut self) {
-        let Selection::Node { top, .. } = self.sel else { return };
-        let objects = self.selected_objects().map_or(&[][..], |(a, b)| &self.scene.objects[a as usize..b as usize]);
-        let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == top).map(|v| v.aabb);
-        let Some(b) = objects.iter().map(|o| o.aabb).chain(clouds).reduce(|a, b| a.union(b)) else { return };
+        let b = match self.sel {
+            Selection::Node { top, .. } => {
+                let objects = self.selected_objects().map_or(&[][..], |(a, b)| &self.scene.objects[a as usize..b as usize]);
+                let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == top).map(|v| v.aabb);
+                objects.iter().map(|o| o.aabb).chain(clouds).reduce(|a, b| a.union(b))
+            }
+            // nothing selected: everything, the ground apart (a plane has
+            // no end, and a terrain or a sea would make the rest a dot),
+            // unless the ground is all there is
+            _ => {
+                let ground = |top: usize| matches!(self.doc.objects().get(top).and_then(|n| n.get("type")).and_then(serde_json::Value::as_str), Some("plane" | "terrain" | "water"));
+                let all = |with_ground: bool| {
+                    let objects = self.scene.objects.iter().filter(|o| with_ground || !ground(o.doc_index)).map(|o| o.aabb);
+                    let clouds = self.scene.volumes.iter().map(|v| v.aabb);
+                    objects.chain(clouds).filter(|b| b.is_finite()).reduce(|a, b| a.union(b))
+                };
+                all(false).or_else(|| all(true))
+            }
+        };
+        let Some(b) = b else { return };
         if !b.is_finite() {
             return;
         }
@@ -4961,6 +4978,14 @@ impl eframe::App for App {
                 eprintln!("test: nudge: the object is at {:?}, unsaved edits {}", self.position_of(top).to_array(), self.doc.dirty);
             }
             let _ = n;
+        }
+        // RAY_TEST_FRAME=1: Frame (Period) at frame 20, on the selection or
+        // with none on everything; how far the camera then is from the
+        // origin and which way it looks (tests)
+        if self.frames == 20 && std::env::var_os("RAY_TEST_FRAME").is_some() {
+            self.run_act(Act::Frame);
+            let e = self.cam.exact();
+            eprintln!("test: frame: the camera is at ({:.3}, {:.3}, {:.3}), {:.3} m from the origin", e[0], e[1], e[2], (e[0] * e[0] + e[1] * e[1] + e[2] * e[2]).sqrt());
         }
         // RAY_TEST_AROUND=1: View > Go once around at frame 20; a second
         // later, how far the camera is from the point it goes round and how

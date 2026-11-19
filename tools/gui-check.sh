@@ -154,6 +154,20 @@ prefs "$tmp/nudge-fine"
 run nudge-fine "$tmp/turn-box.json" 30 RAY_TEST_CONFIG="$tmp/nudge-fine" RAY_TEST_SELECT=1 RAY_TEST_NUDGE=-1,0,-2,1
 if grep -q "test: nudge: the object is at \[0.2, 0.5, -0.3\], unsaved edits true" "$tmp/nudge.log" && grep -q "test: nudge: the object is at \[-0.01, 0.38, 0.0\], unsaved edits true" "$tmp/nudge-fine.log"; then pass "Ctrl + arrows nudge the selection (10 cm; with Shift 1 cm)"; else fail "nudging: $(grep 'test: nudge' "$tmp/nudge.log" "$tmp/nudge-fine.log" | cut -c1-140 | tr '\n' ' ')"; fi
 
+# Frame (Period) with nothing selected fits everything but the ground: from
+# 30 m off, two objects 4 m apart on a plane without end are framed from
+# about 6 m; with one selected, that one from nearer
+printf '{ "camera": { "position": [9, 6, 30], "look_at": [0, 1, 0] }, "objects": [{ "type": "plane", "locked": true }, { "type": "sphere", "radius": 0.5, "position": [-2, 0.5, 0] }, { "type": "box", "size": [1, 1, 1], "position": [2, 0.5, 0] }] }\n' > "$tmp/frame.json"
+prefs "$tmp/frame-all"
+run frame-all "$tmp/frame.json" 30 RAY_TEST_CONFIG="$tmp/frame-all" RAY_TEST_FRAME=1
+prefs "$tmp/frame-one"
+run frame-one "$tmp/frame.json" 30 RAY_TEST_CONFIG="$tmp/frame-one" RAY_TEST_FRAME=1 RAY_TEST_SELECT=1
+far() { grep -o "test: frame: the camera is at .*, [0-9.]* m from the origin" "$tmp/$1.log" | grep -o "[0-9.]* m from" | grep -o "[0-9.]*"; }
+if python3 -c "
+import sys
+everything, one = float(sys.argv[1]), float(sys.argv[2])
+sys.exit(0 if 4.5 < everything < 8 and 1.5 < one < 3.5 else 1)" "$(far frame-all)" "$(far frame-one)" 2> /dev/null; then pass "Frame fits everything with nothing selected ($(far frame-all) m off; the selected one alone from $(far frame-one) m)"; else fail "Frame: everything from $(far frame-all) m, the selection from $(far frame-one) m"; fi
+
 # the axes in the view's corner: a click on an end looks from that side, the
 # camera gone round the point in the middle of the view, as far from it
 prefs "$tmp/axes"
