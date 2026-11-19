@@ -146,6 +146,12 @@ The GPU's first chunk is taken from the pool before its thread starts: the threa
 
 What is left: the band is the unit, and for the CPU one band can be 6% of a pass (island), so the two cannot end closer together than that; and nothing says which bands the GPU is slow at, since its time comes back as one number a chunk.
 
+Measured and ruled out, so that it need not be tried again:
+
+- **Waiting for the GPU by polling instead of sleeping.** A dispatch of showcase at 96 x 64 takes 1.4 ms and one at 640 x 360 4.8 ms, far more than their pixels' share of a 1920 x 1080 frame's 26 ms. It is not the wake-up: looking again and again (`PollType::Poll` in a loop) instead of waiting to be told gave 1.35 against 1.40 ms and 4.77 against 4.82. Submitting takes 0.04 to 0.13 ms. A small frame's time is its slowest pixels': the dispatch ends when they do, however few the rest are (the same reason chunks cost, above).
+- **A still view's images to the window no more often than a display shows them.** Light scenes' passes take 5 ms, and each was an image and a frame of the window; held to one every 16 ms, a still view gathered its 1024 samples in 5.7 s instead of 5.7 to 6.1 s. (A steady recording's frames are another matter: the window redrawing at its frame rate between them cost 13-21%, and no longer does.)
+- **Smaller units of work for the CPU everywhere.** Its threads take a tile's jobs at a time from a cheap band and single jobs only from a costly one; single jobs from every band cost a scene of cheap rows a fifth more (landscape, CPU alone: 35.8 → 43.0 ms), in the lock.
+
 ## The ray-tracing hardware and CUDA
 
 Neither is planned. What each would give, and the route that doesn't need CUDA:
