@@ -57,15 +57,57 @@ pub struct Upload {
     /// per object, where its anchor table's header word is in `scene` (0:
     /// none); each frame writes the header (1: a table now) and the table
     pub tables: Vec<u32>,
-    /// the terrain maps `terrain` holds, in order; and whether they are the
-    /// ones the GPU already has (then `terrain` is left empty: its buffer
-    /// stays, and a scene that moves above a big terrain does not upload it
-    /// again every frame)
+    /// the terrain maps the terrain buffer holds, in order; and whether the
+    /// buffer the GPU has stays (then `terrain` is left empty, and a scene
+    /// that moves above a big terrain does not upload it again every
+    /// frame): its maps are these, and its flame grids are these too or
+    /// have room in it (`grid_writes`)
     pub terrains: Vec<Arc<crate::scene::terrain::Terrain>>,
     pub terrain_same: bool,
-    /// the flame grids `terrain` holds after the maps, in order (uploaded
-    /// again only with the maps)
-    pub grids: Vec<Arc<crate::scene::flame::FlameGrid>>,
+    /// the flame grids the buffer holds after the maps, each with the word
+    /// it begins at
+    pub grids: Vec<(Arc<crate::scene::flame::FlameGrid>, u32)>,
+    /// with the buffer staying: which of `grids` are not in it yet, to be
+    /// written at their places. A flame that changes goes up alone, into
+    /// the room the one before it left or the room after the last
+    /// (flames.json's five grids are 60 MB: built and uploaded again whole
+    /// they took 45 ms of every step of a slider)
+    pub grid_writes: Vec<usize>,
+    /// with the buffer made anew: the words to make it, `terrain`'s and,
+    /// with flames, room after them for one that changes
+    pub terrain_room: usize,
+}
+
+/// Where each of `grids` goes in a terrain buffer of `room` words whose
+/// maps end at word `from` and which holds `held`: one it holds stays where
+/// it is, another goes into the first gap between those (or after them)
+/// that takes it. None: one of them has no room (the buffer is made anew).
+fn place_grids(grids: &[Arc<crate::scene::flame::FlameGrid>], held: &[(Arc<crate::scene::flame::FlameGrid>, u32)], from: usize, room: usize) -> Option<Vec<u32>> {
+    let at_held = |g: &Arc<crate::scene::flame::FlameGrid>| held.iter().find(|h| Arc::ptr_eq(&h.0, g)).map(|h| h.1 as usize);
+    // (first, last + 1) of what is taken: the grids that stay
+    let mut taken: Vec<(usize, usize)> = grids.iter().filter_map(|g| at_held(g).map(|a| (a, a + g.data.len()))).collect();
+    let mut out = Vec::with_capacity(grids.len());
+    for g in grids {
+        if let Some(a) = at_held(g) {
+            out.push(a as u32);
+            continue;
+        }
+        taken.sort_unstable();
+        let n = g.data.len();
+        let mut at = from;
+        for &(a, end) in &taken {
+            if a >= at + n {
+                break;
+            }
+            at = at.max(end);
+        }
+        if at + n > room {
+            return None;
+        }
+        taken.push((at, at + n));
+        out.push(at as u32);
+    }
+    Some(out)
 }
 
 /// The NURBS surfaces in a scene buffer's second part: each once, however
@@ -488,12 +530,14 @@ fn put_surface(s: &mut Vec<u32>, surf: &crate::scene::nurbs::Nurbs) -> (u32, u32
 }
 
 /// The upload for `scene`; `held` are the terrain maps the GPU has already
-/// (Upload::terrain_same), `held_surfaces` the surfaces in its scene buffer
-/// (Upload::surface_words).
+/// and `held_grids` the flame grids after them, in a terrain buffer of
+/// `room` words (0: it has none) (Upload::terrain_same), `held_surfaces`
+/// the surfaces in its scene buffer (Upload::surface_words).
 pub fn build(
     scene: &Scene,
     held: &[Arc<crate::scene::terrain::Terrain>],
-    held_grids: &[Arc<crate::scene::flame::FlameGrid>],
+    held_grids: &[(Arc<crate::scene::flame::FlameGrid>, u32)],
+    room: usize,
     held_surfaces: Option<&Surfaces>,
 ) -> Upload {
     // ---- programs: one function per distinct structure
@@ -664,9 +708,12 @@ pub fn build(
     fn same<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
     }
-    // (none now and none held is the same too: the GPU's one-word buffer
-    // stays, and its bind group with it)
-    let terrain_same = same(&terrains, held) && same(&grids, held_grids);
+    // the buffer the GPU has stays when its maps are these and the grids
+    // are in it or have room in it. (None now and none held is the same
+    // too: the GPU's one-word buffer stays, and its bind group with it)
+    let maps_len: usize = terrains.iter().map(|tr| tr.h.len() + tr.nrm.len() + tr.ao.len()).sum();
+    let placed = if room > 0 && same(&terrains, held) { place_grids(&grids, held_grids, maps_len, room) } else { None };
+    let terrain_same = placed.is_some();
     let mut t: Vec<u32> = Vec::new();
     let mut len = 0usize;
     let mut put = |t: &mut Vec<u32>, words: &mut dyn Iterator<Item = u32>, n: usize| {
@@ -708,13 +755,23 @@ pub fn build(
         put3(&mut s, at + 24, tr.snow, 0);
         put3(&mut s, at + 28, tr.sand, 0);
     }
-    let mut grid_at = Vec::new();
-    for g in &grids {
-        grid_at.push(put(&mut t, &mut g.data.iter().map(|&w| w as u32), g.data.len()));
-    }
+    // the grids: where the buffer that stays has them or has room for them
+    // (those not in it yet to be written there), else one after another
+    // behind the maps in a buffer made anew
+    let (grid_at, grid_writes): (Vec<u32>, Vec<usize>) = match placed {
+        Some(at) => (at, (0..grids.len()).filter(|&k| !held_grids.iter().any(|h| Arc::ptr_eq(&h.0, &grids[k]))).collect()),
+        None => (grids.iter().map(|g| put(&mut t, &mut g.data.iter().map(|&w| w as u32), g.data.len())).collect(), Vec::new()),
+    };
+    // (room for a flame that changes: its draft is an eighth of it and
+    // goes where there is any room; drawn anew in full it is about the size
+    // it was, and goes where the one before it was if it is no larger, else
+    // after the others: room there for the largest and a quarter more)
+    let (all, largest) = grids.iter().fold((0, 0), |(all, most), g| (all + g.data.len(), most.max(g.data.len())));
+    let terrain_room = t.len() + (all / 4).max(largest + largest / 4);
     if t.is_empty() {
         t.push(0);
     }
+    let grids: Vec<(Arc<crate::scene::flame::FlameGrid>, u32)> = grids.into_iter().zip(grid_at.iter().copied()).collect();
     // the objects, now that the programs' numbers can be placed
     let mut tables = vec![0u32; scene.objects.len()];
     for (i, o) in scene.objects.iter().enumerate() {
@@ -793,7 +850,7 @@ pub fn build(
         if let Some(fl) = &v.flame {
             // a flame (lib.wgsl fl_*): its grid in T, and how it glows
             let g = &fl.grid;
-            let k = grids.iter().position(|x| Arc::ptr_eq(x, g)).unwrap_or(0);
+            let k = grids.iter().position(|x| Arc::ptr_eq(&x.0, g)).unwrap_or(0);
             put3(&mut s, at, v.aabb.min, f(v.sigma));
             put3(&mut s, at + 4, v.aabb.max, 0);
             put3(&mut s, at + 8, v.pos, f(v.scale));
@@ -836,7 +893,7 @@ pub fn build(
     for i in fix {
         s[i] += at as u32;
     }
-    Upload { generated, scene: s, surfaces: Surfaces { list, offsets, at, len }, surface_words, terrain: t, layout: lay, tables, terrains, terrain_same, grids }
+    Upload { generated, scene: s, surfaces: Surfaces { list, offsets, at, len }, surface_words, terrain: t, layout: lay, tables, terrains, terrain_same, grids, grid_writes, terrain_room }
 }
 
 /// A matrix as three vec4 rows, `w` carrying the translation.
@@ -854,7 +911,7 @@ mod tests {
     fn upload(objects: serde_json::Value) -> Upload {
         let sc = Scene::from_value(&serde_json::json!({ "objects": objects }), &mut TerrainCache::default()).unwrap();
         assert!(sc.problems.is_empty(), "{:?}", sc.problems);
-        build(&sc, &[], &[], None)
+        build(&sc, &[], &[], 0, None)
     }
 
     fn functions(u: &Upload) -> usize {
@@ -891,8 +948,8 @@ mod tests {
         let mut scene = |objects: serde_json::Value| Scene::from_value(&serde_json::json!({ "objects": objects }), &mut cache).unwrap();
         // where object `i`'s surface is (a NURBS object's words 20 to 22)
         let surface_of = |u: &Upload, i: usize| u.scene[i * OBJ + 20..i * OBJ + 23].to_vec();
-        let one = build(&scene(serde_json::json!([ball(0.0)])), &[], &[], None);
-        let first = build(&scene(serde_json::json!([ball(0.0), ball(2.0), ball(4.0), cut(0.0)])), &[], &[], None);
+        let one = build(&scene(serde_json::json!([ball(0.0)])), &[], &[], 0, None);
+        let first = build(&scene(serde_json::json!([ball(0.0), ball(2.0), ball(4.0), cut(0.0)])), &[], &[], 0, None);
         let part = first.surface_words.as_ref().expect("the surfaces go up with the first upload");
         // (the three balls are one surface; the boolean's ball is the same
         // one again, with its distance grid)
@@ -903,24 +960,87 @@ mod tests {
         assert_eq!(surface_of(&first, 0), surface_of(&first, 2));
         assert!(first.surfaces.at >= first.scene.len() && surface_of(&first, 0)[0] as usize >= first.surfaces.at, "the surfaces come after the first part");
         // an object moved: the surfaces as they are, where they are
-        let moved = build(&scene(serde_json::json!([ball(0.0), ball(2.5), ball(4.0), cut(0.0)])), &[], &[], Some(&first.surfaces));
+        let moved = build(&scene(serde_json::json!([ball(0.0), ball(2.5), ball(4.0), cut(0.0)])), &[], &[], 0, Some(&first.surfaces));
         assert!(moved.surface_words.is_none(), "an edit that leaves the surfaces be does not upload them");
         assert_eq!((moved.surfaces.at, moved.surfaces.len), (first.surfaces.at, first.surfaces.len));
         assert_eq!(surface_of(&moved, 1), surface_of(&first, 1));
         assert_ne!(moved.scene, first.scene, "the first part has the object's new place");
         // objects added until the first part outgrows its room: the surfaces move on
         let many: Vec<_> = (0..200).map(|k| serde_json::json!({ "type": "sphere", "position": [k as f32, 0, 9] })).chain([ball(0.0), cut(0.0)]).collect();
-        let grown = build(&scene(serde_json::json!(many)), &[], &[], Some(&moved.surfaces));
+        let grown = build(&scene(serde_json::json!(many)), &[], &[], 0, Some(&moved.surfaces));
         assert!(grown.scene.len() > moved.surfaces.at, "(the test's scene must outgrow the room)");
         assert!(grown.surface_words.is_some() && grown.surfaces.at >= grown.scene.len(), "outgrown, the surfaces go up again further on");
         // another surface: its words go up
-        let other = build(&scene(serde_json::json!([ball(0.0), { "type": "revolve" }])), &[], &[], Some(&first.surfaces));
+        let other = build(&scene(serde_json::json!([ball(0.0), { "type": "revolve" }])), &[], &[], 0, Some(&first.surfaces));
         assert!(other.surface_words.is_some() && other.surfaces.list.len() == 2);
         // none at all: a first part alone, written in place while it fits
-        let plain = build(&scene(serde_json::json!([{ "type": "box" }])), &[], &[], None);
+        let plain = build(&scene(serde_json::json!([{ "type": "box" }])), &[], &[], 0, None);
         assert!(plain.surfaces.len == 0 && plain.surface_words.as_ref().is_some_and(Vec::is_empty));
-        let again = build(&scene(serde_json::json!([{ "type": "box", "position": [1, 0, 0] }])), &[], &[], Some(&plain.surfaces));
+        let again = build(&scene(serde_json::json!([{ "type": "box", "position": [1, 0, 0] }])), &[], &[], 0, Some(&plain.surfaces));
         assert!(again.surface_words.is_none() && again.surfaces.at == plain.surfaces.at);
+    }
+
+    /// A flame that changes goes into the terrain buffer alone: the maps
+    /// and the other flames' grids stay where they are, and its grid is
+    /// written into the room the buffer has (after the grids, or where the
+    /// one before it was). No room for it: the buffer is made anew.
+    #[test]
+    fn a_changed_flame_goes_up_alone() {
+        let flame = |x: f32, gamma: f32, resolution: u32| serde_json::json!({ "type": "flame", "preset": "seahorse", "points": 0.3, "resolution": resolution, "gamma": gamma, "position": [x, 2, 0] });
+        let ground = serde_json::json!({ "type": "terrain", "size": 40, "resolution": 32, "height": 1, "base": 0 });
+        let mut cache = TerrainCache::default();
+        let mut scene = |objects: serde_json::Value| {
+            let sc = Scene::from_value(&serde_json::json!({ "objects": objects }), &mut cache).unwrap();
+            assert!(sc.problems.is_empty(), "{:?}", sc.problems);
+            sc
+        };
+        // (the regions the grids take: none over another, all after the maps and within the room)
+        let regions = |u: &Upload, maps: usize, room: usize| {
+            let mut r: Vec<(usize, usize)> = u.grids.iter().map(|(g, at)| (*at as usize, *at as usize + g.data.len())).collect();
+            r.sort_unstable();
+            assert!(r.first().is_none_or(|f| f.0 >= maps) && r.last().is_none_or(|l| l.1 <= room), "{r:?} in {maps}..{room}");
+            assert!(r.windows(2).all(|w| w[0].1 <= w[1].0), "grids over one another: {r:?}");
+        };
+        let first = build(&scene(serde_json::json!([ground, flame(-2.0, 2.0, 32), flame(2.0, 2.0, 40)])), &[], &[], 0, None);
+        assert!(!first.terrain_same && first.grid_writes.is_empty() && first.grids.len() == 2);
+        let maps = first.grids[0].1 as usize;
+        assert!(maps > 0 && first.terrain.len() == first.grids[1].1 as usize + first.grids[1].0.data.len(), "the maps, then the grids one after another");
+        let room = first.terrain_room;
+        assert!(room > first.terrain.len(), "room after them for a flame that changes");
+        regions(&first, maps, room);
+        // a flame moved: nothing goes up
+        let moved = build(&scene(serde_json::json!([ground, flame(-2.5, 2.0, 32), flame(2.0, 2.0, 40)])), &first.terrains, &first.grids, room, None);
+        assert!(moved.terrain_same && moved.grid_writes.is_empty() && moved.terrain.len() <= 1);
+        assert!(moved.grids.iter().zip(&first.grids).all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1));
+        // the first flame changed: it alone, the other where it was
+        let changed = build(&scene(serde_json::json!([ground, flame(-2.0, 2.6, 32), flame(2.0, 2.0, 40)])), &moved.terrains, &moved.grids, room, None);
+        assert!(changed.terrain_same && changed.grid_writes == [0] && changed.terrain.len() <= 1, "writes {:?}", changed.grid_writes);
+        assert!(!Arc::ptr_eq(&changed.grids[0].0, &first.grids[0].0) && Arc::ptr_eq(&changed.grids[1].0, &first.grids[1].0) && changed.grids[1].1 == first.grids[1].1);
+        regions(&changed, maps, room);
+        // and where it begins is in the scene's words (a flame's header:
+        // its 31st word, lib.wgsl fl_*)
+        let header = changed.layout.off_volumes as usize;
+        assert_eq!(changed.scene[header + 31], changed.grids[0].1);
+        assert_eq!(changed.scene[header + VOL + 31], changed.grids[1].1);
+        // changed again and again: each goes where there is room (the place
+        // of the one before it is free again)
+        let mut last = changed;
+        for k in 0..6 {
+            let next = build(&scene(serde_json::json!([ground, flame(-2.0, 3.0 + k as f32 * 0.1, 32), flame(2.0, 2.0, 40)])), &last.terrains, &last.grids, room, None);
+            assert!(next.terrain_same && next.grid_writes == [0], "change {k}");
+            regions(&next, maps, room);
+            last = next;
+        }
+        // one too large for any room there is: the buffer anew, with room again
+        let large = build(&scene(serde_json::json!([ground, flame(-2.0, 2.0, 96), flame(2.0, 2.0, 40)])), &last.terrains, &last.grids, room, None);
+        assert!(!large.terrain_same && large.grid_writes.is_empty() && large.terrain.len() > room && large.terrain_room > large.terrain.len());
+        regions(&large, maps, large.terrain_room);
+        // another ground: anew too
+        let other = build(&scene(serde_json::json!([{ "type": "terrain", "size": 40, "resolution": 32, "height": 2, "base": 0 }, flame(2.0, 2.0, 40)])), &large.terrains, &large.grids, large.terrain_room, None);
+        assert!(!other.terrain_same && other.terrain.len() > 1);
+        // no flames and no ground, with none held: the one-word buffer stays
+        let plain = build(&scene(serde_json::json!([{ "type": "box" }])), &[], &[], 4, None);
+        assert!(plain.terrain_same && plain.grids.is_empty());
     }
 
     /// The NURBS code is compiled in when a surface is only inside a

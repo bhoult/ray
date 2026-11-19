@@ -117,8 +117,13 @@ pub struct Gpu {
     pub tables: Vec<u32>,
     /// the terrain maps in the terrain buffer (codegen::Upload::terrain_same)
     terrains: Vec<std::sync::Arc<crate::scene::terrain::Terrain>>,
-    /// and the flame grids after them
-    grids: Vec<std::sync::Arc<crate::scene::flame::FlameGrid>>,
+    /// and the flame grids after them, each with the word it begins at;
+    /// and how many words the buffer is (0: none yet)
+    grids: Vec<(std::sync::Arc<crate::scene::flame::FlameGrid>, u32)>,
+    terrain_room: usize,
+    /// how many times the terrain buffer was made, and how many flame
+    /// grids were written into one that stayed
+    pub terrain_uploads: (u32, u32),
     /// the NURBS surfaces in the scene buffer's second part, and where (an
     /// edit that leaves them be writes only the first part)
     surfaces: Option<codegen::Surfaces>,
@@ -190,6 +195,8 @@ impl Gpu {
             generated: String::new(),
             scene_buf: None,
             terrain_buf: None,
+            terrain_room: 0,
+            terrain_uploads: (0, 0),
             bands_buf: None,
             out_buf: None,
             sum_buf: None,
@@ -231,17 +238,6 @@ impl Gpu {
         Ok(Gpu::new(device, queue, name))
     }
 
-    fn buffer(&self, label: &str, words: &[u32], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-        let b = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size: (words.len().max(4) * 4) as u64,
-            usage: usage | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&b, 0, bytemuck_words(words));
-        b
-    }
-
     /// Uploads `scene` if it changed, and builds the kernels its program
     /// structures and `spec` need. False when the GPU cannot render it (see
     /// `error`), or not yet: its shader is still being built (`compiling`).
@@ -254,7 +250,7 @@ impl Gpu {
             return self.kernel(spec).is_some() && self.scene_buf.is_some() && self.error.is_none();
         }
         self.scene_id = scene_id;
-        let up = codegen::build(scene, &self.terrains, &self.grids, self.surfaces.as_ref());
+        let up = codegen::build(scene, &self.terrains, &self.grids, self.terrain_room, self.surfaces.as_ref());
         let max = self.device.limits().max_storage_buffer_binding_size as usize;
         let words = up.surfaces.end();
         if up.terrain.len() * 4 > max || words * 4 > max {
@@ -295,12 +291,30 @@ impl Gpu {
             }
         }
         self.surfaces = Some(up.surfaces);
-        if !up.terrain_same || self.terrain_buf.is_none() {
-            self.terrain_buf = Some(self.buffer("ray terrain", &up.terrain, storage));
-            self.terrains = up.terrains.clone();
-            self.grids = up.grids.clone();
-            self.bind = None;
+        match &self.terrain_buf {
+            // the buffer stays: a flame's grid that is not in it yet is
+            // written at its place
+            Some(buf) if up.terrain_same => {
+                for &k in &up.grid_writes {
+                    let (grid, at) = &up.grids[k];
+                    self.queue.write_buffer(buf, *at as u64 * 4, bytemuck_ints(&grid.data));
+                    self.terrain_uploads.1 += 1;
+                }
+            }
+            // made anew: its words, and with flames room after them (as far
+            // as one buffer may be)
+            _ => {
+                let room = up.terrain_room.min(max / 4).max(up.terrain.len()).max(4);
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ray terrain"), size: (room * 4) as u64, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                self.queue.write_buffer(&buf, 0, bytemuck_words(&up.terrain));
+                self.terrain_buf = Some(buf);
+                self.terrain_room = room;
+                self.terrain_uploads.0 += 1;
+                self.bind = None;
+            }
         }
+        self.terrains = up.terrains.clone();
+        self.grids = up.grids.clone();
         self.layout_info = up.layout;
         self.tables = up.tables.clone();
         self.kernel(spec).is_some() && self.error.is_none()
@@ -595,6 +609,11 @@ impl Gpu {
         staging.unmap();
         Some(r)
     }
+}
+
+fn bytemuck_ints(w: &[i32]) -> &[u8] {
+    // SAFETY: i32 has no padding and any alignment of u8 is fine
+    unsafe { std::slice::from_raw_parts(w.as_ptr() as *const u8, std::mem::size_of_val(w)) }
 }
 
 fn bytemuck_words(w: &[u32]) -> &[u8] {

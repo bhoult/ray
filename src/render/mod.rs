@@ -1966,6 +1966,58 @@ mod tests {
         }
     }
 
+    /// A flame that changes goes to the GPU alone, into the terrain buffer
+    /// it has (the ground and the other flame staying where they are): what
+    /// it then draws is what a GPU handed the scene whole draws. Changed to
+    /// another flame, to a draft and back to the flame in full, each
+    /// written into the buffer that stays; then to one too large for the
+    /// room it has, which makes the buffer anew.
+    #[test]
+    fn a_changed_flame_draws_what_a_fresh_upload_does() {
+        let Ok(kept) = Gpu::headless() else {
+            eprintln!("no GPU: uploads are not compared");
+            return;
+        };
+        let flame = |x: f32, gamma: f32, resolution: u32| serde_json::json!({ "type": "flame", "preset": "seahorse", "points": 0.5, "resolution": resolution, "gamma": gamma, "position": [x, 2.4, 0], "size": 2.5 });
+        let objects = |gamma: f32, resolution: u32| {
+            serde_json::json!({ "environment": { "preset": "golden" }, "objects": [
+                { "type": "terrain", "size": 60, "resolution": 64, "height": 2, "base": 0 },
+                flame(-1.6, gamma, resolution),
+                // (another flame than the first ever is: two alike would
+                // share one grid)
+                flame(1.6, 2.3, 40)
+            ]})
+        };
+        let mut cache = TerrainCache::default();
+        let cam = Camera::new(Vec3::new(0.0, 3.0, 6.0), 0.0, -0.1, 55.0);
+        let still = Waves::default();
+        let s = Settings { device: Device::Gpu, ..Settings::default() };
+        let mut kept = Renderer { gpu: Some(kept), ..Renderer::new() };
+        let image = |r: &mut Renderer, sc: &Scene, id: u64| {
+            for _ in 0..2 {
+                r.render(sc, &cam, &s, 96, 54, id, &View::default(), &still);
+            }
+            assert!(r.stats.gpu_share > 0.99, "the GPU should draw it all");
+            r.frame.as_ref().unwrap().rgba()
+        };
+        let mut last = Vec::new();
+        // (gamma, resolution, as a draft; and how many times the buffer has
+        // been made and grids written into it after each)
+        for (id, (gamma, resolution, draft, uploads)) in [(2.0, 40, false, (1, 0)), (2.6, 40, false, (1, 1)), (3.0, 40, true, (1, 2)), (3.0, 40, false, (1, 3)), (2.0, 96, false, (2, 3)), (2.0, 40, false, (2, 4))].into_iter().enumerate() {
+            let v = objects(gamma, resolution);
+            let sc = if draft { Scene::from_value_draft(&v, &mut cache) } else { Scene::from_value(&v, &mut cache) }.unwrap();
+            assert!(sc.problems.is_empty() && sc.drafts == draft as u32, "{:?}", sc.problems);
+            let a = image(&mut kept, &sc, id as u64 + 1);
+            assert_eq!(kept.gpu.as_ref().unwrap().terrain_uploads, uploads, "edit {id}: the buffer made and the grids written");
+            // (a renderer whose GPU has seen nothing of the scene's)
+            let mut fresh = Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+            let b = image(&mut fresh, &sc, 100);
+            assert!(a == b, "edit {id}: drawn through the kept buffer it differs from a fresh upload");
+            assert!(id == 0 || a != last, "edit {id} changed nothing in the picture");
+            last = a;
+        }
+    }
+
     /// The GPU draws what the CPU does: small scenes of every kind of thing
     /// the renderers handle differently, on both, compared as
     /// tools/parity.sh does (more than 1% of the pixels visibly different
