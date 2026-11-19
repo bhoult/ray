@@ -72,7 +72,7 @@ dbus-run-session -- bash -c '
   shell=$!
   for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$3" ] && break; sleep 0.1; done
   status=0
-  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" "$0" 2>&1 | grep -E "^test|panicked|^ray:|error" || status=$?
+  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" "$0" 2>&1 | grep -E "^test|^pass:|panicked|^ray:|error" || status=$?
   kill "$shell" 2>/dev/null || true
   wait "$shell" 2>/dev/null || true
   exit 0

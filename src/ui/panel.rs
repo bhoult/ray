@@ -154,6 +154,13 @@ impl App {
                 });
                 let tip = if held { "The largest fraction of the resolution used while moving (the frame rate above picks a smaller one when it has to): 0.5 renders a quarter of the pixels at most." } else { "Fraction of the resolution used while moving: 0.5 renders a quarter of the pixels." };
                 style::slider_if(ui, s.fast_motion, "moving resolution", tip, &mut s.motion_scale, 0.25..=1.0, false);
+                style::check_if(
+                    ui,
+                    s.mode == Mode::PathTrace,
+                    "moving: direct light",
+                    "While the view or the scene changes, a path-traced view is drawn with direct light only: a single path-traced sample a pixel is all speckle, direct light is clean and quicker. It is path traced again as soon as everything stops (Z holds a scene still that never does). Off: path traced while moving too. (Path-traced mode only.)",
+                    &mut s.motion_direct,
+                );
             });
         });
 

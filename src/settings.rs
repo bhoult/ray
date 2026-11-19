@@ -167,6 +167,10 @@ pub struct Settings {
     /// drawing at as small a fraction of the resolution as that takes
     /// (ui/motion.rs)
     pub motion_fps: MotionRate,
+    /// while the view or the scene changes, a path-traced view is drawn
+    /// with direct light: one path-traced sample a pixel is all speckle,
+    /// direct light is clean (and cheaper). Path traced again when it stops
+    pub motion_direct: bool,
     /// water waves move (the picture never settles while there is water)
     pub animate_water: bool,
     // ---- post: no accumulation restart
@@ -241,6 +245,7 @@ impl Default for Settings {
             fast_motion: true,
             motion_scale: 1.0,
             motion_fps: MotionRate::Display,
+            motion_direct: true,
             animate_water: false,
             exposure: 1.0,
             bloom: true,
@@ -285,6 +290,7 @@ impl Settings {
             fast_motion: true,
             motion_scale: 1.0,
             motion_fps: MotionRate::Display,
+            motion_direct: true,
             device: Device::Both,
             ..*self
         }
@@ -320,5 +326,18 @@ mod tests {
         // it does not change the traced image
         let a = Settings { motion_fps: MotionRate::Fps(30), ..Settings::default() };
         assert_eq!(a.trace_key(), Settings::default().trace_key());
+    }
+
+    /// Direct light for a path-traced view in motion: on unless the scene
+    /// says otherwise, read from and written to a scene, and not a setting
+    /// of the still image (changing it does not start the image anew).
+    #[test]
+    fn moving_in_direct_light_is_a_setting_of_motion() {
+        assert!(Settings::default().motion_direct);
+        assert!(Settings::from_json(&serde_json::json!({ "mode": "path_trace" })).unwrap().motion_direct);
+        let off = Settings::from_json(&serde_json::json!({ "motion_direct": false })).unwrap();
+        assert!(!off.motion_direct);
+        assert_eq!(serde_json::to_value(off).unwrap()["motion_direct"], serde_json::json!(false));
+        assert_eq!(off.trace_key(), Settings::default().trace_key());
     }
 }

@@ -7,7 +7,7 @@
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
 #   eased step; a saved view gone back to, and the views flown through; orbit;
-#   once around; copy and paste; the lens
+#   once around; a path-traced view moving in direct light; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
@@ -153,6 +153,20 @@ t = open(sys.argv[1]).read()
 half = re.search(r'at frame 60 the camera is ([0-9.]+) and ([0-9.]+) m from the views', t)
 end = re.search(r'at frame 110 the camera is ([0-9.]+) and ([0-9.]+) m from the views, ([0-9.]+) degrees from the last one.s way, gliding false', t)
 sys.exit(0 if half and end and float(half.group(1)) < 0.2 and float(half.group(2)) > 1 and float(end.group(2)) < 1e-3 and float(end.group(3)) < 0.01 else 1)" "$tmp/tour.log"; then pass "flying through the views: through the first to the second"; else fail "flying through the views: $(grep 'test: tour' "$tmp/tour.log" | cut -c1-150 | tr '\n' ' ')"; fi
+
+# a path-traced view in motion is drawn with direct light, and path traced
+# again when it stops; with the setting off it is path traced throughout
+prefs "$tmp/ptmove"
+run ptmove saves/cornell.json 100 RAY_TEST_CONFIG="$tmp/ptmove" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:40-60
+python3 -c "
+import json, sys
+v = json.load(open('saves/cornell.json')); v['render']['motion_direct'] = False
+json.dump(v, open(sys.argv[1], 'w'))" "$tmp/cornell-pt.json"
+prefs "$tmp/ptmove-off"
+run ptmove-off "$tmp/cornell-pt.json" 100 RAY_TEST_CONFIG="$tmp/ptmove-off" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:40-60
+moving() { grep "^pass:" "$tmp/$1.log" | grep -c "$2, moving,"; }
+still() { grep "^pass:" "$tmp/$1.log" | grep -v "moving," | grep -c "$2"; }
+if [ "$(moving ptmove 'Direct (Whitted)')" -gt 5 ] && [ "$(moving ptmove 'Path traced (GI)')" -eq 0 ] && [ "$(still ptmove 'Path traced (GI)')" -gt 5 ] && [ "$(still ptmove 'Direct (Whitted)')" -eq 0 ] && [ "$(moving ptmove-off 'Path traced (GI)')" -gt 5 ] && [ "$(moving ptmove-off 'Direct (Whitted)')" -eq 0 ]; then pass "a path-traced view moves in direct light ($(moving ptmove 'Direct (Whitted)') frames) and is path traced when still; with the setting off, path traced moving too"; else fail "a path-traced view in motion: direct $(moving ptmove 'Direct (Whitted)') / path traced $(moving ptmove 'Path traced (GI)') moving, $(still ptmove 'Path traced (GI)') path traced still; setting off: $(moving ptmove-off 'Path traced (GI)') path traced moving"; fi
 
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;

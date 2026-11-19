@@ -4091,6 +4091,12 @@ impl App {
         if self.moving() {
             s.spp = 1;
         }
+        // a path-traced view in motion: direct light (a sample a pixel of
+        // path tracing is speckle). Not for a picture asked for over the
+        // control socket: that is of the view as it is set
+        if self.active() && s.motion_direct && s.mode == Mode::PathTrace && self.shots.is_empty() {
+            s.mode = Mode::Direct;
+        }
         // the view starts to move: the fraction of the resolution it moves
         // at, from what the still view's passes took
         let live = self.active();
