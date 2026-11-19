@@ -663,9 +663,13 @@ pub struct TerrainCache {
     defs: Vec<Option<(serde_json::Value, Arc<NodeDef>)>>,
     /// how many objects the last compile read from their JSON
     pub read: usize,
-    /// which of them it read whole (in order; not a group whose members
-    /// were kept): where surfaces not built yet can be
+    /// the objects whose members may have surfaces not built yet, in
+    /// order: those the last compile read whole, and a group whose members
+    /// were kept but were not compiled the time before (it was hidden: its
+    /// surfaces were forgotten with it); and whether the compile before
+    /// failed (then any object's may be missing)
     read_whole: Vec<usize>,
+    failed: bool,
     /// how many NURBS surfaces the last compile built at once, before its
     /// objects were compiled
     pub built_at_once: usize,
@@ -860,6 +864,11 @@ impl Scene {
                     for (k, v) in om.iter().filter(|(k, _)| *k != "children") {
                         wm.insert(k.clone(), v.clone());
                     }
+                    // (hidden until now: its members were not compiled, and
+                    // their surfaces are forgotten)
+                    if old.disabled && !d.disabled {
+                        cache.read_whole.push(i);
+                    }
                     let d = Arc::new(d);
                     *old = d.clone();
                     objects.push(d);
@@ -888,6 +897,9 @@ impl Scene {
     }
 
     fn compile(def: &SceneDef, objects: &[Arc<NodeDef>], cache: &mut TerrainCache, mut problems: Vec<String>) -> Result<Scene, String> {
+        // (whether the compile before this one failed; and this one has,
+        // until it ends well)
+        let all = std::mem::replace(&mut cache.failed, true);
         let env = compile_env(def)?;
         let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new() };
         let default = MaterialDef::default();
@@ -919,18 +931,22 @@ impl Scene {
         // window's thread that pool's work comes first, and a pass under
         // way would hold the window until it ended
         cache.built_at_once = 0;
-        if !cache.read_whole.is_empty() {
+        // (after a compile that failed, every object: what it did not get
+        // to compile had its surfaces forgotten)
+        if all || !cache.read_whole.is_empty() {
             let mut seen = std::collections::HashSet::new();
             let fresh: Vec<(String, &ShapeDef)> = members
                 .iter()
-                .filter(|(i, _, node)| cache.read_whole.binary_search(i).is_ok() && matches!(node.shape, ShapeDef::Nurbs { .. } | ShapeDef::Revolve { .. }))
+                .filter(|(i, _, node)| (all || cache.read_whole.binary_search(i).is_ok()) && matches!(node.shape, ShapeDef::Nurbs { .. } | ShapeDef::Revolve { .. }))
                 .map(|(_, _, node)| (serde_json::to_string(&node.shape).unwrap_or_default(), &node.shape))
                 .filter(|(key, _)| !cache.surfaces.contains_key(key) && seen.insert(key.clone()))
                 .collect();
             if fresh.len() > 1 {
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let built: Vec<std::sync::OnceLock<nurbs::Nurbs>> = fresh.iter().map(|_| std::sync::OnceLock::new()).collect();
-                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(fresh.len());
+                // (as many as the renderer has: its share of the cores,
+                // Preferences > Performance)
+                let threads = rayon::current_num_threads().min(fresh.len());
                 std::thread::scope(|sc| {
                     for _ in 0..threads {
                         sc.spawn(|| {
@@ -1093,6 +1109,7 @@ impl Scene {
             None => (c.yaw.to_radians(), c.pitch.to_radians()),
         };
         let materials = mats.list;
+        cache.failed = false;
         Ok(Scene {
             camera: CameraStart { pos, fine, yaw, pitch, fov: c.fov.clamp(5.0, 170.0), speed: c.speed.max(0.01) },
             env,
@@ -1661,6 +1678,22 @@ mod tests {
         v["objects"][6]["position"] = serde_json::json!([1, 3, 0]);
         let moved = Scene::from_value(&v, &mut cache).unwrap();
         assert_eq!((cache.read, cache.built_at_once, cache.surfaces.len(), moved.objects.len()), (1, 0, 5, 8));
+        // the group hidden: its two surfaces are forgotten; shown again
+        // (its members kept as they were): the two built at once again
+        v["objects"][6]["disabled"] = true.into();
+        let hidden = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!((cache.surfaces.len(), hidden.objects.len()), (3, 5));
+        v["objects"][6]["disabled"] = false.into();
+        let shown = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!((cache.read, cache.built_at_once, cache.surfaces.len(), shown.objects.len()), (1, 2, 5, 8));
+        // a compile that fails forgets what it did not compile; the next
+        // one that works looks through every object
+        let mut bad = v.clone();
+        bad["environment"] = serde_json::json!({ "preset": "no such sky" });
+        assert!(Scene::from_value(&bad, &mut cache).is_err());
+        assert!(cache.surfaces.len() < 5, "(the test's failed compile should have compiled no objects)");
+        let mended = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!((cache.read, cache.built_at_once, cache.surfaces.len(), mended.objects.len()), (0, 5, 5, 8));
     }
 
     /// A flame being changed by a drag is compiled as a quick draft: half

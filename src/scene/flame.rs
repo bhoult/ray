@@ -411,7 +411,9 @@ fn orbit(xs: &[XForm], fin: Option<&XForm>, table: &[u8], seed: u64, run: usize,
 /// while a pass was being traced was drawn only when the pass had ended.
 fn pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("flame-{i}")).build().ok()).as_ref()
+    // (as many as the renderer has: its share of the cores, Preferences >
+    // Performance)
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads()).thread_name(|i| format!("flame-{i}")).build().ok()).as_ref()
 }
 
 /// `n` counters at zero, from memory that comes zeroed (writing the zeros
