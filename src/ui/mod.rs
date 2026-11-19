@@ -1721,7 +1721,10 @@ impl App {
         let mut open = true;
         let (mut go, mut pick, mut cancel, mut into) = (false, None, false, None);
         let title = if d.save { "Save scene as" } else { "Open scene" };
-        egui::Window::new(title).open(&mut open).collapsible(false).resizable(true).default_width(520.0).show(ctx, |ui| {
+        // (the list as tall as six tenths of the window: at an area's own
+        // 400 points six of the folder's scenes showed at a time)
+        let list_h = (ctx.content_rect().height() * 0.6).clamp(300.0, 700.0);
+        egui::Window::new(title).open(&mut open).collapsible(false).resizable(true).default_width(520.0).default_height(list_h + 140.0).show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let up = d.dir.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from).or_else(|| std::fs::canonicalize(&d.dir).ok().and_then(|c| c.parent().map(PathBuf::from)));
                 if ui.add_enabled(up.is_some(), egui::Button::new("↑")).on_hover_text("The folder this one is in.").clicked() {
@@ -1739,7 +1742,7 @@ impl App {
                 }
                 style::note(ui, format!("Folder: {}", d.dir.display()));
             });
-            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
                 for p in &d.dirs {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     if ui.selectable_label(false, format!("📁 {name}/")).on_hover_text("Open this folder.").clicked() {
@@ -5523,7 +5526,9 @@ impl App {
                 .pivot(egui::Align2::RIGHT_TOP)
                 .default_pos(at)
                 .default_width(350.0)
-                .default_height(560.0)
+                // (as tall as its rows where the window has the room: at
+                // 560 points its colours were below the fold)
+                .default_height((ctx.content_rect().height() - at.y - 190.0).clamp(560.0, 900.0))
                 .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.env_inspector(ui)));
             self.show_env = open;
         }
