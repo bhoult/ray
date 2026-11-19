@@ -45,6 +45,45 @@ pub(super) struct MassCache {
     dense: bool,
 }
 
+/// The fields of a node that are nodes themselves: its members, the node it
+/// modifies. They are edited in the tree, not in the node's own inspector.
+const HELD: &[&str] = &["children", "child"];
+
+/// A node for its inspector to edit: its own fields, and in place of what
+/// it holds something small that reads as the same kind of thing (no
+/// members, a sphere). The inspector copied the whole node every frame,
+/// twice: with bonsai's tree selected, a megabyte of surfaces, 8 ms of
+/// every frame of the window. The fields stay in their places, so the
+/// edited node is written back in the order it would have had (`put_back`).
+fn own_fields(node: &Value) -> Value {
+    match node.as_object() {
+        Some(o) => Value::Object(
+            o.iter()
+                .map(|(k, v)| {
+                    let v = match k.as_str() {
+                        "children" if v.is_array() => json!([]),
+                        "child" if v.is_object() => json!({ "type": "sphere" }),
+                        _ => v.clone(),
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        None => node.clone(),
+    }
+}
+
+/// The node `edited` (from `own_fields`) goes into the document in place of
+/// `slot`, with what `slot` holds: moved, not copied.
+fn put_back(slot: &mut Value, mut edited: Value) {
+    for k in HELD {
+        if let (Some(mine), Some(theirs)) = (edited.get_mut(*k), slot.get_mut(*k)) {
+            *mine = theirs.take();
+        }
+    }
+    *slot = edited;
+}
+
 /// The same node but perhaps for its position and rotation (compared in
 /// place: writing both out to compare them cost more than the work kept).
 fn same_but_pose(a: &Value, b: &Value) -> bool {
@@ -808,13 +847,16 @@ impl App {
     }
 
     fn node_inspector(&mut self, ui: &mut egui::Ui, top: usize, sub: Vec<usize>) {
-        let Some(node) = self.doc.node(top, &sub).cloned() else {
+        let Some(node) = self.doc.node(top, &sub) else {
             self.sel = Selection::None;
             return;
         };
         let ty = node.get("type").and_then(Value::as_str).unwrap_or("?").to_string();
         let info = schema::shape(&ty);
         let name = node.get("name").and_then(Value::as_str).unwrap_or(&ty).to_string();
+        let has_children = node.get("children").is_some_and(Value::is_array);
+        // its own fields, to edit (what it holds stays where it is)
+        let mut n = own_fields(node);
         style::title(ui, &name, |ui| {
             ui.label(egui::RichText::new(&ty).color(ui.visuals().weak_text_color()));
         });
@@ -890,7 +932,7 @@ impl App {
             .on_hover_text("Put this node inside a combinator or modifier (it becomes the first child).")
             .on_disabled_hover_text("An emitter stays a top-level object: it cannot go inside another.");
             });
-            if node.get("children").is_some_and(Value::is_array) {
+            if has_children {
                 ui.menu_button("Add child", |ui| {
                     // a group takes whole objects of any kind
                     let group = ty == "group";
@@ -979,7 +1021,6 @@ impl App {
             );
         }
 
-        let mut n = node.clone();
         let mut changed = false;
         style::section(ui, ("shape", top, sub.clone()), "Shape", true, |ui| {
         style::props(ui, ("node", top, sub.clone()), |ui| {
@@ -1050,12 +1091,13 @@ impl App {
                 // change it: worked out again only for a new shape or
                 // material; from the document's node, which it is worked out
                 // from, not this frame's edit of it)
-                let doc_node = self.doc.node(top, &[]).cloned().unwrap_or_default();
-                let materials = self.doc.v.get("materials").cloned();
-                let fresh = self.natural_mass.as_ref().is_some_and(|c| c.top == top && c.materials == materials && same_but_pose(&c.node, &doc_node));
+                // (compared in place, copied only when it is another)
+                let doc_node = self.doc.node(top, &[]);
+                let materials = self.doc.v.get("materials");
+                let fresh = self.natural_mass.as_ref().is_some_and(|c| c.top == top && c.materials.as_ref() == materials && doc_node.is_some_and(|d| same_but_pose(&c.node, d)));
                 if !fresh {
                     let (mass, dense) = super::physics::natural_mass(&self.doc.v, top).unwrap_or((1.0, false));
-                    self.natural_mass = Some(MassCache { top, node: doc_node, materials, mass, dense });
+                    self.natural_mass = Some(MassCache { top, node: doc_node.cloned().unwrap_or_default(), materials: materials.cloned(), mass, dense });
                 }
                 let (auto, dense) = self.natural_mass.as_ref().map_or((1.0, false), |c| (c.mass, c.dense));
                 let whence = if dense { "its material's density times its volume" } else { "its size" };
@@ -1186,20 +1228,31 @@ impl App {
                 self.say(m);
             }
             // a physics setting changed: the object moves again at once, to show it
-            let old = self.doc.node(top, &sub).cloned().unwrap_or_default();
-            if sub.is_empty() && ["friction", "bounce", "mass", "locked", "gravity"].iter().any(|k| old.get(*k) != n.get(*k)) {
+            let old = self.doc.node(top, &sub);
+            if sub.is_empty() && ["friction", "bounce", "mass", "locked", "gravity"].iter().any(|k| old.and_then(|o| o.get(*k)) != n.get(*k)) {
                 self.wake = Some(top);
             }
             self.doc.checkpoint(false);
             if let Some(slot) = self.doc.node_mut(top, &sub) {
-                *slot = n;
+                put_back(slot, n);
             }
             self.doc.touch();
         }
+        // another material may be another density: the object then moves
+        // again at once. Its density is looked up only when the document
+        // has changed since it last was: for a group with no density given
+        // it is a walk through every member (bonsai's leaves: 0.9 ms, and
+        // it was done twice in every frame of the window)
         let density = |d: &doc::Doc| d.node(top, &[]).and_then(|t| super::physics::density_of(&d.v, t));
-        let before = density(&self.doc);
+        let before = match self.density_seen {
+            Some((version, of, d)) if version == self.doc.version && of == top => d,
+            _ => density(&self.doc),
+        };
+        let version = self.doc.version;
         style::section(ui, ("material", top, sub.clone()), "Material", true, |ui| self.material_section(ui, top, &sub));
-        if density(&self.doc) != before {
+        let after = if self.doc.version == version { before } else { density(&self.doc) };
+        self.density_seen = Some((self.doc.version, top, after));
+        if after != before {
             self.wake = Some(top);
         }
     }
@@ -1218,7 +1271,17 @@ impl App {
         let kind = match &current {
             Some(Value::Object(_)) => "Its own material (only this object)".to_string(),
             Some(Value::String(name)) => {
-                let users: usize = self.doc.objects().iter().map(|o| uses(o, name)).sum();
+                // (counted again only when the document has changed: it is a
+                // walk through every node of the scene; bonsai's: 1.2 ms of
+                // every frame with any of its glass selected)
+                let users = match &self.users_seen {
+                    Some((version, of, n)) if *version == self.doc.version && of == name => *n,
+                    _ => {
+                        let n: usize = self.doc.objects().iter().map(|o| uses(o, name)).sum();
+                        self.users_seen = Some((self.doc.version, name.clone(), n));
+                        n
+                    }
+                };
                 format!("Scene material '{name}', shared by {users} object(s): editing it changes all of them")
             }
             _ => "No material of its own: it uses its parent's, or plain grey".to_string(),
@@ -1538,6 +1601,64 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inspector edits a node's own fields without copying what it
+    /// holds, and writes back the node a whole copy edited the same way
+    /// would be: the same fields in the same order, its members as they
+    /// were.
+    #[test]
+    fn a_node_is_edited_without_copying_what_it_holds() {
+        let nodes = [
+            json!({ "type": "group", "name": "pair", "position": [1, 2, 3], "children": [{ "type": "box" }, { "type": "torus", "position": [2, 0, 0] }], "locked": true }),
+            json!({ "type": "twist", "child": { "type": "union", "children": [{ "type": "sphere" }, { "type": "box" }] }, "rate": 0.5 }),
+            json!({ "children": [{ "type": "sphere" }], "type": "difference", "smooth": 0.1 }),
+            json!({ "type": "sphere", "radius": 2.0 }),
+            // (not as they should be: left as they are)
+            json!({ "type": "union", "children": "none", "child": 3 }),
+        ];
+        type Edit = fn(&mut Value);
+        let edits: [(&str, Edit); 5] = [
+            ("nothing", |_| {}),
+            ("a field set", |n| n["position"] = json!([4, 5, 6])),
+            ("a field more", |n| n["scale"] = json!(2.0)),
+            ("a field taken out", |n| {
+                n.as_object_mut().map(|o| o.remove("type"));
+            }),
+            ("several", |n| {
+                n.as_object_mut().map(|o| o.remove("name"));
+                n["friction"] = json!(0.3);
+                n["rate"] = json!(1.5);
+            }),
+        ];
+        for node in &nodes {
+            let own = own_fields(node);
+            // every field in its place; what it holds made small, and a node
+            // that still reads
+            assert_eq!(own.as_object().unwrap().keys().collect::<Vec<_>>(), node.as_object().unwrap().keys().collect::<Vec<_>>());
+            if node.get("children").is_some_and(Value::is_array) {
+                assert_eq!(own["children"], json!([]));
+                assert!(own.get("type").is_none() || schema::with_defaults(&own).is_some(), "{own}");
+            }
+            for (what, edit) in &edits {
+                let mut whole = node.clone();
+                edit(&mut whole);
+                let mut slot = node.clone();
+                let mut mine = own_fields(&slot);
+                edit(&mut mine);
+                put_back(&mut slot, mine);
+                // (as text: the fields' order too)
+                assert_eq!(slot.to_string(), whole.to_string(), "{what}");
+            }
+        }
+        // the defaults shown are those of the whole node
+        let group = &nodes[0];
+        let (Some(a), Some(b)) = (schema::with_defaults(&own_fields(group)), schema::with_defaults(group)) else { panic!("a group reads") };
+        for (k, v) in b.as_object().unwrap() {
+            if !HELD.contains(&k.as_str()) {
+                assert_eq!(a.get(k), Some(v), "{k}");
+            }
+        }
+    }
 
     /// The rows' (top, path, depth).
     fn layout(rows: &[OutlineRow]) -> Vec<(usize, Vec<usize>, usize)> {

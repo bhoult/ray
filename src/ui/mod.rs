@@ -793,6 +793,12 @@ pub struct App {
     /// the object's mass without a `mass` of its own, and the node with its
     /// defaults filled in
     natural_mass: Option<inspector::MassCache>,
+    /// the density of an object's material as the inspector last looked it
+    /// up: for which state of the document, of which object
+    density_seen: Option<(u64, usize, Option<f32>)>,
+    /// and how many nodes use a scene material, as last counted: for which
+    /// state of the document, which material
+    users_seen: Option<(u64, String, usize)>,
     defaults_cache: Option<inspector::DefaultsCache>,
     /// when the right button started charging a throw
     charge: Option<Instant>,
@@ -990,6 +996,8 @@ impl App {
             cam_clock: CamClock::default(),
             wake: None,
             natural_mass: None,
+            density_seen: None,
+            users_seen: None,
             defaults_cache: None,
             doc: Doc::new(v),
             scene: Arc::new(scene),
