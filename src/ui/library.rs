@@ -105,7 +105,9 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable([false, true])
-            .default_height(560.0)
+            // (as many rows of tiles as seven tenths of the window take:
+            // at 560 points, four of the library's rows)
+            .default_height((ctx.content_rect().height() * 0.7).clamp(560.0, 860.0))
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
@@ -329,7 +331,7 @@ impl App {
             .open(&mut open)
             .collapsible(false)
             .resizable([false, true])
-            .default_height(520.0)
+            .default_height((ctx.content_rect().height() * 0.7).clamp(520.0, 860.0))
             .pivot(egui::Align2::CENTER_CENTER)
             .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
