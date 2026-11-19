@@ -24,6 +24,13 @@ const UP_AFTER: u32 = 8;
 /// window's (the image handed over and drawn).
 pub const SHARE: f32 = 0.85;
 
+/// Frames are late when they take, on average, more than this of the time
+/// allowed them. (It was a tenth more: a fraction whose frames took 1.0 to
+/// 1.1 of it was kept, and in a 4K view, where the window's part is the
+/// largest, one frame in ten then missed its beat: 52 pictures a second
+/// instead of 59, in a quarter of the runs.)
+const LATE: f32 = 1.0;
+
 /// After frames ran late at a fraction, it is not gone back up to for this
 /// many moving frames (half a second at 60 a second), and for twice as many
 /// each time it is tried again and they run late again, up to HOLD_MOST.
@@ -175,14 +182,14 @@ impl Motion {
         self.n += 1;
         let most = most.clamp(MIN_SCALE, 1.0);
         // in time for a while where frames ran late before: they no longer do
-        if self.scale >= self.ceiling * 0.999 && self.n >= 2 * UP_AFTER && self.ms <= budget * 1.1 && ms <= budget * 1.6 {
+        if self.scale >= self.ceiling * 0.999 && self.n >= 2 * UP_AFTER && self.ms <= budget * LATE && ms <= budget * 1.6 {
             (self.ceiling, self.held, self.retry) = (f32::INFINITY, 0, false);
         }
         // late (one frame far over, or over on average): fewer pixels at
         // once, as many fewer as the time is over; and not back up to this
         // fraction for a while
         let late = if ms > budget * 1.6 { ms } else { self.ms };
-        if late > budget * 1.1 {
+        if late > budget * LATE {
             let mut to = step_under(self.scale * (budget * 0.92 / late).sqrt(), most);
             // (just come up from a fraction that was in time: back to that
             // one, not lower)
@@ -269,6 +276,25 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames a little over the time allowed them (a twentieth; up to a
+    /// tenth used to be let be) are late: the fraction comes down a step,
+    /// its frames are in time there, and it stays.
+    #[test]
+    fn a_little_over_is_late() {
+        let budget = 16.0 * SHARE;
+        let mut m = Motion::default();
+        let ms = run(&mut m, 40, 0.0, budget * 1.05, budget, 1.0);
+        assert!(m.scale < 1.0 && m.scale > 0.9, "one step down: {}", m.scale);
+        assert!(*ms.last().unwrap() <= budget, "{ms:?}");
+        let at = m.scale;
+        run(&mut m, 400, 0.0, budget * 1.05, budget, 1.0);
+        assert_eq!(m.scale, at, "no room to spare there: it stays");
+        // just within the time: let be
+        let mut m = Motion::default();
+        run(&mut m, 400, 0.0, budget * 0.97, budget, 1.0);
+        assert_eq!(m.scale, 1.0);
+    }
 
     /// The beat of a moving view's jobs: one a tick, on the beat while they
     /// keep up, and never ahead of the clock. Jobs that go out at once, a
