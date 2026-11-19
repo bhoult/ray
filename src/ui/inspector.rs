@@ -861,7 +861,7 @@ impl App {
             ui.label(egui::RichText::new(&ty).color(ui.visuals().weak_text_color()));
         });
         if let Some(i) = info {
-            style::note(ui, i.desc);
+            style::description(ui, i.desc);
         }
         // actions
         let mut action = None;

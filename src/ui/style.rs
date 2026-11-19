@@ -110,6 +110,66 @@ pub fn note(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
     ui.add(egui::Label::new(egui::RichText::new(text).small().color(ui.visuals().weak_text_color())).wrap())
 }
 
+/// A description this long (characters) or shorter shows whole.
+const DESCRIPTION_WHOLE: usize = 260;
+
+/// The first sentence of a description too long to show whole (None: it
+/// shows whole: short, or one sentence, or with little after the first).
+/// A sentence ends at a full stop before a space and a capital, outside
+/// brackets, and not after an initial ("J. W. Alexander") or "e.g."; one
+/// shorter than 40 characters takes the next with it.
+pub fn first_sentence(text: &str) -> Option<&str> {
+    if text.len() <= DESCRIPTION_WHOLE {
+        return None;
+    }
+    let mut depth = 0i32;
+    // the word before: how long, and whether it is one capital (an initial)
+    let (mut word, mut initial) = (0, false);
+    for (i, c) in text.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '.' if depth <= 0 && i + 1 >= 40 && !(word == 1 && initial) && !text[..i].ends_with("e.g") && !text[..i].ends_with("i.e") => {
+                let mut rest = text[i + 1..].chars();
+                if rest.next() == Some(' ') && rest.next().is_some_and(char::is_uppercase) {
+                    let end = i + 1;
+                    return (end + 80 < text.len()).then(|| &text[..end]);
+                }
+            }
+            _ => {}
+        }
+        if c.is_alphanumeric() {
+            initial = word == 0 && c.is_uppercase();
+            word += 1;
+        } else if !matches!(c, ')' | ']' | '"' | '\'' | '.') {
+            // (a bracket or a quote closed before the full stop, and the
+            // dots of "...", leave the word before as it was)
+            word = 0;
+        }
+    }
+    None
+}
+
+/// A shape's description under its name: whole when short. Of a long one
+/// (the flame's took ten lines of the panel, above what is edited) the
+/// first sentence, with "more" beside it for the rest: the rest shows on
+/// hover, and a click opens it, for every description, until "less" (as
+/// long as the viewer runs).
+pub fn description(ui: &mut egui::Ui, text: &str) {
+    let Some(first) = first_sentence(text) else {
+        note(ui, text);
+        return;
+    };
+    let id = egui::Id::new("descriptions whole");
+    // (RAY_TEST_DESCRIPTIONS=1: whole from the start, for tests' pictures)
+    let whole = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| std::env::var_os("RAY_TEST_DESCRIPTIONS").is_some());
+    note(ui, if whole { text } else { first });
+    let (label, tip) = if whole { ("less", "Only the first sentence of long descriptions.") } else { ("more…", text) };
+    if ui.add(egui::Link::new(egui::RichText::new(label).small())).on_hover_text(tip).clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(id, !whole));
+    }
+}
+
 /// A grid of property rows (`row`, `slider`, `check`, `choice`), its
 /// sliders as wide as the panel allows.
 pub fn props<R>(ui: &mut egui::Ui, id: impl std::hash::Hash, body: impl FnOnce(&mut egui::Ui) -> R) -> R {

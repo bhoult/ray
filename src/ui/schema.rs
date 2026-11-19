@@ -395,6 +395,44 @@ mod tests {
         }
     }
 
+    /// A long description shows as its first sentence (style::description):
+    /// what is cut, and that every shape's first sentence is a few lines.
+    #[test]
+    fn long_descriptions_show_their_first_sentence() {
+        use crate::ui::style::first_sentence;
+        // short ones whole; a long one cut after its first sentence
+        assert_eq!(first_sentence("A ball."), None);
+        let more = "It has a great deal to say about itself. ".repeat(8);
+        assert_eq!(first_sentence(&format!("A thing of some kind, as its name says it is. {more}")), Some("A thing of some kind, as its name says it is."));
+        // (a short first sentence takes the next with it; an initial and a
+        // full stop in brackets end nothing)
+        assert_eq!(first_sentence(&format!("A thing. {more}")), Some("A thing. It has a great deal to say about itself."));
+        assert_eq!(first_sentence(&format!("The horned sphere of J. W. Alexander (1924. A wild one) that is. {more}")), Some("The horned sphere of J. W. Alexander (1924. A wild one) that is."));
+        // (one long sentence, and a long text with little after its first: whole)
+        assert_eq!(first_sentence(&"word ".repeat(80)), None);
+        assert_eq!(first_sentence(&format!("{}. The end.", "word ".repeat(80))), None);
+        // every shape: what shows first is a sentence of a few lines at
+        // most, and the long ones are cut (the flame's is ten lines whole)
+        let (mut cut, mut whole) = (Vec::new(), 0);
+        for s in shapes() {
+            match first_sentence(s.desc) {
+                Some(first) => {
+                    assert!(first.len() >= 40 && first.len() + 80 < s.desc.len() && first.ends_with('.'), "{}: {first:?}", s.ty);
+                    cut.push((s.ty, first.len(), s.desc.len()));
+                }
+                None => whole = whole.max(s.desc.len()),
+            }
+        }
+        for ty in ["flame", "group", "emitter", "nurbs", "revolve", "cloud"] {
+            assert!(cut.iter().any(|c| c.0 == ty), "{ty} is long: {cut:?}");
+        }
+        // (the longest shown whole has too little after its first
+        // sentence to be worth a line of "more")
+        assert!(whole <= 420, "{whole} characters shown whole");
+        let saved: usize = cut.iter().map(|c| c.2 - c.1).sum();
+        println!("{} of {} descriptions cut, {saved} characters in all; the longest shown whole {whole}", cut.len(), shapes().len());
+    }
+
     /// Every field the inspector can show for every shape (its own, with the
     /// defaults filled in, and the common ones) has a description to hover.
     #[test]
