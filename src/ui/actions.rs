@@ -26,6 +26,7 @@ pub enum Act {
     Pause,
     Frame,
     StartView,
+    GoAround,
     GetOut,
     Panels,
     Heat,
@@ -128,6 +129,12 @@ pub const ACTIONS: &[Action] = &[
     },
     Action { act: Act::Frame, name: "Frame selection", keys: &[key(Key::Period)], tip: "Point the camera at the selected object, from a distance that fits it." },
     Action { act: Act::StartView, name: "Start view", keys: &[key(Key::Home)], tip: "Back to the view the scene was opened or last saved with." },
+    Action {
+        act: Act::GoAround,
+        name: "Go once around",
+        keys: &[],
+        tip: "The camera goes once round the selection (or, with nothing selected, what is in the middle of the view) in eight seconds at an even pace, looking at it throughout: a turntable. A fly key or a drag in the view takes the camera back. Recorded (F10; steady, for a slow scene), it is a loop.",
+    },
     Action {
         act: Act::GetOut,
         name: "Get out",

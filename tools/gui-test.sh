@@ -17,6 +17,7 @@
 #   ORBIT=degrees     the view turned about the point in its middle
 #   WHEEL=notches     the wheel turned over the middle of the view
 #   VIEWS=1           the view saved, the camera moved, the view gone back to
+#   AROUND=1          the camera sent once around (View > Go once around)
 #   FILTER=text       the object list filtered by that text
 #   FOCUS=x,y         the lens focused on what is there in the view (shares
 #                     of its width and height)

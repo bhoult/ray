@@ -6,7 +6,7 @@
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
-#   eased step; a saved view gone back to; orbit; copy and paste; the lens
+#   eased step; a saved view gone back to; orbit; once around; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
@@ -129,6 +129,17 @@ if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" 
 prefs "$tmp/nopaste"
 run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
 if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
+
+# once around (View > Go once around): a second into its eight the camera is
+# an eighth of the way round the point in the middle of the view, as far
+# from it as it was
+printf '{ "camera": { "position": [0, 1, 5], "look_at": [0, 1, 0] }, "objects": [{ "type": "plane", "locked": true }, { "type": "sphere", "radius": 0.5, "position": [0, 1, 0] }] }\n' > "$tmp/turn.json"
+prefs "$tmp/around"
+run around "$tmp/turn.json" 90 RAY_TEST_CONFIG="$tmp/around" RAY_TEST_AROUND=1
+if python3 -c "
+import re, sys
+m = re.search(r'test: around: ([0-9.]+) m from the point \(it was ([0-9.]+)\), ([0-9.]+) degrees round, gliding true', open(sys.argv[1]).read())
+sys.exit(0 if m and abs(float(m.group(1)) - float(m.group(2))) < 1e-3 and 35 < min(float(m.group(3)), 360 - float(m.group(3))) < 55 else 1)" "$tmp/around.log"; then pass "once around: $(grep -o 'test: around: .*' "$tmp/around.log" | cut -c15-90)"; else fail "once around: $(grep 'test: around' "$tmp/around.log" | cut -c1-140)"; fi
 
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;

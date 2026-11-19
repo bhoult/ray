@@ -607,6 +607,33 @@ impl App {
             pitch = p.to_radians();
         }
         let fov = num("fov_degrees").unwrap_or(base_fov).clamp(5.0, 150.0);
+        let linear = a.get("even").and_then(Value::as_bool).unwrap_or(false);
+        // round a point: by so many degrees, the point staying where it is
+        // in the view (a place, a look_at or a turn given with it do not
+        // apply; the pitch and the field of view glide as asked)
+        if let Some(degrees) = num("orbit_degrees") {
+            if self.game.is_some() {
+                return Err("orbit_degrees: not in game mode (the walker turns where it stands; leave game mode first)".into());
+            }
+            let pivot = match a.get("around").and_then(doc::as_vec3) {
+                Some(p) => p,
+                // (what is in the middle of the view the glide starts from)
+                None => {
+                    let mut c = self.view_cam();
+                    c.set_exact(base_pos);
+                    (c.yaw, c.pitch) = (base_yaw, base_pitch);
+                    let (w, h) = (self.view_rect.width().max(1.0) as u32, self.view_rect.height().max(1.0) as u32);
+                    c.setup(w, h);
+                    let t = pick_ray(&self.scene, &c, &self.settings, c.pos, c.f).map_or(self.speed * 2.0, |p| p.t) as f64;
+                    [base_pos[0] + c.f.x as f64 * t, base_pos[1] + c.f.y as f64 * t, base_pos[2] + c.f.z as f64 * t]
+                }
+            };
+            let to_pitch = num("pitch_degrees").map_or(base_pitch, f32::to_radians);
+            let g = App::orbit_glide(pivot, degrees.to_radians(), base_pos, [base_yaw, base_pitch, base_fov], to_pitch, fov, t0, secs, linear);
+            let out = json!({"seconds": secs, "starts_in": t0 - self.now(), "around": pivot, "orbit_degrees": degrees, "position": g.to_pos.unwrap_or(base_pos), "yaw_degrees": g.to[0].to_degrees(), "pitch_degrees": g.to[1].to_degrees(), "fov_degrees": fov});
+            self.glides.push_back(g);
+            return Ok(out);
+        }
         self.glides.push_back(super::Glide {
             from_pos: base_pos,
             to_pos,
@@ -614,7 +641,8 @@ impl App {
             to: [yaw, pitch.clamp(-1.55, 1.55), fov],
             t0,
             secs,
-            linear: a.get("even").and_then(Value::as_bool).unwrap_or(false),
+            linear,
+            orbit: None,
         });
         Ok(json!({"seconds": secs, "starts_in": t0 - self.now(), "position": to_pos.unwrap_or(base_pos), "yaw_degrees": yaw.to_degrees(), "pitch_degrees": pitch.to_degrees(), "fov_degrees": fov}))
     }

@@ -311,7 +311,9 @@ struct WindowShot;
 /// The camera easing from one pose to another (the control socket's
 /// `glide`) over `secs` of the scene's clock from `t0`, smoothly or at an
 /// even rate: its position (none: it stays), and yaw, pitch and field of
-/// view (radians, radians, degrees).
+/// view (radians, radians, degrees). Or (`orbit`) round a point by so many
+/// radians, the point staying where it is in the view (`to_pos` and `to`
+/// are then where that ends).
 struct Glide {
     from_pos: [f64; 3],
     to_pos: Option<[f64; 3]>,
@@ -320,7 +322,29 @@ struct Glide {
     t0: f64,
     secs: f32,
     linear: bool,
+    orbit: Option<([f64; 3], f32)>,
 }
+
+impl Glide {
+    /// The camera's place and its yaw and pitch a share `e` of the way
+    /// through (none: the place stays).
+    fn at(&self, e: f32) -> (Option<[f64; 3]>, f32, f32) {
+        let pitch = self.from[1] + (self.to[1] - self.from[1]) * e;
+        match self.orbit {
+            // (from the start each time, not step by step: no drift)
+            Some((pivot, angle)) => {
+                let mut c = Camera::new(Vec3::ZERO, self.from[0], self.from[1], 60.0);
+                c.set_exact(self.from_pos);
+                c.orbit(pivot, angle * e, (self.to[1] - self.from[1]) * e);
+                (Some(c.exact()), c.yaw, c.pitch)
+            }
+            None => (self.to_pos.map(|to| std::array::from_fn(|i| self.from_pos[i] + (to[i] - self.from_pos[i]) * e as f64)), self.from[0] + (self.to[0] - self.from[0]) * e, pitch),
+        }
+    }
+}
+
+/// Once around (View > Go once around): how long it takes, seconds.
+const AROUND_SECS: f32 = 8.0;
 
 /// The Open and Save as window: the scene files in a folder, and the name
 /// typed or picked.
@@ -1869,14 +1893,14 @@ impl App {
         let Some(g) = self.glides.front() else { return };
         let k = ((now - g.t0) as f32 / g.secs.max(1e-3)).clamp(0.0, 1.0);
         let e = if g.linear { k } else { k * k * (3.0 - 2.0 * k) };
+        let (place, yaw, pitch) = g.at(e);
         if self.game.is_none()
-            && let Some(to) = g.to_pos
+            && let Some(p) = place
         {
-            let p = std::array::from_fn(|i| g.from_pos[i] + (to[i] - g.from_pos[i]) * e as f64);
             self.cam.set_exact(p);
         }
-        self.cam.yaw = g.from[0] + (g.to[0] - g.from[0]) * e;
-        self.cam.pitch = (g.from[1] + (g.to[1] - g.from[1]) * e).clamp(-1.55, 1.55);
+        self.cam.yaw = yaw;
+        self.cam.pitch = pitch.clamp(-1.55, 1.55);
         self.cam.fov = g.from[2] + (g.to[2] - g.from[2]) * e;
         if k >= 1.0 {
             self.glides.pop_front();
@@ -1972,10 +1996,53 @@ impl App {
                 t0: self.now(),
                 secs: VIEW_GLIDE_SECS,
                 linear: false,
+                orbit: None,
             });
         }
         self.say(if walking { format!("view {}: {} (the walker looks its way; Tab leaves game mode to go there)", slot + 1, v.name) } else { format!("view {}: {}", slot + 1, v.name) });
         true
+    }
+
+    /// A glide round `pivot` by `angle` radians from the pose (`pos`, `yaw`,
+    /// `pitch`), the pitch and the field of view ending at `to`, starting at
+    /// `t0` and taking `secs`.
+    #[allow(clippy::too_many_arguments)]
+    fn orbit_glide(pivot: [f64; 3], angle: f32, pos: [f64; 3], from: [f32; 3], to_pitch: f32, to_fov: f32, t0: f64, secs: f32, linear: bool) -> Glide {
+        let mut g = Glide { from_pos: pos, to_pos: None, from, to: [from[0], to_pitch.clamp(-1.55, 1.55), to_fov], t0, secs, linear, orbit: Some((pivot, angle)) };
+        // (where it ends: what a glide queued after it starts from)
+        let (place, yaw, pitch) = g.at(1.0);
+        g.to_pos = place;
+        g.to = [yaw, pitch, to_fov];
+        g
+    }
+
+    /// View > Go once around: the camera goes once round the selection (the
+    /// middle of it), or with none what is in the middle of the view, at an
+    /// even pace, the view turned to it throughout: a turntable. In game
+    /// mode there is no going round: the walker stands where it stands.
+    fn go_around(&mut self) {
+        if self.game.is_some() {
+            self.say("once around is the camera's: Tab leaves game mode");
+            return;
+        }
+        let selected = match (&self.sel, self.selected_objects()) {
+            (Selection::Node { top, .. }, Some((a, b))) => {
+                let objects = self.scene.objects[a as usize..b as usize].iter().map(|o| o.aabb);
+                let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == *top).map(|v| v.aabb);
+                objects.chain(clouds).reduce(|a, b| a.union(b)).filter(|b| b.is_finite()).map(|b| b.center())
+            }
+            _ => None,
+        };
+        let pivot = match selected {
+            Some(c) => [c.x as f64, c.y as f64, c.z as f64],
+            None => self.orbit_pivot(self.view_rect.center()),
+        };
+        self.stop_dolly();
+        self.level_view();
+        self.glides.clear();
+        let from = [self.cam.yaw, self.cam.pitch, self.cam.fov];
+        self.glides.push_back(Self::orbit_glide(pivot, std::f32::consts::TAU, self.cam.exact(), from, from[1], from[2], self.now(), AROUND_SECS, true));
+        self.say(format!("once around {} in {AROUND_SECS:.0} s (a fly key or a drag in the view takes the camera back; F10 records it)", if selected.is_some() { "the selection" } else { "the middle of the view" }));
     }
 
     /// Takes the scene's saved view `slot` (from 0) out of the list.
@@ -3163,6 +3230,11 @@ impl App {
             fast = i.modifiers.shift;
             slow = i.modifiers.alt;
         });
+        // the camera taken in hand ends a glide (not keys held over the
+        // control socket: those go with its glides)
+        if (mv != Vec3::ZERO || look != (0.0, 0.0) || matches!(self.gesture, Some(Gesture::Look | Gesture::Pan(_) | Gesture::Orbit(_)))) && self.held.is_empty() && self.game.is_none() && !self.glides.is_empty() {
+            self.glides.clear();
+        }
         let speed = self.speed * if fast { 4.0 } else { 1.0 } * if slow { 0.25 } else { 1.0 };
         if mv != Vec3::ZERO {
             // slow down toward what is ahead, never more than 3 times its
@@ -3293,7 +3365,9 @@ impl App {
             Act::StartView => {
                 self.cam = crate::start_camera(&self.scene);
                 self.stop_dolly();
+                self.glides.clear();
             }
+            Act::GoAround => self.go_around(),
             Act::GetOut => self.get_out(),
             Act::Panels => {
                 let on = !(self.show_scene || self.show_render || self.show_perf);
@@ -3719,6 +3793,7 @@ impl App {
                 ui.separator();
                 self.item(ui, Act::Frame);
                 self.item(ui, Act::StartView);
+                self.item(ui, Act::GoAround);
                 self.views_menu(ui);
                 self.item(ui, Act::GetOut);
                 ui.separator();
@@ -4434,6 +4509,23 @@ impl eframe::App for App {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
         }
+        // RAY_TEST_AROUND=1: View > Go once around at frame 20; a second
+        // later, how far the camera is from the point it goes round and how
+        // far round it is (tests)
+        if std::env::var_os("RAY_TEST_AROUND").is_some() {
+            if self.frames == 20 {
+                self.go_around();
+                self.test_orbit = self.glides.front().and_then(|g| g.orbit).map(|o| o.0);
+                self.test_wheel = Some(self.cam.exact());
+            } else if self.frames == 80
+                && let (Some(p), Some(from)) = (self.test_orbit, self.test_wheel)
+            {
+                let e = self.cam.exact();
+                let off = |a: [f64; 3]| ((a[0] - p[0]).powi(2) + (a[1] - p[1]).powi(2) + (a[2] - p[2]).powi(2)).sqrt();
+                let round = ((e[0] - p[0]).atan2(e[2] - p[2]) - (from[0] - p[0]).atan2(from[2] - p[2])).to_degrees().rem_euclid(360.0);
+                eprintln!("test: around: {:.4} m from the point (it was {:.4}), {round:.1} degrees round, gliding {}", off(e), off(from), !self.glides.is_empty());
+            }
+        }
         // RAY_TEST_FOCUS=x,y: at frame 20 the lens is focused on what is at
         // that place in the view (shares of its width and height), as
         // Render > Camera > focus on and a click there (tests)
@@ -4838,6 +4930,46 @@ mod tests {
         assert_eq!(super::first_sentence("No full stop here", 110), "No full stop here");
         let cut = super::first_sentence(&"word ".repeat(40), 20);
         assert!(cut.ends_with('…') && cut.chars().count() <= 21, "{cut}");
+    }
+
+    /// A glide round a point: the camera stays as far from it, at its
+    /// height, looking at it as it did; a quarter of the way through a
+    /// whole turn it is a quarter round; at the end it is where it began
+    /// (and says so, for a glide queued after it). A plain glide goes
+    /// straight from pose to pose.
+    #[test]
+    fn a_glide_goes_round_a_point() {
+        use super::{App, Glide};
+        let (pivot, start) = ([1.0, 2.0, -3.0], [1.0, 3.5, 5.0]);
+        // (looking at the point: along -z from 8 m off, down a little)
+        let pitch = (-1.5f32 / 8.139_41).asin();
+        let g = App::orbit_glide(pivot, std::f32::consts::TAU, start, [0.0, pitch, 50.0], pitch, 50.0, 0.0, 8.0, true);
+        let off = |p: [f64; 3]| ((p[0] - pivot[0]).powi(2) + (p[2] - pivot[2]).powi(2)).sqrt();
+        for k in 0..=8 {
+            let e = k as f32 / 8.0;
+            let (place, yaw, at_pitch) = g.at(e);
+            let p = place.unwrap();
+            assert!((off(p) - 8.0).abs() < 1e-4 && (p[1] - 3.5).abs() < 1e-4, "{e}: {p:?}");
+            assert!((at_pitch - pitch).abs() < 1e-6);
+            // (still looking at the point: the yaw is the way to it)
+            let to = ((pivot[0] - p[0]) as f32, (pivot[2] - p[2]) as f32);
+            let want = (-to.0).atan2(-to.1);
+            let turned = (yaw - want + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            assert!(turned.abs() < 1e-4, "{e}: yaw {yaw}, the point is toward {want}");
+        }
+        let quarter = g.at(0.25).0.unwrap();
+        assert!((quarter[2] - pivot[2]).abs() < 1e-4 && (quarter[0] - pivot[0]).abs() > 7.9, "a quarter round: {quarter:?}");
+        let end = g.to_pos.unwrap();
+        assert!((0..3).all(|i| (end[i] - start[i]).abs() < 1e-4), "once around ends where it began: {end:?}");
+        // half way round, queued: the next glide starts from the far side
+        let half = App::orbit_glide(pivot, std::f32::consts::PI, start, [0.0, pitch, 50.0], pitch, 50.0, 0.0, 4.0, false);
+        let far = half.to_pos.unwrap();
+        assert!((far[2] - (pivot[2] - 8.0)).abs() < 1e-4 && (far[0] - pivot[0]).abs() < 1e-4, "{far:?}");
+        // a plain glide: straight from one pose to the other
+        let plain = Glide { from_pos: [0.0, 0.0, 0.0], to_pos: Some([2.0, 4.0, 6.0]), from: [0.0, 0.0, 60.0], to: [1.0, -0.5, 40.0], t0: 0.0, secs: 1.0, linear: true, orbit: None };
+        assert_eq!(plain.at(0.5), (Some([1.0, 2.0, 3.0]), 0.5, -0.25));
+        let turn = Glide { to_pos: None, ..plain };
+        assert_eq!(turn.at(1.0), (None, 1.0, -0.5));
     }
 
     /// The wheel's eased step: an even share of what is left each moment,

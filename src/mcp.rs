@@ -137,12 +137,14 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "glide_camera",
-            "Ease the camera to a pose over some seconds (smoothly, or at an even rate): position, look_at, yaw_degrees (the short way round) or turn_degrees (by that much, either way, any amount), pitch_degrees, fov_degrees. In game mode only the look moves: the walker turns where it stands (walk with hold_keys meanwhile). Seconds are the scene's: during a steady recording they pass a video frame at a time, so the motion is smooth in the video.",
+            "Ease the camera to a pose over some seconds (smoothly, or at an even rate): position, look_at, yaw_degrees (the short way round) or turn_degrees (by that much, either way, any amount), pitch_degrees, fov_degrees. Or round a point: orbit_degrees (by that much, either way; 360 is once around, a turntable when even) about `around` (a point; without it, what is in the middle of the view), the point staying where it is in the view; pitch_degrees and fov_degrees glide with it, a position or look_at given with it do not apply. In game mode only the look moves: the walker turns where it stands (walk with hold_keys meanwhile), and there is no orbit. Seconds are the scene's: during a steady recording they pass a video frame at a time, so the motion is smooth in the video.",
             json!({"type": "object", "properties": {
                 "position": {"type": "array", "items": {"type": "number"}},
                 "look_at": {"type": "array", "items": {"type": "number"}},
                 "yaw_degrees": {"type": "number"},
                 "turn_degrees": {"type": "number"},
+                "orbit_degrees": {"type": "number", "description": "Round a point by this much (360: once around)."},
+                "around": {"type": "array", "items": {"type": "number"}, "description": "The point an orbit goes round (default: what is in the middle of the view)."},
                 "pitch_degrees": {"type": "number"},
                 "fov_degrees": {"type": "number"},
                 "seconds": {"type": "number", "description": "How long (default 2)."},

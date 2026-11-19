@@ -117,6 +117,13 @@ reqs = [
     ("set_camera", {"view": "check view"}),
     ("set_camera", {"view": "no such view"}),
     ("get_scene", {}),
+    # (round a point: half way round in 0.4 s; then once around, by its command)
+    ("set_camera", {"position": [0, 2, 6], "look_at": [0, 2, 0]}),
+    ("glide_camera", {"orbit_degrees": 180, "around": [0, 2, 0], "seconds": 0.4, "even": True}),
+    ("viewer_status", {}),
+    ("set_camera", {}),
+    ("run_command", {"name": "go once around"}),
+    ("glide_camera", {"orbit_degrees": 90, "seconds": 0.2}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -257,10 +264,11 @@ def size_of(path):
         return struct.unpack(">II", open(path, "rb").read()[16:24])
     except Exception:
         return None
-def near(a, b):
+def near(a, b, by=1e-12):
     """Two positions alike but for the last bit (the MCP server reads the
-    viewer's answers with serde_json, whose floats can come back an ulp off)."""
-    return bool(a) and bool(b) and len(a) == len(b) and all(abs(x - y) <= 1e-12 for x, y in zip(a, b))
+    viewer's answers with serde_json, whose floats can come back an ulp off),
+    or to within `by`."""
+    return bool(a) and bool(b) and len(a) == len(b) and all(abs(x - y) <= by for x, y in zip(a, b))
 check(43, "out of game mode", not err(43) and (data(43) or {}).get("game") is None)
 c46 = (data(46) or {}).get("camera") or {}
 s1, ahead = still(shots[0]) if shots else ({}, False)
@@ -303,6 +311,18 @@ c73, c75 = data(73) or {}, data(75) or {}
 check(73, f"set_camera save_view keeps the camera as a view of the scene's ({c73.get('views')})", not err(73) and c73.get("saved_view") == 1 and c73.get("views") == ["check view"])
 check(75, "set_camera view goes back to it", not err(75) and near(c75.get("position"), [1.25, 2.5, 6.125]) and abs(c75.get("yaw_degrees", 0) - 20) < 1e-3 and abs(c75.get("pitch_degrees", 0) + 15) < 1e-3)
 check(76, "a view that is not there is said so, with the ones that are", err(76) and "check view" in text(76))
+g79, c81 = data(79) or {}, data(81) or {}
+check(79, f"glide_camera orbit_degrees says where it ends ({g79.get('position')})", not err(79) and near(g79.get("position"), [0, 2, -6], 1e-3) and near(g79.get("around"), [0, 2, 0]))
+# (wherever it has got to by now: on the circle about the point, at its
+# height, looking at the point)
+import math
+p81 = c81.get("position") or [0, 0, 0]
+off = math.hypot(p81[0], p81[2])
+to_point = math.degrees(math.atan2(p81[0], p81[2]))
+turned = (c81.get("yaw_degrees", 999) - to_point + 180) % 360 - 180
+check(81, f"and the camera goes round the point, as far from it and looking at it ({off:.3f} m off, {turned:+.2f} degrees from looking at it)", not err(81) and abs(off - 6) < 0.01 and abs(p81[1] - 2) < 1e-6 and abs(turned) < 0.1 and abs(c81.get("pitch_degrees", 9)) < 0.1)
+check(82, "the once-around command starts a glide", not err(82) and (data(82) or {}).get("gliding") is True)
+check(83, "an orbit about what is in the middle of the view", not err(83) and len((data(83) or {}).get("around") or []) == 3)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
