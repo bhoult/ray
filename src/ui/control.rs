@@ -651,7 +651,7 @@ impl App {
         // where it starts from: the last queued glide's end, or the camera now
         let (base_pos, [base_yaw, base_pitch, base_fov], t0) = match self.glides.back() {
             Some(g) => (g.to_pos.unwrap_or(g.from_pos), g.to, g.t0 + g.secs as f64),
-            None => (self.cam.exact(), [self.cam.yaw, self.cam.pitch, self.cam.fov], self.now()),
+            None => (self.cam.exact(), [self.cam.yaw, self.cam.pitch, self.cam.fov], self.cam_now()),
         };
         let to_pos = a.get("position").and_then(doc::as_vec3).filter(|_| self.game.is_none());
         let (mut yaw, mut pitch) = (base_yaw, base_pitch);
@@ -696,7 +696,7 @@ impl App {
             };
             let from = (base_pos, [base_yaw, base_pitch, base_fov]);
             let g = self.tour_glide(from, &views, t0, a.get("seconds").and_then(Value::as_f64).map(|s| (s as f32).clamp(0.0, 600.0)), linear).ok_or("through_views: no saved views to go through (set_camera save_view saves one)")?;
-            let out = json!({"seconds": g.secs, "starts_in": t0 - self.now(), "through": g.path.len() - 1, "position": g.to_pos.unwrap_or(base_pos), "yaw_degrees": g.to[0].to_degrees(), "pitch_degrees": g.to[1].to_degrees(), "fov_degrees": g.to[2]});
+            let out = json!({"seconds": g.secs, "starts_in": t0 - self.cam_now(), "through": g.path.len() - 1, "position": g.to_pos.unwrap_or(base_pos), "yaw_degrees": g.to[0].to_degrees(), "pitch_degrees": g.to[1].to_degrees(), "fov_degrees": g.to[2]});
             self.glides.push_back(g);
             return Ok(out);
         }
@@ -722,7 +722,7 @@ impl App {
             };
             let to_pitch = num("pitch_degrees").map_or(base_pitch, f32::to_radians);
             let g = App::orbit_glide(pivot, degrees.to_radians(), base_pos, [base_yaw, base_pitch, base_fov], to_pitch, fov, t0, secs, linear);
-            let out = json!({"seconds": secs, "starts_in": t0 - self.now(), "around": pivot, "orbit_degrees": degrees, "position": g.to_pos.unwrap_or(base_pos), "yaw_degrees": g.to[0].to_degrees(), "pitch_degrees": g.to[1].to_degrees(), "fov_degrees": fov});
+            let out = json!({"seconds": secs, "starts_in": t0 - self.cam_now(), "around": pivot, "orbit_degrees": degrees, "position": g.to_pos.unwrap_or(base_pos), "yaw_degrees": g.to[0].to_degrees(), "pitch_degrees": g.to[1].to_degrees(), "fov_degrees": fov});
             self.glides.push_back(g);
             return Ok(out);
         }
@@ -737,7 +737,7 @@ impl App {
             orbit: None,
             path: Vec::new(),
         });
-        Ok(json!({"seconds": secs, "starts_in": t0 - self.now(), "position": to_pos.unwrap_or(base_pos), "yaw_degrees": yaw.to_degrees(), "pitch_degrees": pitch.to_degrees(), "fov_degrees": fov}))
+        Ok(json!({"seconds": secs, "starts_in": t0 - self.cam_now(), "position": to_pos.unwrap_or(base_pos), "yaw_degrees": yaw.to_degrees(), "pitch_degrees": pitch.to_degrees(), "fov_degrees": fov}))
     }
 
     /// A steady recording at a size, rate and samples of its own (not the

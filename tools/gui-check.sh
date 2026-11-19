@@ -160,6 +160,12 @@ x, top = toward(sys.argv[1]), toward(sys.argv[2])
 ok = abs(x[0] - 1) < 0.01 and abs(x[1]) < 0.01 and abs(x[2]) < 0.01 and abs(x[3] - 90) < 0.1 and abs(x[4]) < 0.1 and abs(top[1] - 1) < 0.01 and abs(top[4] + 88.8) < 0.1
 sys.exit(0 if ok else 1)" "$tmp/axes.log" "$tmp/axes-top.log"; then pass "the axes: looking from +x and from above"; else fail "the axes: $(grep 'test: look' "$tmp/axes.log" "$tmp/axes-top.log" | cut -c1-150 | tr '\n' ' ')"; fi
 
+# and with the scene held still (Z): the camera is not held, so a glide goes
+# on (it kept the scene's time, and stood still with it)
+prefs "$tmp/axes-held"
+run axes-held saves/glass.json 90 RAY_TEST_CONFIG="$tmp/axes-held" RAY_TEST_PAUSE=10 RAY_TEST_LOOK_FROM=+x
+if grep -q "test: look from +x: .*yaw 90.0, pitch 0.0 degrees; gliding false" "$tmp/axes-held.log"; then pass "a glide goes on while the scene is held still"; else fail "a glide with the scene held still: $(grep 'test: look' "$tmp/axes-held.log" | cut -c1-150)"; fi
+
 # once around (View > Go once around): a second into its eight the camera is
 # an eighth of the way round the point in the middle of the view, as far
 # from it as it was

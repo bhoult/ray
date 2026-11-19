@@ -745,6 +745,10 @@ pub struct App {
     clock: Instant,
     /// the scene held still (Act::Pause): the scene's clock as it stopped
     paused: Option<f64>,
+    /// since when it is held, and how long it was held before in all (the
+    /// camera's clock runs on meanwhile: cam_now)
+    held_since: Instant,
+    held_for: f64,
     /// a top-level object whose physics changed in the inspector: it moves
     /// again at once
     pub(super) wake: Option<usize>,
@@ -947,6 +951,8 @@ impl App {
             original_on_disk: true,
             clock: Instant::now(),
             paused: None,
+            held_since: Instant::now(),
+            held_for: 0.0,
             wake: None,
             natural_mass: None,
             defaults_cache: None,
@@ -1961,6 +1967,17 @@ impl App {
         }
     }
 
+    /// The camera's clock, seconds: the scene's, but that it runs on while
+    /// the scene is held still (Z holds the scene, not the camera). Glides
+    /// and keys held over the control socket keep time on it: on the
+    /// scene's own they stood still for as long as the scene did. During a
+    /// steady recording it moves a frame of the video at a time, as the
+    /// scene's.
+    pub(super) fn cam_now(&self) -> f64 {
+        let held_now = if self.paused.is_some() && self.steady.is_none() { self.held_since.elapsed().as_secs_f64() } else { 0.0 };
+        self.now() + self.held_for + held_now
+    }
+
     /// Holds the scene still (its clock, emitters and bodies stop where they
     /// are), or lets it go on from there.
     fn pause(&mut self, on: bool) {
@@ -1969,8 +1986,10 @@ impl App {
         }
         if on {
             self.paused = Some(self.now());
+            self.held_since = Instant::now();
         } else if let Some(t) = self.paused.take() {
             self.clock_behind = self.clock.elapsed().as_secs_f64() - t;
+            self.held_for += self.held_since.elapsed().as_secs_f64();
         }
         self.say(if on { "the scene holds still (Z lets it go on)" } else { "the scene goes on" });
     }
@@ -1978,7 +1997,7 @@ impl App {
     /// The camera, easing toward a glide's pose: its position too, except
     /// in game mode (the walker moves it; it turns).
     fn glide_step(&mut self) {
-        let now = self.now();
+        let now = self.cam_now();
         // (a glide whose time is over gives way to the next, which starts
         // where and when it ended)
         while self.glides.len() > 1 && now >= self.glides[0].t0 + self.glides[0].secs as f64 {
@@ -2086,7 +2105,9 @@ impl App {
         self.stop_dolly();
         self.level_view();
         self.glides.clear();
-        if self.paused.is_some() || self.steady.is_some() {
+        // (at once while a frame is rendered whole: a glide would take the
+        // video's frames to get there)
+        if self.steady.is_some() {
             if !walking {
                 self.cam.set_exact(v.position);
             }
@@ -2099,7 +2120,7 @@ impl App {
                 to_pos: (!walking).then_some(v.position),
                 from: [self.cam.yaw, self.cam.pitch, self.cam.fov],
                 to: [yaw, v.pitch, v.fov],
-                t0: self.now(),
+                t0: self.cam_now(),
                 secs: VIEW_GLIDE_SECS,
                 linear: false,
                 orbit: None,
@@ -2160,7 +2181,7 @@ impl App {
         self.glides.clear();
         let all: Vec<usize> = (0..self.scene.views.len()).collect();
         let from: Pose = (self.cam.exact(), [self.cam.yaw, self.cam.pitch, self.cam.fov]);
-        let Some(g) = self.tour_glide(from, &all, self.now(), None, false) else {
+        let Some(g) = self.tour_glide(from, &all, self.cam_now(), None, false) else {
             self.say("no views to fly through (Ctrl+Shift+1 saves this one)");
             return false;
         };
@@ -2215,7 +2236,7 @@ impl App {
         self.level_view();
         self.glides.clear();
         let from = [self.cam.yaw, self.cam.pitch, self.cam.fov];
-        self.glides.push_back(Self::orbit_glide(pivot, std::f32::consts::TAU, self.cam.exact(), from, from[1], from[2], self.now(), AROUND_SECS, true));
+        self.glides.push_back(Self::orbit_glide(pivot, std::f32::consts::TAU, self.cam.exact(), from, from[1], from[2], self.cam_now(), AROUND_SECS, true));
         self.say(format!("once around {} in {AROUND_SECS:.0} s (a fly key or a drag in the view takes the camera back; F10 records it)", if selected.is_some() { "the selection" } else { "the middle of the view" }));
     }
 
@@ -3406,7 +3427,7 @@ impl App {
         };
         let turn = (yaw - self.cam.yaw + pi).rem_euclid(tau) - pi;
         let from = [self.cam.yaw, self.cam.pitch, self.cam.fov];
-        self.glides.push_back(Self::orbit_glide(pivot, turn, self.cam.exact(), from, pitch, from[2], self.now(), 0.35, false));
+        self.glides.push_back(Self::orbit_glide(pivot, turn, self.cam.exact(), from, pitch, from[2], self.cam_now(), 0.35, false));
     }
 
     /// Move / Rotate / Scale buttons in the view's corner, while an object
@@ -4433,7 +4454,7 @@ impl App {
         if self.held.is_empty() {
             return;
         }
-        let now = self.now();
+        let now = self.cam_now();
         let pos = self.view_rect.center();
         let mut shift = false;
         for (name, until, down) in &mut self.held {
@@ -4463,7 +4484,7 @@ impl App {
     /// (lmb, rmb) for `seconds`, as if pressed: one already held is held
     /// longer (pressed once).
     pub(super) fn hold(&mut self, keys: &[String], seconds: f32) {
-        let until = self.now() + seconds.clamp(0.0, 600.0) as f64;
+        let until = self.cam_now() + seconds.clamp(0.0, 600.0) as f64;
         for k in keys {
             let k = k.to_lowercase();
             match self.held.iter_mut().find(|h| h.0 == k) {
