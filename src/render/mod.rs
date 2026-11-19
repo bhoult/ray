@@ -1357,6 +1357,57 @@ mod tests {
         assert!(resized == fresh.frame.as_ref().unwrap().rgba(), "a frame resized in place draws differently");
     }
 
+    /// An edit goes to the GPU as the scene buffer's first part alone, the
+    /// surfaces and the terrain it has staying where they are: what it then
+    /// draws is what a GPU that was handed the edited scene whole draws.
+    #[test]
+    fn an_edit_in_place_draws_what_a_fresh_upload_does() {
+        let Ok(kept) = Gpu::headless() else {
+            eprintln!("no GPU: uploads are not compared");
+            return;
+        };
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let ball = |x: f32, y: f32| serde_json::json!({ "type": "revolve", "position": [x, y, 0], "profile": [[0, -0.6], [0.6, -0.6, h], [0.6, 0], [0.6, 0.6, h], [0, 0.6]], "degree": 2, "knots": [0, 0, 0, 0.5, 0.5, 1, 1, 1] });
+        let objects = |x: f32, extra: usize| {
+            let mut v = vec![
+                serde_json::json!({ "type": "terrain", "size": 60, "resolution": 64, "height": 2, "base": 0 }),
+                ball(-1.2, 2.6),
+                ball(x, 2.6),
+                serde_json::json!({ "type": "difference", "position": [1.4, 2.6, 0], "children": [{ "type": "box", "size": [1, 1, 1] }, ball(0.3, 0.3)] }),
+            ];
+            v.extend((0..extra).map(|k| serde_json::json!({ "type": "sphere", "radius": 0.15, "position": [k as f32 * 0.4 - 2.0, 3.6, 0] })));
+            serde_json::json!({ "environment": { "preset": "golden" }, "objects": v })
+        };
+        // (one compile cache, as the viewer has: an edited scene's surfaces
+        // and terrain are the same ones)
+        let mut cache = TerrainCache::default();
+        let cam = Camera::new(Vec3::new(0.0, 3.2, 5.0), 0.0, -0.15, 55.0);
+        let still = Waves::default();
+        let s = Settings { device: Device::Gpu, ..Settings::default() };
+        let mut kept = Renderer { gpu: Some(kept), ..Renderer::new() };
+        let image = |r: &mut Renderer, sc: &Scene, id: u64| {
+            for _ in 0..2 {
+                r.render(sc, &cam, &s, 96, 54, id, &View::default(), &still);
+            }
+            assert!(r.stats.gpu_share > 0.99, "the GPU should draw it all");
+            r.frame.as_ref().unwrap().rgba()
+        };
+        // the scene, an object moved, then ten more objects (the first part
+        // longer), then back: each through the buffer as the last left it
+        let mut last = Vec::new();
+        for (id, (x, extra)) in [(0.2, 0), (0.6, 0), (0.6, 10), (0.2, 0)].into_iter().enumerate() {
+            let sc = Scene::from_value(&objects(x, extra), &mut cache).unwrap();
+            assert!(sc.problems.is_empty(), "{:?}", sc.problems);
+            let a = image(&mut kept, &sc, id as u64 + 1);
+            // (a renderer whose GPU has seen nothing of the scene's)
+            let mut fresh = Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+            let b = image(&mut fresh, &sc, 100);
+            assert!(a == b, "edit {id}: drawn through the kept buffer it differs from a fresh upload");
+            assert!(id == 0 || a != last, "edit {id} changed nothing in the picture");
+            last = a;
+        }
+    }
+
     /// The GPU draws what the CPU does: small scenes of every kind of thing
     /// the renderers handle differently, on both, compared as
     /// tools/parity.sh does (more than 1% of the pixels visibly different

@@ -106,6 +106,9 @@ pub struct Gpu {
     terrains: Vec<std::sync::Arc<crate::scene::terrain::Terrain>>,
     /// and the flame grids after them
     grids: Vec<std::sync::Arc<crate::scene::flame::FlameGrid>>,
+    /// the NURBS surfaces in the scene buffer's second part, and where (an
+    /// edit that leaves them be writes only the first part)
+    surfaces: Option<codegen::Surfaces>,
     scene_id: u64,
     pub error: Option<String>,
     pub compile_ms: f32,
@@ -182,6 +185,7 @@ impl Gpu {
             tables: Vec::new(),
             terrains: Vec::new(),
             grids: Vec::new(),
+            surfaces: None,
             scene_id: u64::MAX,
             error: None,
             compile_ms: 0.0,
@@ -235,11 +239,12 @@ impl Gpu {
             return self.kernel(spec).is_some() && self.scene_buf.is_some() && self.error.is_none();
         }
         self.scene_id = scene_id;
-        let up = codegen::build(scene, &self.terrains, &self.grids);
+        let up = codegen::build(scene, &self.terrains, &self.grids, self.surfaces.as_ref());
         let max = self.device.limits().max_storage_buffer_binding_size as usize;
-        if up.terrain.len() * 4 > max || up.scene.len() * 4 > max {
+        let words = up.surfaces.end();
+        if up.terrain.len() * 4 > max || words * 4 > max {
             // (the bigger of the two is the one that does not fit)
-            let mb = (up.terrain.len().max(up.scene.len()) * 4) >> 20;
+            let mb = (up.terrain.len().max(words) * 4) >> 20;
             self.error = Some(format!("scene too large for one GPU buffer ({mb} MB, at most {} MB)", max >> 20));
             self.pipeline = None;
             self.special.clear();
@@ -254,15 +259,35 @@ impl Gpu {
         }
         self.kernels(spec);
         let storage = wgpu::BufferUsages::STORAGE;
-        self.scene_buf = Some(self.buffer("ray scene", &up.scene, storage));
+        // the scene buffer: its first part written again; a new buffer, with
+        // the surfaces' part too, only when that part is other surfaces,
+        // elsewhere, or there is no buffer yet. (Then the bind group stays
+        // as well: a new 55 MB buffer for every frame of a drag took the
+        // bonsai 17 ms, beside the 23 of building its words.)
+        let size = (words * 4) as u64;
+        match (&up.surface_words, &self.scene_buf) {
+            (None, Some(buf)) if buf.size() == size => self.queue.write_buffer(buf, 0, bytemuck_words(&up.scene)),
+            (part, _) => {
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ray scene"), size, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                self.queue.write_buffer(&buf, 0, bytemuck_words(&up.scene));
+                // (its words made again if the buffer was lost with them in it)
+                let part = part.clone().unwrap_or_else(|| up.surfaces.rebuild());
+                if !part.is_empty() {
+                    self.queue.write_buffer(&buf, up.surfaces.at as u64 * 4, bytemuck_words(&part));
+                }
+                self.scene_buf = Some(buf);
+                self.bind = None;
+            }
+        }
+        self.surfaces = Some(up.surfaces);
         if !up.terrain_same || self.terrain_buf.is_none() {
             self.terrain_buf = Some(self.buffer("ray terrain", &up.terrain, storage));
             self.terrains = up.terrains.clone();
             self.grids = up.grids.clone();
+            self.bind = None;
         }
         self.layout_info = up.layout;
         self.tables = up.tables.clone();
-        self.bind = None;
         self.kernel(spec).is_some() && self.error.is_none()
     }
 

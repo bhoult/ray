@@ -43,7 +43,15 @@ pub struct Layout {
 pub struct Upload {
     /// the generated part of the shader (the library is prepended)
     pub generated: String,
+    /// the scene buffer's first part, which every edit writes again: the
+    /// objects, their BVH, the materials, the programs' numbers, the clouds
     pub scene: Vec<u32>,
+    /// its second part, the NURBS surfaces (`Surfaces`): which they are and
+    /// where; and their words, unless the GPU has them there already (then
+    /// an edit writes only the first part: the bonsai's surfaces are 55 MB,
+    /// and building and uploading them again took 40 ms of every edit)
+    pub surfaces: Surfaces,
+    pub surface_words: Option<Vec<u32>>,
     pub terrain: Vec<u32>,
     pub layout: Layout,
     /// per object, where its anchor table's header word is in `scene` (0:
@@ -58,6 +66,62 @@ pub struct Upload {
     /// the flame grids `terrain` holds after the maps, in order (uploaded
     /// again only with the maps)
     pub grids: Vec<Arc<crate::scene::flame::FlameGrid>>,
+}
+
+/// The NURBS surfaces in a scene buffer's second part: each once, however
+/// many objects are of it (objects of one definition share the surface),
+/// its patches, pieces and BVH nodes, and its distance grid when a distance
+/// program measures it. The part begins `at` words in, leaving the first
+/// part room to grow without moving it, and is `len` words long.
+#[derive(Default)]
+pub struct Surfaces {
+    /// the surfaces, and whether each has its grid with it
+    pub list: Vec<(Arc<crate::scene::nurbs::Nurbs>, bool)>,
+    /// where each one's patches, pieces, nodes and grid (0: none) begin,
+    /// from the part's start
+    offsets: Vec<[u32; 4]>,
+    pub at: usize,
+    pub len: usize,
+}
+
+impl Surfaces {
+    /// Whether these are the surfaces `list` names, in its order.
+    fn holds(&self, list: &[(Arc<crate::scene::nurbs::Nurbs>, bool)]) -> bool {
+        self.list.len() == list.len() && self.list.iter().zip(list).all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
+    }
+
+    /// The part's words for `list`, and where each surface is in them.
+    fn words(list: &[(Arc<crate::scene::nurbs::Nurbs>, bool)]) -> (Vec<u32>, Vec<[u32; 4]>) {
+        let mut s = Vec::new();
+        let mut offsets = Vec::with_capacity(list.len());
+        for (sf, grid) in list {
+            let (off_p, off_pc, off_n) = put_surface(&mut s, sf);
+            // its distance grid (lib.wgsl nb_sdf)
+            let off_g = if *grid {
+                let g = crate::render::nurbs::grid(sf);
+                let at = s.len() as u32;
+                s.extend([f(g.lo.x), f(g.lo.y), f(g.lo.z), g.n as u32, f(g.cell.x), f(g.cell.y), f(g.cell.z), f(g.slack)]);
+                s.extend(g.values.iter().map(|&v| f(v)));
+                at
+            } else {
+                0
+            };
+            offsets.push([off_p, off_pc, off_n, off_g]);
+        }
+        // (whole vec4s: lib.wgsl S4 reads the last block's last words)
+        s.resize(s.len().next_multiple_of(4), 0);
+        (s, offsets)
+    }
+
+    /// The part's words anew (a buffer made again for surfaces it had).
+    pub fn rebuild(&self) -> Vec<u32> {
+        Surfaces::words(&self.list).0
+    }
+
+    /// The scene buffer's length with this part, in words.
+    pub fn end(&self) -> usize {
+        (self.at + self.len).max(4)
+    }
 }
 
 /// The whole shader for a scene's generated part (Upload::generated).
@@ -424,8 +488,14 @@ fn put_surface(s: &mut Vec<u32>, surf: &crate::scene::nurbs::Nurbs) -> (u32, u32
 }
 
 /// The upload for `scene`; `held` are the terrain maps the GPU has already
-/// (Upload::terrain_same).
-pub fn build(scene: &Scene, held: &[Arc<crate::scene::terrain::Terrain>], held_grids: &[Arc<crate::scene::flame::FlameGrid>]) -> Upload {
+/// (Upload::terrain_same), `held_surfaces` the surfaces in its scene buffer
+/// (Upload::surface_words).
+pub fn build(
+    scene: &Scene,
+    held: &[Arc<crate::scene::terrain::Terrain>],
+    held_grids: &[Arc<crate::scene::flame::FlameGrid>],
+    held_surfaces: Option<&Surfaces>,
+) -> Upload {
     // ---- programs: one function per distinct structure
     let mut structures: HashMap<String, u32> = HashMap::new();
     let mut functions = String::new();
@@ -496,6 +566,36 @@ pub fn build(scene: &Scene, held: &[Arc<crate::scene::terrain::Terrain>], held_g
         }
     }
 
+    // ---- the NURBS surfaces, each once: the ones the buffer holds already
+    // stay where they are
+    let mut list: Vec<(Arc<crate::scene::nurbs::Nurbs>, bool)> = Vec::new();
+    let mut place: HashMap<*const crate::scene::nurbs::Nurbs, usize> = HashMap::new();
+    for o in &scene.objects {
+        let (surfs, grid): (&[Arc<crate::scene::nurbs::Nurbs>], bool) = match &o.shape {
+            Shape::Nurbs { surf, .. } => (std::slice::from_ref(surf), false),
+            Shape::Sdf(p) => (&p.surfaces, true),
+            _ => (&[], false),
+        };
+        for sf in surfs {
+            let k = *place.entry(Arc::as_ptr(sf)).or_insert_with(|| {
+                list.push((sf.clone(), false));
+                list.len() - 1
+            });
+            list[k].1 |= grid;
+        }
+    }
+    let kept = held_surfaces.is_some_and(|h| h.holds(&list));
+    let (mut surface_words, offsets) = match held_surfaces {
+        Some(h) if kept => (None, h.offsets.clone()),
+        _ => {
+            let (w, o) = Surfaces::words(&list);
+            (Some(w), o)
+        }
+    };
+    // (where a surface's offsets are written in the first part: they are
+    // from the surfaces' part's start until that is placed, below)
+    let mut fix: Vec<usize> = Vec::new();
+
     // ---- the scene buffer
     let mut s: Vec<u32> = Vec::new();
     let mut lay = Layout { n_objects: scene.objects.len() as u32, off_objects: 0, ..Default::default() };
@@ -564,7 +664,9 @@ pub fn build(scene: &Scene, held: &[Arc<crate::scene::terrain::Terrain>], held_g
     fn same<T>(a: &[Arc<T>], b: &[Arc<T>]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y))
     }
-    let terrain_same = !(terrains.is_empty() && grids.is_empty()) && same(&terrains, held) && same(&grids, held_grids);
+    // (none now and none held is the same too: the GPU's one-word buffer
+    // stays, and its bind group with it)
+    let terrain_same = same(&terrains, held) && same(&grids, held_grids);
     let mut t: Vec<u32> = Vec::new();
     let mut len = 0usize;
     let mut put = |t: &mut Vec<u32>, words: &mut dyn Iterator<Item = u32>, n: usize| {
@@ -621,28 +723,15 @@ pub fn build(scene: &Scene, held: &[Arc<crate::scene::terrain::Terrain>], held_g
         s.resize(s.len().next_multiple_of(4), 0);
         let base = s.len() as u32;
         s.extend(params.iter().map(|v| v.to_bits()));
-        // its NURBS leaves' surfaces after its numbers (each once), and where
-        // they are into the words left for them
+        // where its NURBS leaves' surfaces and their grids are, into the
+        // words left for them among its numbers
         if let Shape::Sdf(p) = &o.shape {
-            let mut placed: Vec<Option<[u32; 5]>> = vec![None; p.surfaces.len()];
             for &(k, surf) in surfs {
-                let w = match placed[surf as usize] {
-                    Some(w) => w,
-                    None => {
-                        let sf = &p.surfaces[surf as usize];
-                        let (off_p, off_pc, off_n) = put_surface(&mut s, sf);
-                        // and its distance grid (lib.wgsl nb_sdf)
-                        let g = crate::render::nurbs::grid(sf);
-                        let off_g = s.len() as u32;
-                        s.extend([f(g.lo.x), f(g.lo.y), f(g.lo.z), g.n as u32, f(g.cell.x), f(g.cell.y), f(g.cell.z), f(g.slack)]);
-                        s.extend(g.values.iter().map(|&v| f(v)));
-                        let w = [off_p, off_pc, off_n, sf.solid as u32 | ((sf.orient < 0.0) as u32) << 1, off_g];
-                        placed[surf as usize] = Some(w);
-                        w
-                    }
-                };
+                let sf = &p.surfaces[surf as usize];
+                let [off_p, off_pc, off_n, off_g] = offsets[place[&Arc::as_ptr(sf)]];
                 let at = base as usize + k;
-                s[at..at + 5].copy_from_slice(&w);
+                s[at..at + 5].copy_from_slice(&[off_p, off_pc, off_n, sf.solid as u32 | ((sf.orient < 0.0) as u32) << 1, off_g]);
+                fix.extend([at, at + 1, at + 2, at + 4]);
             }
         }
         let kind = match &o.shape {
@@ -679,13 +768,15 @@ pub fn build(scene: &Scene, held: &[Arc<crate::scene::terrain::Terrain>], held_g
                     s[at + 21] = prog.anchored as u32;
                 }
             }
-            // lib.wgsl's nb_*: the patches, pieces and nodes follow in S
+            // lib.wgsl's nb_*: its patches, pieces and nodes are in S's
+            // second part
             Shape::Nurbs { surf, c, rot, s: scale } => {
-                let (off_p, off_pc, off_n) = put_surface(&mut s, surf);
+                let [off_p, off_pc, off_n, _] = offsets[place[&Arc::as_ptr(surf)]];
                 s[at + 7] = f(surf.size);
                 put3(&mut s, at + 16, *c, f(*scale));
                 let flags = surf.solid as u32 | ((surf.orient < 0.0) as u32) << 1;
                 s[at + 20..at + 24].copy_from_slice(&[off_p, off_pc, off_n, flags]);
+                fix.extend([at + 20, at + 21, at + 22]);
                 rows(&mut s, at + 24, *rot, Vec3::ZERO);
             }
             _ => {}
@@ -728,7 +819,24 @@ pub fn build(scene: &Scene, held: &[Arc<crate::scene::terrain::Terrain>], held_g
     }
     // (whole vec4s: lib.wgsl S4 reads the last block's last words)
     s.resize(s.len().max(4).next_multiple_of(4), 0);
-    Upload { generated, scene: s, terrain: t, layout: lay, tables, terrains, terrain_same, grids }
+    // the surfaces' part after this one: where the buffer has it, while this
+    // part still fits ahead of it; else further on, with room for this part
+    // to grow by half (and then the surfaces' words go up again, as they do
+    // when they are other surfaces)
+    let len = surface_words.as_ref().map_or_else(|| held_surfaces.map_or(0, |h| h.len), Vec::len);
+    let at = match held_surfaces {
+        Some(h) if kept && h.at >= s.len() => h.at,
+        _ => {
+            if surface_words.is_none() {
+                surface_words = Some(Surfaces::words(&list).0);
+            }
+            (s.len() + s.len() / 2 + 1024).next_multiple_of(4)
+        }
+    };
+    for i in fix {
+        s[i] += at as u32;
+    }
+    Upload { generated, scene: s, surfaces: Surfaces { list, offsets, at, len }, surface_words, terrain: t, layout: lay, tables, terrains, terrain_same, grids }
 }
 
 /// A matrix as three vec4 rows, `w` carrying the translation.
@@ -746,7 +854,7 @@ mod tests {
     fn upload(objects: serde_json::Value) -> Upload {
         let sc = Scene::from_value(&serde_json::json!({ "objects": objects }), &mut TerrainCache::default()).unwrap();
         assert!(sc.problems.is_empty(), "{:?}", sc.problems);
-        build(&sc, &[], &[])
+        build(&sc, &[], &[], None)
     }
 
     fn functions(u: &Upload) -> usize {
@@ -766,6 +874,53 @@ mod tests {
         };
         assert_eq!(functions(&upload(serde_json::json!([pad(5, 0.0), pad(5, 2.0), pad(5, 4.0)]))), 1);
         assert_eq!(functions(&upload(serde_json::json!([pad(5, 0.0), pad(6, 2.0)]))), 2);
+    }
+
+    /// The NURBS surfaces go into the scene buffer once each, in a part of
+    /// their own, and stay there: an edit that leaves them be builds and
+    /// uploads only the first part (the bonsai's surfaces are 55 MB, built
+    /// and uploaded again for every frame of a drag). Objects of one
+    /// definition share one surface's words; the first part can grow into
+    /// the room left for it, and past that the surfaces move.
+    #[test]
+    fn surfaces_are_uploaded_once_and_stay() {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let ball = |x: f32| serde_json::json!({ "type": "revolve", "position": [x, 0, 0], "profile": [[0, -0.6], [0.6, -0.6, h], [0.6, 0], [0.6, 0.6, h], [0, 0.6]], "degree": 2, "knots": [0, 0, 0, 0.5, 0.5, 1, 1, 1] });
+        let cut = |x: f32| serde_json::json!({ "type": "difference", "position": [x, 0, 3], "children": [{ "type": "box", "size": [1, 1, 1] }, ball(0.0)] });
+        let mut cache = TerrainCache::default();
+        let mut scene = |objects: serde_json::Value| Scene::from_value(&serde_json::json!({ "objects": objects }), &mut cache).unwrap();
+        // where object `i`'s surface is (a NURBS object's words 20 to 22)
+        let surface_of = |u: &Upload, i: usize| u.scene[i * OBJ + 20..i * OBJ + 23].to_vec();
+        let one = build(&scene(serde_json::json!([ball(0.0)])), &[], &[], None);
+        let first = build(&scene(serde_json::json!([ball(0.0), ball(2.0), ball(4.0), cut(0.0)])), &[], &[], None);
+        let part = first.surface_words.as_ref().expect("the surfaces go up with the first upload");
+        // (the three balls are one surface; the boolean's ball is the same
+        // one again, with its distance grid)
+        assert_eq!(first.surfaces.list.len(), 1, "objects of one definition share a surface");
+        assert!(first.surfaces.list[0].1, "a surface a program measures has its grid");
+        let grid = 8 + crate::render::nurbs::GRID.pow(3);
+        assert_eq!(part.len(), (one.surfaces.len + grid).next_multiple_of(4), "one surface's words and its grid, whatever the objects");
+        assert_eq!(surface_of(&first, 0), surface_of(&first, 2));
+        assert!(first.surfaces.at >= first.scene.len() && surface_of(&first, 0)[0] as usize >= first.surfaces.at, "the surfaces come after the first part");
+        // an object moved: the surfaces as they are, where they are
+        let moved = build(&scene(serde_json::json!([ball(0.0), ball(2.5), ball(4.0), cut(0.0)])), &[], &[], Some(&first.surfaces));
+        assert!(moved.surface_words.is_none(), "an edit that leaves the surfaces be does not upload them");
+        assert_eq!((moved.surfaces.at, moved.surfaces.len), (first.surfaces.at, first.surfaces.len));
+        assert_eq!(surface_of(&moved, 1), surface_of(&first, 1));
+        assert_ne!(moved.scene, first.scene, "the first part has the object's new place");
+        // objects added until the first part outgrows its room: the surfaces move on
+        let many: Vec<_> = (0..200).map(|k| serde_json::json!({ "type": "sphere", "position": [k as f32, 0, 9] })).chain([ball(0.0), cut(0.0)]).collect();
+        let grown = build(&scene(serde_json::json!(many)), &[], &[], Some(&moved.surfaces));
+        assert!(grown.scene.len() > moved.surfaces.at, "(the test's scene must outgrow the room)");
+        assert!(grown.surface_words.is_some() && grown.surfaces.at >= grown.scene.len(), "outgrown, the surfaces go up again further on");
+        // another surface: its words go up
+        let other = build(&scene(serde_json::json!([ball(0.0), { "type": "revolve" }])), &[], &[], Some(&first.surfaces));
+        assert!(other.surface_words.is_some() && other.surfaces.list.len() == 2);
+        // none at all: a first part alone, written in place while it fits
+        let plain = build(&scene(serde_json::json!([{ "type": "box" }])), &[], &[], None);
+        assert!(plain.surfaces.len == 0 && plain.surface_words.as_ref().is_some_and(Vec::is_empty));
+        let again = build(&scene(serde_json::json!([{ "type": "box", "position": [1, 0, 0] }])), &[], &[], Some(&plain.surfaces));
+        assert!(again.surface_words.is_none() && again.surfaces.at == plain.surfaces.at);
     }
 
     /// The NURBS code is compiled in when a surface is only inside a
