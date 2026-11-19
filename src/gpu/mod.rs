@@ -186,9 +186,12 @@ impl Gpu {
 
     /// A device of its own (headless rendering).
     pub fn headless() -> Result<Gpu, String> {
-        // Vulkan (probing every backend took longer at start), else any
+        // Vulkan (probing every backend took longer at start), else any;
+        // WGPU_DEBUG=1 puts the WGSL source in the shader (a profiler's
+        // hot spots by line)
         let find = |backends: wgpu::Backends| {
-            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::from_env().unwrap_or(backends), ..Default::default() });
+            let flags = wgpu::InstanceFlags::from_build_config().with_env();
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::from_env().unwrap_or(backends), flags, ..Default::default() });
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }))
         };
         let adapter = find(wgpu::Backends::PRIMARY).or_else(|_| find(wgpu::Backends::all())).map_err(|e| format!("no GPU adapter: {e}"))?;
