@@ -24,6 +24,16 @@ const UP_AFTER: u32 = 8;
 /// window's (the image handed over and drawn).
 pub const SHARE: f32 = 0.85;
 
+/// After frames ran late at a fraction, it is not gone back up to for this
+/// many moving frames (half a second at 60 a second), and for twice as many
+/// each time it is tried again and they run late again, up to HOLD_MOST.
+/// Without this the fraction went up again after UP_AFTER good frames at the
+/// lower one, met the same late frames, and came down, several times a
+/// second: a frame's time is not always its pixels' (at one size the GPU
+/// took 25 ms instead of 4 every third frame, at the next size down never).
+const HOLD_FIRST: u32 = 30;
+const HOLD_MOST: u32 = 240;
+
 pub struct Motion {
     /// the fraction of the still view's resolution, each way, a moving view
     /// is drawn at
@@ -38,11 +48,24 @@ pub struct Motion {
     /// what the still view's last pass took, the whole resolution (0: none
     /// timed yet)
     still_ms: f32,
+    /// a moving frame has been timed (ever)
+    timed: bool,
+    /// the fraction frames last ran late at (infinite: none): not gone up
+    /// to for `hold` more moving frames, then tried again, alone; `held`:
+    /// how long the hold was; `retry`: it is being tried again now
+    ceiling: f32,
+    hold: u32,
+    held: u32,
+    retry: bool,
+    /// the fraction it last went up from (frames were in time there), and
+    /// the frames since it did
+    good: f32,
+    up_for: u32,
 }
 
 impl Default for Motion {
     fn default() -> Motion {
-        Motion { scale: 1.0, ms: 0.0, n: 0, fresh: false, still_ms: 0.0 }
+        Motion { scale: 1.0, ms: 0.0, n: 0, fresh: false, still_ms: 0.0, timed: false, ceiling: f32::INFINITY, hold: 0, held: 0, retry: false, good: 0.0, up_for: u32::MAX }
     }
 }
 
@@ -66,27 +89,55 @@ impl Motion {
         if !(ms > 0.0 && budget > 0.0) {
             return;
         }
+        self.timed = true;
+        self.hold = self.hold.saturating_sub(1);
+        self.up_for = self.up_for.saturating_add(1);
         if std::mem::take(&mut self.fresh) {
             return;
         }
         self.ms = if self.n == 0 { ms } else { self.ms + (ms - self.ms) * 0.35 };
         self.n += 1;
         let most = most.clamp(MIN_SCALE, 1.0);
+        // in time for a while where frames ran late before: they no longer do
+        if self.scale >= self.ceiling * 0.999 && self.n >= 2 * UP_AFTER && self.ms <= budget * 1.1 && ms <= budget * 1.6 {
+            (self.ceiling, self.held, self.retry) = (f32::INFINITY, 0, false);
+        }
         // late (one frame far over, or over on average): fewer pixels at
-        // once, as many fewer as the time is over
+        // once, as many fewer as the time is over; and not back up to this
+        // fraction for a while
         let late = if ms > budget * 1.6 { ms } else { self.ms };
         if late > budget * 1.1 {
-            let to = step_under(self.scale * (budget * 0.92 / late).sqrt(), most);
+            let mut to = step_under(self.scale * (budget * 0.92 / late).sqrt(), most);
+            // (just come up from a fraction that was in time: back to that
+            // one, not lower)
+            if self.up_for <= 2 * UP_AFTER && self.good < self.scale {
+                to = to.max(self.good);
+            }
             if to < self.scale {
+                // tried again where frames ran late before, and they did
+                // again: longer until the next try
+                let again = self.retry && self.scale >= self.ceiling * 0.999;
+                self.held = if again { (self.held * 2).clamp(HOLD_FIRST, HOLD_MOST) } else { HOLD_FIRST };
+                (self.ceiling, self.hold, self.retry) = (self.scale, self.held, false);
                 self.set(to);
                 return;
             }
         }
         // room to spare, for a few frames now: more pixels, to where they
-        // should take nine tenths of the time
+        // should take nine tenths of the time (short of where frames ran
+        // late a moment ago)
         if self.n >= UP_AFTER && self.ms < budget * 0.72 && self.scale < most {
-            let to = step_under(self.scale * (budget * 0.9 / self.ms).sqrt(), most);
+            // (short of where frames ran late while that holds; then up to
+            // there and no further until frames are in time there)
+            let below = match self.ceiling.is_finite() {
+                true if self.hold > 0 => step_under(self.ceiling * 0.999, most),
+                true => self.ceiling.min(most),
+                false => most,
+            };
+            let to = step_under(self.scale * (budget * 0.9 / self.ms).sqrt(), most).min(below);
             if to > self.scale {
+                self.retry = to >= self.ceiling * 0.999;
+                (self.good, self.up_for) = (self.scale, 0);
                 self.set(to);
             }
         }
@@ -100,6 +151,15 @@ impl Motion {
         if ms > 0.0 {
             self.still_ms = ms;
         }
+    }
+
+    /// A pass of the still view took `ms`, but a moving frame is drawn
+    /// another way (a path-traced view moves in direct light): it takes no
+    /// longer than that, which is something to start from the first time
+    /// the view moves; after that, motion starts at the fraction it last
+    /// had.
+    pub fn still_unlike(&mut self, ms: f32) {
+        self.still_ms = if self.timed { 0.0 } else { ms.max(0.0) };
     }
 
     /// The view starts to move. What the still view's last pass took says
@@ -182,6 +242,51 @@ mod tests {
         m.still(budget / (was * was));
         m.start(budget, 1.0);
         assert_eq!(m.scale, was);
+        // nor does a still view whose passes are unlike a moving frame
+        // (path traced, moving in direct light), whatever they took
+        m.still(4000.0);
+        m.still_unlike(4000.0);
+        m.start(budget, 1.0);
+        assert_eq!(m.scale, was);
+        // (but the first time a view moves, it is something to start from)
+        let mut first = Motion::default();
+        first.still_unlike(400.0);
+        first.start(budget, 1.0);
+        assert!(first.scale < 0.3, "{}", first.scale);
+    }
+
+    /// Frames that run late at one fraction though the pixels say they
+    /// should not (every third one takes 25 ms more there): down, and not
+    /// back up to it for two seconds' frames, then tried again.
+    #[test]
+    fn does_not_go_back_to_where_frames_ran_late() {
+        let budget = 1000.0 / 60.0 * SHARE;
+        let mut m = Motion::default();
+        let top = STEP.powi(-1);
+        let mut frame = 0;
+        // 11 ms at the whole resolution; from `top` up, every third frame 25 ms more
+        let mut run = |m: &mut Motion, frames: usize| -> Vec<f32> {
+            (0..frames)
+                .map(|_| {
+                    frame += 1;
+                    let spike = if m.scale >= top && frame % 3 == 0 { 25.0 } else { 0.0 };
+                    m.frame(11.0 * m.scale * m.scale + spike, budget, 1.0);
+                    m.scale
+                })
+                .collect()
+        };
+        // ten seconds of it: at the fraction below nearly all the time,
+        // the late one tried a handful of times (after half a second, a
+        // second, two, four), each try a few frames and straight back
+        let scales = run(&mut m, 600);
+        let below = step_under(top * 0.999, 1.0);
+        let at = |s: f32| scales[60..].iter().filter(|&&x| x == s).count();
+        let tries: Vec<usize> = (61..600).filter(|&i| scales[i - 1] < top && scales[i] >= top).collect();
+        assert!(at(below) > 500, "{} of 540 frames at the fraction below; tries at {tries:?}", at(below));
+        assert!((2..=5).contains(&tries.len()), "tries at {tries:?}");
+        // (each try later after the last than the one before)
+        assert!(tries.windows(3).all(|w| w[2] - w[1] > w[1] - w[0]), "tries at {tries:?}");
+        assert!(scales[60..].iter().all(|&s| s >= below), "a try that fails goes back to where it came from, not lower");
     }
 
     #[test]

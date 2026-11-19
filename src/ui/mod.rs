@@ -751,6 +751,10 @@ pub struct App {
     /// they were then: the camera, the document, the settings that change
     /// the traced image
     last_change: Instant,
+    /// when the compiled scene last changed, whatever changed it (an
+    /// emitter's copies too, which are no edit), and which it was
+    scene_changed: Instant,
+    seen_scene: u64,
     last_pose: [f32; 18],
     last_version: u64,
     last_trace: Settings,
@@ -1004,6 +1008,8 @@ impl App {
             dolly: [0.0; 3],
             dolly_until: Instant::now(),
             last_change: Instant::now(),
+            scene_changed: Instant::now(),
+            seen_scene: 0,
             last_pose: [0.0; 18],
             last_version: 0,
             last_trace: settings.trace_key(),
@@ -4107,6 +4113,12 @@ impl App {
             self.last_version = self.doc.version;
             self.last_trace = trace;
         }
+        // (and a scene that changes by itself: a fountain's drops are no
+        // edit and no falling body, but the image starts anew with each)
+        if self.scene_id != self.seen_scene {
+            self.seen_scene = self.scene_id;
+            self.scene_changed = Instant::now();
+        }
         let mut s = self.settings;
         // a steady recording's frame accumulates its samples and stops there
         // (on, it kept the GPU from the window)
@@ -4120,10 +4132,13 @@ impl App {
         if self.moving() {
             s.spp = 1;
         }
-        // a path-traced view in motion: direct light (a sample a pixel of
-        // path tracing is speckle). Not for a picture asked for over the
-        // control socket: that is of the view as it is set
-        if self.active() && s.motion_direct && s.mode == Mode::PathTrace && self.shots.is_empty() {
+        // a path-traced view that cannot gather samples, in motion or of a
+        // scene that keeps changing by itself: direct light (a sample a
+        // pixel of path tracing is speckle). Not for a picture asked for
+        // over the control socket (that is of the view as it is set), nor
+        // a frame rendered whole
+        let restless = self.steady.is_none() && self.paused.is_none() && self.scene_changed.elapsed().as_secs_f32() < 0.15;
+        if (self.active() || restless) && s.motion_direct && s.mode == Mode::PathTrace && self.shots.is_empty() {
             s.mode = Mode::Direct;
         }
         // the view starts to move: the fraction of the resolution it moves
@@ -4466,7 +4481,13 @@ impl eframe::App for App {
                 let most = self.settings.motion_scale;
                 let was = self.motion.scale;
                 if !out.live {
-                    self.motion.still(out.pass_ms / out.stats.spp.max(1) as f32);
+                    // (a path-traced view moves in direct light: its still
+                    // passes say nothing of a moving frame's time)
+                    if self.settings.motion_direct && self.settings.mode == Mode::PathTrace {
+                        self.motion.still_unlike(out.pass_ms / out.stats.spp.max(1) as f32);
+                    } else {
+                        self.motion.still(out.pass_ms / out.stats.spp.max(1) as f32);
+                    }
                 } else if out.live && out.image.size == [self.motion_size.0.max(8), self.motion_size.1.max(8)] && out.image.size == <[usize; 2]>::from(self.motion_size_of(self.render_size)) {
                     self.motion.frame(out.pass_ms, budget, most);
                 }

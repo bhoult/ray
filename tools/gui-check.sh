@@ -168,6 +168,17 @@ moving() { grep "^pass:" "$tmp/$1.log" | grep -c "$2, moving,"; }
 still() { grep "^pass:" "$tmp/$1.log" | grep -v "moving," | grep -c "$2"; }
 if [ "$(moving ptmove 'Direct (Whitted)')" -gt 5 ] && [ "$(moving ptmove 'Path traced (GI)')" -eq 0 ] && [ "$(still ptmove 'Path traced (GI)')" -gt 5 ] && [ "$(still ptmove 'Direct (Whitted)')" -eq 0 ] && [ "$(moving ptmove-off 'Path traced (GI)')" -gt 5 ] && [ "$(moving ptmove-off 'Direct (Whitted)')" -eq 0 ]; then pass "a path-traced view moves in direct light ($(moving ptmove 'Direct (Whitted)') frames) and is path traced when still; with the setting off, path traced moving too"; else fail "a path-traced view in motion: direct $(moving ptmove 'Direct (Whitted)') / path traced $(moving ptmove 'Path traced (GI)') moving, $(still ptmove 'Path traced (GI)') path traced still; setting off: $(moving ptmove-off 'Path traced (GI)') path traced moving"; fi
 
+# and a path-traced scene that keeps changing by itself (the showcase's
+# fountain: no edit, no falling body, but the image starts anew with every
+# drop): direct light while it runs, path traced once it is held still (Z)
+python3 -c "
+import json, sys
+v = json.load(open('saves/showcase.json')); v.setdefault('render', {})['mode'] = 'path_trace'
+json.dump(v, open(sys.argv[1], 'w'))" "$tmp/fountain.json"
+prefs "$tmp/fountain"
+run fountain "$tmp/fountain.json" 130 RAY_TEST_CONFIG="$tmp/fountain" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
+if [ "$(still fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(still fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
+
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
 # on the sky nothing changes
