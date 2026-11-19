@@ -195,18 +195,60 @@ const SHOW_EVERY: Duration = Duration::from_millis(500);
 /// view's job as the motion ends, sooner than this).
 const LINGER: Duration = Duration::from_millis(250);
 
+/// The render device, being made since the viewer started (`warm`); and
+/// the scene the viewer opens with, its number and its render settings, for
+/// the device to be given as soon as it is made (`first_scene`).
+static EARLY: Mutex<Option<std::thread::JoinHandle<Result<crate::gpu::Gpu, String>>>> = Mutex::new(None);
+static FIRST: Mutex<Option<(Arc<Scene>, u64, Settings)>> = Mutex::new(None);
+
+/// The scene the viewer opens with (it is read and compiled before the
+/// window is made): the render device, once made, takes it up at once, its
+/// buffers and its shader begun, so that when the window is up and the
+/// first view comes the GPU has its part in it. (Else the first passes
+/// were the CPU's alone while the shader was built.)
+pub fn first_scene(scene: Arc<Scene>, scene_id: u64, settings: Settings) {
+    *FIRST.lock().unwrap() = Some((scene, scene_id, settings));
+}
+
+/// Starts making the render device, on a thread of its own: called as the
+/// viewer starts, before the window is made. The device takes a tenth of a
+/// second and the window several, so the device made beside the window is
+/// there when the first view is (made after it, the first picture waited
+/// for it).
+pub fn warm() {
+    let mut early = EARLY.lock().unwrap();
+    if early.is_none() {
+        *early = std::thread::Builder::new().name("render device".into()).spawn(device).ok();
+    }
+}
+
+fn device() -> Result<crate::gpu::Gpu, String> {
+    let mut gpu = crate::gpu::Gpu::headless()?;
+    eprintln!("ray: render device ready {} ms after start", super::since_start());
+    // (the CPU renders while the shader builds)
+    gpu.background = true;
+    if let Some((scene, id, settings)) = FIRST.lock().unwrap().take() {
+        gpu.prepare(&scene, id, crate::render::gpu_spec(&scene, &settings));
+    }
+    Ok(gpu)
+}
+
 fn run(sh: Arc<Shared>, ctx: egui::Context) {
     let mut renderer = Renderer::new();
     // a device of its own, not the window's: work on one queue runs in order,
     // so sharing would hold every traced frame behind the window's wait for
-    // the display (and frames come back to the CPU for post anyway)
-    renderer.gpu = match crate::gpu::Gpu::headless() {
-        Ok(mut g) => {
-            eprintln!("ray: render device ready {} ms after start", super::since_start());
-            // (the CPU renders while the shader builds)
-            g.background = true;
-            Some(g)
-        }
+    // the display (and frames come back to the CPU for post anyway). The
+    // one begun as the viewer started, else made now
+    let early = EARLY.lock().unwrap().take();
+    let made = match early {
+        Some(thread) => thread.join().unwrap_or_else(|_| Err("the render device could not be made".into())),
+        None => device(),
+    };
+    // (a scene that came after the device was made is not kept waiting:
+    // the first job brings it)
+    FIRST.lock().unwrap().take();
+    renderer.gpu = match made {
+        Ok(g) => Some(g),
         Err(e) => {
             eprintln!("ray: {e}; rendering on the CPU only");
             None

@@ -655,7 +655,7 @@ fn slice_count(pixels: usize, pixel_ms: f32, bands: usize) -> usize {
 
 /// The GPU frame's mode and flags (lib.wgsl's Frame `mode` and `flags`): what
 /// its kernel is built for.
-fn gpu_spec(scene: &Scene, s: &Settings) -> gpu::Spec {
+pub(crate) fn gpu_spec(scene: &Scene, s: &Settings) -> gpu::Spec {
     let mode = match s.mode {
         Mode::Direct => 0,
         Mode::PathTrace => 1,

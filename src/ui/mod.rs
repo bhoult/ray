@@ -50,6 +50,11 @@ use std::time::{Instant, SystemTime};
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 /// Milliseconds since the viewer started.
+/// The number of the scene the viewer opens with (each compile after it
+/// has the next): the render device is handed that scene under it before
+/// the app exists (render_thread::first_scene).
+const FIRST_SCENE: u64 = 1;
+
 pub(crate) fn since_start() -> u128 {
     STARTED.get().map_or(0, |t| t.elapsed().as_millis())
 }
@@ -67,6 +72,8 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     // (the cycle counter's rate, measured over 20 ms off the interface's
     // thread: the heat map's and the inspector's costs ask for it)
     std::thread::spawn(crate::render::ticks_per_us);
+    // (the render device, made while the window is)
+    render_thread::warm();
     record::probe();
     display::ask(None);
     // (unsaved edits kept long ago and never asked for: gone)
@@ -91,8 +98,11 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
     let shot = moment.as_ref().map(|m| (path.to_path_buf(), m.clone()));
     let path = moment.as_ref().map_or_else(|| path.to_path_buf(), |m| still_source(path, m));
     let mut cache = TerrainCache::default();
-    let scene = Scene::from_value(&v, &mut cache).map_err(|e| format!("ray: {}: {e}", path.display()))?;
+    let scene = Arc::new(Scene::from_value(&v, &mut cache).map_err(|e| format!("ray: {}: {e}", path.display()))?);
     let settings = crate::initial_settings(&scene, None).map_err(|e| format!("ray: {e}"))?;
+    // (the render device takes the scene up as soon as it is made, while
+    // the window is: FIRST_SCENE is the number the app gives it)
+    render_thread::first_scene(scene.clone(), FIRST_SCENE, settings);
     // (the app id names the window to the desktop, which finds ray.desktop by
     // it: tools/install-desktop.sh; without one GNOME calls it "Unknown")
     // RAY_TEST_WINDOW=WxH: the window's size (tests: a 4K monitor's worth)
@@ -993,7 +1003,7 @@ impl App {
         ctx: egui::Context,
         path: PathBuf,
         v: serde_json::Value,
-        scene: Scene,
+        scene: Arc<Scene>,
         cache: TerrainCache,
         settings: Settings,
         config: config::Config,
@@ -1016,11 +1026,11 @@ impl App {
             users_seen: None,
             defaults_cache: None,
             doc: Doc::new(v),
-            scene: Arc::new(scene),
+            scene,
             compiled: 1,
             emitters: emitter::Emitters::default(),
             compiled_emit: 0,
-            scene_id: 1,
+            scene_id: FIRST_SCENE,
             cache,
             error: problems,
             last_check: Instant::now(),
