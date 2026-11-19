@@ -656,6 +656,12 @@ pub struct TerrainCache {
     defs: Vec<Option<(serde_json::Value, Arc<NodeDef>)>>,
     /// how many objects the last compile read from their JSON
     pub read: usize,
+    /// which of them it read whole (in order; not a group whose members
+    /// were kept): where surfaces not built yet can be
+    read_whole: Vec<usize>,
+    /// how many NURBS surfaces the last compile built at once, before its
+    /// objects were compiled
+    pub built_at_once: usize,
 }
 
 impl TerrainCache {
@@ -795,6 +801,7 @@ impl Scene {
         let mut objects: Vec<Arc<NodeDef>> = Vec::with_capacity(list.len());
         cache.defs.resize(list.len(), None);
         cache.read = 0;
+        cache.read_whole.clear();
         for (i, o) in list.iter().enumerate() {
             if let Some((was, def)) = &cache.defs[i]
                 && was == o
@@ -836,6 +843,7 @@ impl Scene {
                 Ok(d) => {
                     let d = Arc::new(d);
                     cache.defs[i] = Some((o.clone(), d.clone()));
+                    cache.read_whole.push(i);
                     objects.push(d);
                 }
                 Err(e) => {
@@ -874,18 +882,21 @@ impl Scene {
         // One after another, as the objects are compiled below, they were
         // nearly all of the time a scene of many took to open (bonsai's
         // 348: 209 of 211 ms). Each is the same surface either way; one
-        // that fails to build is left for the loop to say why. Only when
-        // several objects were read anew (a scene opened, many added): an
-        // edit of one has at most its own to build, and looking through
-        // the others' definitions for more would cost every edit.
+        // that fails to build is left for the loop to say why. They are
+        // looked for among the objects this compile read whole (a scene
+        // opened, objects added or pasted, a delete undone: one object can
+        // be a group of hundreds): a surface not built yet can only be
+        // there, and looking through the others' definitions for more
+        // would cost every edit.
         // On threads of their own, not the renderer's pool: from the
         // window's thread that pool's work comes first, and a pass under
         // way would hold the window until it ended
-        if cache.read > 1 {
+        cache.built_at_once = 0;
+        if !cache.read_whole.is_empty() {
             let mut seen = std::collections::HashSet::new();
             let fresh: Vec<(String, &ShapeDef)> = members
                 .iter()
-                .filter(|(_, _, node)| matches!(node.shape, ShapeDef::Nurbs { .. } | ShapeDef::Revolve { .. }))
+                .filter(|(i, _, node)| cache.read_whole.binary_search(i).is_ok() && matches!(node.shape, ShapeDef::Nurbs { .. } | ShapeDef::Revolve { .. }))
                 .map(|(_, _, node)| (serde_json::to_string(&node.shape).unwrap_or_default(), &node.shape))
                 .filter(|(key, _)| !cache.surfaces.contains_key(key) && seen.insert(key.clone()))
                 .collect();
@@ -909,6 +920,7 @@ impl Scene {
                 for ((key, _), surf) in fresh.into_iter().zip(built) {
                     if let Some(surf) = surf.into_inner() {
                         cache.surfaces.insert(key, Arc::new(surf));
+                        cache.built_at_once += 1;
                     }
                 }
             }
@@ -1357,11 +1369,10 @@ pub fn sun_angles(d: Vec3) -> (f32, f32) {
 /// copies, placed in the world.)
 fn flatten<'a>(objects: &'a [Arc<NodeDef>], problems: &mut Vec<String>) -> Vec<(usize, Vec<usize>, std::borrow::Cow<'a, NodeDef>)> {
     type Out<'a> = Vec<(usize, Vec<usize>, std::borrow::Cow<'a, NodeDef>)>;
+    /// The members of the group `node` (only a group is opened), each
+    /// placed by the group: a member that is a group opened in turn.
     fn open(node: &NodeDef, top: usize, path: &mut Vec<usize>, out: &mut Out<'_>, problems: &mut Vec<String>) {
-        let ShapeDef::Group { children } = &node.shape else {
-            out.push((top, path.clone(), std::borrow::Cow::Owned(node.clone())));
-            return;
-        };
+        let ShapeDef::Group { children } = &node.shape else { return };
         let group = node.name.clone().unwrap_or_else(|| format!("group#{top}"));
         if path.len() > 16 {
             problems.push(format!("object '{group}': groups nested too deep"));
@@ -1372,7 +1383,12 @@ fn flatten<'a>(objects: &'a [Arc<NodeDef>], problems: &mut Vec<String>) -> Vec<(
             compose(node, &mut m);
             m.name = Some(c.name.clone().unwrap_or_else(|| format!("{group}/{}", shape_name(&c.shape))));
             path.push(k);
-            open(&m, top, path, out, problems);
+            if matches!(m.shape, ShapeDef::Group { .. }) {
+                open(&m, top, path, out, problems);
+            } else {
+                // (the copy made above is the member: it was copied again here)
+                out.push((top, path.clone(), std::borrow::Cow::Owned(m)));
+            }
             path.pop();
         }
     }
@@ -1597,10 +1613,22 @@ mod tests {
             other => panic!("object {i} is no surface: {}", std::mem::discriminant(other) == std::mem::discriminant(&s.objects[4].shape)),
         };
         assert!(Arc::ptr_eq(&surf(0), &surf(3)) && !Arc::ptr_eq(&surf(0), &surf(1)));
+        assert_eq!(cache.built_at_once, 3, "all three at once");
         // the next compile: the same surfaces, none built again
         let again = Scene::from_value(&v, &mut cache).unwrap();
         assert!(matches!(&again.objects[1].shape, Shape::Nurbs { surf: b, .. } if Arc::ptr_eq(b, &surf(1))));
-        assert_eq!(cache.surfaces.len(), 3);
+        assert_eq!((cache.surfaces.len(), cache.built_at_once), (3, 0));
+        // one object more, a group of surfaces (a paste, a delete undone):
+        // its new ones at once, the one the scene has already not again
+        let mut v = v;
+        v["objects"].as_array_mut().unwrap().push(serde_json::json!({ "type": "group", "name": "set", "position": [0, 3, 0], "children": [ball(0.8, 0.0), ball(0.9, 2.0), ball(0.5, 4.0)] }));
+        let more = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!((cache.read, cache.built_at_once, cache.surfaces.len()), (1, 2, 5), "{:?}", more.problems);
+        assert_eq!(more.objects.len(), 8);
+        // the group moved: its members kept, nothing looked for or built
+        v["objects"][6]["position"] = serde_json::json!([1, 3, 0]);
+        let moved = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!((cache.read, cache.built_at_once, cache.surfaces.len(), moved.objects.len()), (1, 0, 5, 8));
     }
 
     /// A group or a boolean moved, turned, renamed or given another
