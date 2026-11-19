@@ -626,6 +626,13 @@ pub struct TerrainCache {
     /// second or so: not again when the flame is only moved or relit)
     flames: HashMap<String, Arc<flame::FlameGrid>>,
     used_flames: Vec<String>,
+    /// each top-level object's typed definition, by its place in the
+    /// document, beside the JSON it was read from: an object that is as it
+    /// was at the last compile is not read again. (Reading the JSON was nine
+    /// tenths of a compile: 56 ms for the bonsai, every frame of a drag.)
+    defs: Vec<Option<(serde_json::Value, Arc<NodeDef>)>>,
+    /// how many objects the last compile read from their JSON
+    pub read: usize,
 }
 
 impl TerrainCache {
@@ -719,29 +726,71 @@ impl Scene {
         Ok(s)
     }
 
-    /// Compiles a scene document (the JSON as a value).
+    /// Compiles a scene document (the JSON as a value). With the `cache` of
+    /// the last compile, only the objects that changed since are read from
+    /// their JSON again.
     pub fn from_value(v: &serde_json::Value, cache: &mut TerrainCache) -> Result<Scene, String> {
-        let mut v = v.clone();
-        json::migrate(&mut v);
-        // an object that does not parse is left out (hidden in its place, so
-        // the others keep their indices), and said so
+        use serde::Deserialize;
+        // an old file's `lights` become glowing spheres, on a copy (the
+        // viewer's document has none left: it is migrated when opened)
+        let migrated;
+        let v = if v.get("lights").is_some() {
+            let mut m = v.clone();
+            json::migrate(&mut m);
+            migrated = m;
+            &migrated
+        } else {
+            v
+        };
+        // everything but the objects, read whole (it is small)
+        let rest: serde_json::Map<String, serde_json::Value> = match v.as_object() {
+            Some(map) => map.iter().filter(|(k, _)| *k != "objects").map(|(k, x)| (k.clone(), x.clone())).collect(),
+            // (not an object: said as it always was)
+            None => return Err(SceneDef::deserialize(v).err().map_or_else(|| "the scene is not an object".to_string(), |e| e.to_string())),
+        };
+        let def: SceneDef = serde_json::from_value(serde_json::Value::Object(rest)).map_err(|e| e.to_string())?;
+        let none = Vec::new();
+        let list = match v.get("objects") {
+            None => &none,
+            Some(serde_json::Value::Array(a)) => a,
+            Some(other) => return Err(Vec::<serde::de::IgnoredAny>::deserialize(other).err().map_or_else(|| "objects: not a list".to_string(), |e| e.to_string())),
+        };
+        // the objects, each read from its JSON unless it is as it was at the
+        // last compile. One that does not parse is left out (hidden in its
+        // place, so the others keep their indices), and said so
         let mut problems = Vec::new();
-        if let Some(objs) = v.get_mut("objects").and_then(serde_json::Value::as_array_mut) {
-            for (i, o) in objs.iter_mut().enumerate() {
-                if let Err(e) = serde_json::from_value::<NodeDef>(o.clone()) {
+        let mut objects: Vec<Arc<NodeDef>> = Vec::with_capacity(list.len());
+        cache.defs.resize(list.len(), None);
+        cache.read = 0;
+        for (i, o) in list.iter().enumerate() {
+            if let Some((was, def)) = &cache.defs[i]
+                && was == o
+            {
+                objects.push(def.clone());
+                continue;
+            }
+            cache.read += 1;
+            match NodeDef::deserialize(o) {
+                Ok(d) => {
+                    let d = Arc::new(d);
+                    cache.defs[i] = Some((o.clone(), d.clone()));
+                    objects.push(d);
+                }
+                Err(e) => {
                     let name = o.get("name").and_then(serde_json::Value::as_str).map(str::to_string).unwrap_or_else(|| format!("#{i}"));
                     problems.push(format!("object '{name}': {e}"));
-                    *o = serde_json::json!({ "type": "sphere", "disabled": true });
+                    cache.defs[i] = None;
+                    let hidden = serde_json::from_value(serde_json::json!({ "type": "sphere", "disabled": true })).map_err(|e| e.to_string())?;
+                    objects.push(Arc::new(hidden));
                 }
             }
         }
-        let def: SceneDef = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        let r = Scene::compile(&def, cache, problems);
+        let r = Scene::compile(&def, &objects, cache, problems);
         cache.sweep();
         r
     }
 
-    fn compile(def: &SceneDef, cache: &mut TerrainCache, mut problems: Vec<String>) -> Result<Scene, String> {
+    fn compile(def: &SceneDef, objects: &[Arc<NodeDef>], cache: &mut TerrainCache, mut problems: Vec<String>) -> Result<Scene, String> {
         let env = compile_env(def)?;
         let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new() };
         let default = MaterialDef::default();
@@ -751,7 +800,7 @@ impl Scene {
         let water_col = preset_of(&def.environment)?.water_col;
         let mut water = None;
         let (mut wave_height, mut wave_speed) = (1.0, 1.0);
-        let members = flatten(&def.objects, &mut problems);
+        let members = flatten(objects, &mut problems);
         for (_, _, o) in &members {
             if let ShapeDef::Water { level, waves, wave_speed: speed } = o.shape {
                 water = Some((level + o.position.map(|p| p[1]).unwrap_or(0.0), Vec3::from_array(water_col) * env.daylight));
@@ -763,7 +812,7 @@ impl Scene {
         let mut volumes = Vec::new();
         let mut stats = Stats::default();
         for (i, path, node) in &members {
-            let i = *i;
+            let (i, node): (usize, &NodeDef) = (*i, node);
             let name = node.name.clone().unwrap_or_else(|| format!("{}#{i}", shape_name(&node.shape)));
             // clouds are volumes: marched through, not hit
             if let ShapeDef::Cloud { puffs, blend, density, turbulence, wisps, frequency, detail, softness, seed, color, stretch } = &node.shape {
@@ -1186,10 +1235,13 @@ pub fn sun_angles(d: Vec3) -> (f32, f32) {
 /// The document's objects with their groups opened: every member (at any
 /// depth) an object of its own in the world frame, with its top-level index
 /// and its path of child indices in there.
-fn flatten(objects: &[NodeDef], problems: &mut Vec<String>) -> Vec<(usize, Vec<usize>, NodeDef)> {
-    fn open(node: &NodeDef, top: usize, path: &mut Vec<usize>, out: &mut Vec<(usize, Vec<usize>, NodeDef)>, problems: &mut Vec<String>) {
+/// (An object that is no group is borrowed as it is; a group's members are
+/// copies, placed in the world.)
+fn flatten<'a>(objects: &'a [Arc<NodeDef>], problems: &mut Vec<String>) -> Vec<(usize, Vec<usize>, std::borrow::Cow<'a, NodeDef>)> {
+    type Out<'a> = Vec<(usize, Vec<usize>, std::borrow::Cow<'a, NodeDef>)>;
+    fn open(node: &NodeDef, top: usize, path: &mut Vec<usize>, out: &mut Out<'_>, problems: &mut Vec<String>) {
         let ShapeDef::Group { children } = &node.shape else {
-            out.push((top, path.clone(), node.clone()));
+            out.push((top, path.clone(), std::borrow::Cow::Owned(node.clone())));
             return;
         };
         let group = node.name.clone().unwrap_or_else(|| format!("group#{top}"));
@@ -1208,7 +1260,11 @@ fn flatten(objects: &[NodeDef], problems: &mut Vec<String>) -> Vec<(usize, Vec<u
     }
     let mut out = Vec::new();
     for (i, node) in objects.iter().enumerate().filter(|(_, o)| !o.disabled) {
-        open(node, i, &mut Vec::new(), &mut out, problems);
+        if matches!(node.shape, ShapeDef::Group { .. }) {
+            open(node, i, &mut Vec::new(), &mut out, problems);
+        } else {
+            out.push((i, Vec::new(), std::borrow::Cow::Borrowed(&**node)));
+        }
     }
     out
 }
@@ -1395,6 +1451,58 @@ mod tests {
         assert!(Arc::ptr_eq(&leaf(&a), &leaf(&b)), "the leaf's surface was built again");
         assert!(leaf(&b).grid.get().is_some(), "its grid is built with it");
         assert!(Arc::ptr_eq(&alone(&a), &alone(&b)), "the surface alone was built again");
+    }
+
+    /// Compiling again reads from their JSON only the objects that changed
+    /// since (reading it was nine tenths of a compile), and the scene comes
+    /// out as it does compiled afresh: one object moved, one that does not
+    /// parse (said every time, never kept), one taken out, an old file's
+    /// lights.
+    #[test]
+    fn unchanged_objects_are_not_read_again() {
+        let mut v = serde_json::json!({ "objects": [
+            { "type": "sphere", "name": "a", "position": [0, 1, 0] },
+            { "type": "group", "name": "pair", "children": [{ "type": "box", "size": [1, 1, 1] }, { "type": "torus", "position": [2, 0, 0] }] },
+            { "type": "sphere", "name": "c", "radius": 0.5, "position": [3, 1, 0] }
+        ]});
+        // what a scene is, to compare two: its objects' names, places and boxes
+        let shape = |s: &Scene| s.objects.iter().map(|o| format!("{} {} {:?} {:?} {:?}", o.name, o.doc_index, o.path, o.aabb.min, o.aabb.max)).collect::<Vec<_>>();
+        let afresh = |v: &serde_json::Value| Scene::from_value(v, &mut TerrainCache::default()).unwrap();
+        let mut cache = TerrainCache::default();
+        let first = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!((cache.read, first.objects.len()), (3, 4), "all three read at first (the group is two objects)");
+        Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!(cache.read, 0, "nothing changed: nothing read");
+        // one object moved
+        v["objects"][2]["position"] = serde_json::json!([5, 1, 0]);
+        let moved = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!(cache.read, 1, "only the moved object is read");
+        assert_eq!(shape(&moved), shape(&afresh(&v)));
+        assert_ne!(shape(&moved), shape(&first));
+        // one that does not parse: left out and said, every compile
+        v["objects"][0]["type"] = "no such shape".into();
+        for _ in 0..2 {
+            let bad = Scene::from_value(&v, &mut cache).unwrap();
+            assert_eq!(cache.read, 1, "the one that does not parse is read each time");
+            assert!(bad.problems.len() == 1 && bad.problems[0].contains("object 'a'"), "{:?}", bad.problems);
+            assert_eq!(shape(&bad), shape(&afresh(&v)));
+        }
+        // mended, then the first taken out: the others move up a place
+        v["objects"][0]["type"] = "sphere".into();
+        Scene::from_value(&v, &mut cache).unwrap();
+        v["objects"].as_array_mut().unwrap().remove(0);
+        let fewer = Scene::from_value(&v, &mut cache).unwrap();
+        assert!(fewer.problems.is_empty());
+        assert_eq!(shape(&fewer), shape(&afresh(&v)));
+        // an old file's lights still become glowing spheres
+        v["lights"] = serde_json::json!([{ "position": [0, 3, 0] }]);
+        let lit = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!(lit.objects.len(), fewer.objects.len() + 1);
+        assert_eq!(shape(&lit), shape(&afresh(&v)));
+        // what is not a scene is refused as it was
+        assert!(Scene::from_value(&serde_json::json!([1, 2]), &mut cache).is_err());
+        assert!(Scene::from_value(&serde_json::json!({ "objects": 3 }), &mut cache).is_err());
+        assert!(Scene::from_value(&serde_json::json!({ "no_such_key": 3 }), &mut cache).is_err());
     }
 
     /// Every scene in saves/ loads with nothing left out (a renamed field, a
