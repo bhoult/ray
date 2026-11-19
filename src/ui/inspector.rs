@@ -105,6 +105,16 @@ fn round(x: f64) -> f64 {
     (x * p).round() / p
 }
 
+/// Tests (RAY_TEST_SLIDE=key,points): where the field `key`'s number is on
+/// the window, for the hook that drags it with the pointer.
+fn test_slide_rect(ui: &egui::Ui, key: &str, rect: egui::Rect) {
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let wanted = KEY.get_or_init(|| std::env::var("RAY_TEST_SLIDE").ok().and_then(|v| v.split(',').next().map(str::to_string)));
+    if wanted.as_deref() == Some(key) {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("test slide"), rect));
+    }
+}
+
 fn float_drag(ui: &mut egui::Ui, x: &mut f64, key: &str, tip: &str) -> bool {
     let (lo, hi) = schema::field_range(key);
     let speed = if key == "rotation" { 0.5 } else { (x.abs() * 0.01).max(0.001) };
@@ -172,7 +182,9 @@ fn edit_value(ui: &mut egui::Ui, ty: &str, key: &str, v: &mut Value) -> bool {
                 ui.add(egui::Slider::new(&mut x, lo as i64..=hi as i64).logarithmic(LOG.contains(&key))).on_hover_text(tip).changed()
             } else {
                 // (every integer field is a count or a seed: never negative)
-                ui.add(egui::DragValue::new(&mut x).speed(0.1).range(lo.max(0.0) as i64..=hi as i64)).on_hover_text(tip).changed()
+                let r = ui.add(egui::DragValue::new(&mut x).speed(0.1).range(lo.max(0.0) as i64..=hi as i64)).on_hover_text(tip);
+                test_slide_rect(ui, key, r.rect);
+                r.changed()
             };
             if c {
                 *v = json!(x);

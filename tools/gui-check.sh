@@ -9,7 +9,8 @@
 #   eased step; a saved view gone back to, and the views flown through; orbit;
 #   looking from an axis;
 #   once around; a path-traced view moving in direct light; copy and paste; the lens
-#   focused on a point; unsaved edits kept as the window closes and recovered.
+#   focused on a point; unsaved edits kept as the window closes and recovered;
+#   a flame's seed dragged with the pointer (a draft, then the flame in full).
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -284,6 +285,18 @@ if grep -q "test: open: opened .*cornell.json" "$tmp/ko1.log" && grep -q "test: 
 run keep3 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_SAVE=10
 run keep4 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
 if grep -q "test: recover: .* objects, nothing was kept" "$tmp/keep4.log" && [ -z "$(ls "$tmp/keep/ray/recover/" 2> /dev/null)" ]; then pass "a saved scene has nothing kept"; else fail "after a save: $(grep 'test: recover' "$tmp/keep4.log" | cut -c1-120 | tr '\n' ' ') left: $(ls "$tmp/keep/ray/recover/" 2> /dev/null | tr '\n' ' ')"; fi
+
+# a fractal flame's seed dragged with the pointer (its own events, as egui
+# sees a drag): a quick draft of the flame while the button is down, the
+# flame in full once it is let go, the seed where the drag left it
+printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/one-flame.json"
+prefs "$tmp/slide"
+run slide "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
+if grep -q "test: slide frame 28: seed = 3, flame drafts 0, the pointer at work false" "$tmp/slide.log" && grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide.log"; then pass "a flame's seed dragged: a draft while the button is down, in full when let go"; else fail "a flame's seed dragged: $(grep 'test: slide' "$tmp/slide.log" | tr '\n' ';')"; fi
+# (and with the preference off, in full at every step)
+prefs "$tmp/slide-full" ', "draft_flames": false'
+run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
+if grep -q "test: slide frame 55: seed = 8, flame drafts 0, the pointer at work true" "$tmp/slide-full.log"; then pass "with draft flames off, the dragged flame is in full at every step"; else fail "draft flames off: $(grep 'test: slide' "$tmp/slide-full.log" | tr '\n' ';')"; fi
 
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"

@@ -305,7 +305,7 @@ impl App {
                 if style::slider(ui, "busy while still (%)", tip, &mut pct, 25.0..=100.0, false) {
                     c.still_share = (pct / 100.0).clamp(0.25, 1.0);
                 }
-                style::check(ui, "draft flames while dragging", "While a slider or a number of a fractal flame is dragged, the flame is drawn as a quick draft at every step (half its resolution, an eighth of its points: a fifth of the time, and a little out of focus), and in full when the drag is let go. Off: in full at every step, a tenth of a second or more each. Screenshots and videos are of the flame in full either way.", &mut c.draft_flames);
+                style::check(ui, "draft flames while dragging", "While a slider or a number of a fractal flame is dragged, the flame is drawn as a quick draft at every step (half its resolution, an eighth of its points: a fifth of the time, and a little out of focus), and in full when the drag is let go. Off: in full at every step, a tenth of a second or more each. Screenshots and videos rendered a frame at a time (steady recordings, a turntable) are of the flame in full either way; a recording of the window shows what the window shows.", &mut c.draft_flames);
             });
         });
         ui.add_space(8.0);

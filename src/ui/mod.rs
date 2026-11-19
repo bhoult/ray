@@ -895,6 +895,10 @@ pub struct App {
     /// work all the time
     pointer_at_work: bool,
     test_draft: bool,
+    /// tests (RAY_TEST_SLIDE=key,points): the inspector's number for `key`
+    /// dragged that many points to the right with the pointer: pressed at
+    /// frame 30, moved over frames 31 to 50, let go at frame 60
+    test_slide: Option<(String, f32)>,
     /// the document and the emitters' copies for which compiling a draft
     /// again in full did not work (so that it is not tried every frame)
     in_full_failed: Option<(u64, u64)>,
@@ -1120,6 +1124,7 @@ impl App {
             test_mic: None,
             pointer_at_work: false,
             test_draft: std::env::var_os("RAY_TEST_DRAFT").is_some(),
+            test_slide: std::env::var("RAY_TEST_SLIDE").ok().and_then(|v| v.split_once(',').and_then(|(k, dx)| Some((k.to_string(), dx.trim().parse().ok()?)))),
             in_full_failed: None,
             recorder: None,
             steady: None,
@@ -4681,6 +4686,21 @@ impl eframe::App for App {
                 }
             }
         }
+        // RAY_TEST_SLIDE (see test_slide): the pointer's own events, so that
+        // what egui makes of a drag is what is tested
+        if let Some((_, dx)) = &self.test_slide
+            && let Some(rect) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test slide")))
+        {
+            let at = |frame: u32| rect.center() + egui::vec2(dx * (frame.clamp(30, 50) - 30) as f32 / 20.0, 0.0);
+            let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            match self.frames {
+                29 => raw.events.push(egui::Event::PointerMoved(at(29))),
+                30 => raw.events.push(button(true, at(30))),
+                31..=50 => raw.events.push(egui::Event::PointerMoved(at(self.frames))),
+                60 => raw.events.push(button(false, at(60))),
+                _ => {}
+            }
+        }
         // RAY_TEST_WHEEL=notches: the pointer over the middle of the view at
         // frame 19, the wheel turned that many notches at frame 20 (tests)
         if let Ok(n) = std::env::var("RAY_TEST_WHEEL")
@@ -5058,6 +5078,16 @@ impl eframe::App for App {
                 let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
                 eprintln!("test: look from {}: the camera is {:.3} m from the point, toward ({:.3}, {:.3}, {:.3}); yaw {:.1}, pitch {:.1} degrees; gliding {}", v.trim(), far, d[0] / far, d[1] / far, d[2] / far, self.cam.yaw.to_degrees(), self.cam.pitch.to_degrees(), !self.glides.is_empty());
             }
+        }
+        // RAY_TEST_SLIDE: the dragged field's value, the flames showing as
+        // drafts and the pointer, before the drag, while the button is
+        // still down after it, and after it is let go
+        if let Some((key, _)) = &self.test_slide
+            && [28, 55, 75].contains(&self.frames)
+            && let Selection::Node { top, sub } = &self.sel
+        {
+            let value = self.doc.node(*top, sub).and_then(|n| n.get(key.as_str())).cloned().unwrap_or_default();
+            eprintln!("test: slide frame {}: {key} = {value}, flame drafts {}, the pointer at work {}", self.frames, self.scene.drafts, self.pointer_at_work);
         }
         // RAY_TEST_NUDGE=right,away,up[,keys]: at frame 20 those key presses
         // (Ctrl + arrows right / up, Page Up; negative: the other way; keys:

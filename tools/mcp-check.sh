@@ -163,9 +163,14 @@ reqs = [
     ("viewer_status", {}),
     ("wait", {"for": "recording", "timeout": 30}),
     ("viewer_status", {}),
-    # (and with the preference off, no drafts)
-    ("set_preferences", {"set": {"draft_flames": False}}),
+    # (drafts over, with no screenshot or video: the flame is drawn in full
+    # by itself, as when a drag is let go; here the preference turned off.
+    # And with it off, no drafts)
     ("update_object", {"object": "flame", "set": {"gamma": 3.5}}),
+    ("viewer_status", {}),
+    ("set_preferences", {"set": {"draft_flames": False}}),
+    ("viewer_status", {}),
+    ("update_object", {"object": "flame", "set": {"gamma": 4.0}}),
     ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
@@ -405,8 +410,10 @@ check(109, "the flame is in full before the video's first frame", drafts(109) ==
 w110 = data(110) or {}
 check(110, "the video is whole", not err(110) and w110.get("timed_out") is False and bool(w110.get("last_video")))
 check(111, "and the flame still in full after it", drafts(111) == 0)
-check(112, "the preference off", not err(112) and (data(112) or {}).get("draft_flames") is False)
-check(114, "a change of the flame is in full at once", not err(113) and drafts(114) == 0)
+check(113, "changed once more: a draft", not err(112) and drafts(113) == 1)
+check(114, "the preference turned off", not err(114) and (data(114) or {}).get("draft_flames") is False)
+check(115, "drafts over: the flame is drawn in full by itself", drafts(115) == 0)
+check(117, "and a change of it is in full at once", not err(116) and drafts(117) == 0)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
