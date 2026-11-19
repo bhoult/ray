@@ -470,10 +470,11 @@ fn run_args() -> Result<(), String> {
         times.push(fs.trace_ms + fs.post_ms);
         if args.bench {
             println!(
-                "frame {f}: trace {:.1} ms (GPU {:.0}% of rows in {:.1} ms, CPU {:.1} ms), post {:.1} ms, {:.1} Mrays/s",
+                "frame {f}: trace {:.1} ms (GPU {:.0}% of rows in {:.1} ms{}, CPU {:.1} ms), post {:.1} ms, {:.1} Mrays/s",
                 fs.trace_ms,
                 fs.gpu_share * 100.0,
                 fs.gpu_ms,
+                if fs.gpu_chunks > 1 { format!(" in {} chunks", fs.gpu_chunks) } else { String::new() },
                 fs.cpu_ms,
                 fs.post_ms,
                 fs.mrays

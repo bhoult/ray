@@ -24,7 +24,7 @@ use crate::settings::{Device, Mode, Settings};
 use crate::simd::{F8, I8, M8, V8};
 use rayon::prelude::*;
 use shade::{Rng8, lowbias, unit};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 pub use vm::ObjCost;
@@ -39,7 +39,8 @@ pub const CLOUDED_SKY: i32 = -2;
 /// samples then waits for a chunk, not for a pass (at 4K a pass takes a
 /// tenth to a fifth of a second). The CPU's jobs each look whether to go on;
 /// the GPU cannot be stopped inside a dispatch, so its bands go in chunks of
-/// about this many milliseconds, each a comb of bands from the whole picture.
+/// about this many milliseconds, each a run of the order the bands are dealt
+/// in (band_order), which is spread over the whole picture.
 ///
 /// Chunks cost the GPU: each ends when its slowest pixels do, with the rest
 /// of the GPU idle by then (in one dispatch other pixels fill that time).
@@ -470,6 +471,9 @@ pub struct FrameStats {
     pub gpu_share: f32,
     pub gpu_ms: f32,
     pub cpu_ms: f32,
+    /// the chunks the GPU's rows went in (one, unless the pass may be given
+    /// up or the GPU was done with its share before the CPU with the rest)
+    pub gpu_chunks: u32,
     /// with depth of field: the distance in focus, metres (0: a pinhole)
     pub focus: f32,
 }
@@ -522,6 +526,10 @@ pub struct Renderer {
     pub gpu: Option<Gpu>,
     /// the share of the bands the GPU gets, balanced so both finish together
     split: f32,
+    /// what each band cost the CPU the last time it traced it (cycles a
+    /// sample; 0: it has not): the CPU takes the costliest of its bands
+    /// first
+    band_cost: Vec<f32>,
 }
 
 impl Default for Renderer {
@@ -542,24 +550,99 @@ impl Default for Renderer {
             prices: Vec::new(),
             gpu: None,
             split: 0.9,
+            band_cost: Vec::new(),
         }
     }
 }
 
-/// Bands for the GPU and the CPU: `g` of the `n` to the GPU, spread evenly
-/// (every device gets rows from the whole picture).
-fn split_bands(n: usize, g: usize) -> (Vec<u32>, Vec<u32>) {
-    let (mut gv, mut cv) = (Vec::new(), Vec::new());
-    for i in 0..n {
-        if (i + 1) * g / n > i * g / n { gv.push(i as u32) } else { cv.push(i as u32) }
+/// The order a pass's `n` bands are dealt out in (Pool): counting with the
+/// bits reversed, so that any run of it, from either end, is spread over
+/// the whole picture and costs about what any other run as long does.
+fn band_order(n: usize) -> Vec<u32> {
+    let bits = usize::BITS - n.saturating_sub(1).leading_zeros();
+    if bits == 0 {
+        return (0..n as u32).collect();
     }
-    (gv, cv)
+    (0..1usize << bits).map(|i| i.reverse_bits() >> (usize::BITS - bits)).filter(|&b| b < n).map(|b| b as u32).collect()
 }
 
-/// Slice `k` of `n` of a device's bands: every `n`th from the `k`th, a comb
-/// across the whole picture (so that the slices cost about the same).
-fn comb(bands: &[u32], k: usize, n: usize) -> Vec<u32> {
-    bands.iter().skip(k).step_by(n.max(1)).copied().collect()
+/// A pass's bands, dealt out as it is traced: the GPU takes runs from the
+/// front of the order, the CPU a band at a time from the back, until none
+/// is left. Neither waits while there are bands to take, whatever each
+/// turns out to cost: with a share fixed before the pass, the one that
+/// finished first waited (a third of the pass in showcase, whose rows
+/// differ twentyfold in cost: a comb of every fourth band took 18 ms or 80
+/// by where it fell, and the share never settled).
+struct Pool<'a> {
+    order: &'a [u32],
+    /// `order[.0 .. .1]` is not taken yet
+    left: Mutex<(usize, usize)>,
+}
+
+impl<'a> Pool<'a> {
+    fn new(order: &'a [u32]) -> Pool<'a> {
+        Pool { order, left: Mutex::new((0, order.len())) }
+    }
+
+    /// Up to `k` bands for the GPU.
+    fn front(&self, k: usize) -> &'a [u32] {
+        let mut l = self.left.lock().unwrap();
+        let k = k.min(l.1 - l.0);
+        let run = &self.order[l.0..l.0 + k];
+        l.0 += k;
+        run
+    }
+
+    /// The `k` bands the GPU took last, back again (it could not trace
+    /// them): only the GPU takes from the front, so they are those.
+    fn put_back(&self, k: usize) {
+        self.left.lock().unwrap().0 -= k;
+    }
+
+    /// A band for the CPU.
+    fn back(&self) -> Option<u32> {
+        let mut l = self.left.lock().unwrap();
+        (l.1 > l.0).then(|| {
+            l.1 -= 1;
+            self.order[l.1]
+        })
+    }
+
+    /// The bands not taken yet.
+    fn left(&self) -> usize {
+        let l = self.left.lock().unwrap();
+        l.1 - l.0
+    }
+}
+
+/// The work a CPU thread takes from its band at a time, cycles (about 70
+/// microseconds): enough that the lock it takes them under does not count.
+const GRAB_CYCLES: f32 = 300_000.0;
+
+/// What one more chunk costs the GPU besides its bands (the submit, the
+/// kernel's start, the copy back): milliseconds, measured on small frames.
+const CHUNK_MS: f32 = 1.5;
+
+/// The GPU has traced its share and `left` bands are not taken yet: how
+/// many more it takes, at `gpu` milliseconds a band so far and the CPU at
+/// `cpu` (all its threads; infinite: the CPU takes no part). A chunk of k is
+/// done after CHUNK_MS + k x gpu, and the CPU has the other left - k done
+/// after (left - k) x cpu: the k with which the last of them is done
+/// soonest, none unless that is sooner than the CPU doing them all.
+fn more_for_gpu(left: usize, gpu: f32, cpu: f32) -> usize {
+    if cpu == f32::INFINITY {
+        return left;
+    }
+    if !(gpu > 0.0 && cpu > 0.0) || left == 0 {
+        return 0;
+    }
+    let ends = |k: usize| (CHUNK_MS + k as f32 * gpu).max((left - k) as f32 * cpu);
+    // (both end together at this k: the whole numbers either side of it)
+    let even = ((left as f32 * cpu - CHUNK_MS) / (gpu + cpu)).clamp(1.0, left as f32);
+    let (a, b) = (even.floor() as usize, (even.ceil() as usize).min(left));
+    let k = if ends(b) < ends(a) { b } else { a };
+    // (a quarter of a millisecond to spare: not for nothing)
+    if ends(k) + 0.25 < left as f32 * cpu { k } else { 0 }
 }
 
 /// How many chunks the GPU's `bands` bands of a pass of `pixels` pixels go
@@ -796,7 +879,7 @@ impl Renderer {
         let t0 = Instant::now();
         let mut steps = 0u64;
         let mut cycles = self.stats.cycles;
-        let (mut gpu_share, mut gpu_ms, mut cpu_ms) = (self.stats.gpu_share, self.stats.gpu_ms, self.stats.cpu_ms);
+        let (mut gpu_share, mut gpu_ms, mut cpu_ms, mut gpu_chunks) = (self.stats.gpu_share, self.stats.gpu_ms, self.stats.cpu_ms, self.stats.gpu_chunks);
         // (a pass that traces nothing keeps the last one's)
         let mut focus = if s.aperture > 0.0 && !debug { self.stats.focus } else { 0.0 };
         let mut cpu_pixels = (frame.pw * frame.ph) as f32;
@@ -829,16 +912,21 @@ impl Renderer {
                 (Some(g), Device::Gpu | Device::Both) => !view.heat && g.prepare(scene, scene_id, gpu_spec(scene, s)),
                 _ => false,
             };
-            let n_gpu = match (gpu_ok, s.device) {
+            // the bands are dealt out as the pass goes (Pool). The GPU
+            // takes its share first, as the last passes say it will come
+            // out (a chunk cannot be taken back, and one more costs
+            // CHUNK_MS); the CPU takes the others one by one, and the GPU
+            // more if it is done first
+            let planned = match (gpu_ok, s.device) {
                 (false, _) | (_, Device::Cpu) => 0,
                 (true, Device::Gpu) => n_bands,
                 // each keeps at least one band, so each keeps being measured
                 (true, Device::Both) => ((self.split * n_bands as f32).round() as usize).clamp(1, n_bands.saturating_sub(1).max(1)),
             };
-            let (gpu_bands, cpu_bands) = split_bands(n_bands, n_gpu);
+            let cpu_too = planned < n_bands;
             // object costs are CPU cycles: a frame the CPU takes no part in
             // keeps the last ones
-            if !cpu_bands.is_empty() {
+            if cpu_too {
                 self.costs.clear();
             }
             self.costs.resize(scene.objects.len(), ObjCost::default());
@@ -856,47 +944,95 @@ impl Renderer {
             let stop = self.stop.clone().filter(|_| need != u8::MAX);
             let stopping = || stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed) >= need);
             // the GPU's bands in chunks then (it cannot stop inside one)
-            let slices = if stop.is_some() { slice_count(frame.pw * frame.ph * spp as usize, self.pixel_ms, gpu_bands.len()) } else { 1 };
-            let chunks: Vec<Vec<u32>> = (0..slices).map(|k| comb(&gpu_bands, k, slices)).filter(|c| !c.is_empty()).collect();
+            let slices = if stop.is_some() { slice_count(frame.pw * frame.ph * spp as usize, self.pixel_ms, planned) } else { 1 };
+            let chunk = planned.div_ceil(slices.max(1)).max(1);
+            let mut order = band_order(n_bands);
+            // the CPU's bands, the costliest it knows of first (the last
+            // of the order): a band with a few slow tiles, taken last,
+            // kept the whole pass waiting for them (island's horizon: a
+            // third longer), while taken first they are traced beside the
+            // rest. The bands next to the GPU's are then the cheapest, so
+            // a share that moves by a band moves little work
+            if self.band_cost.len() != n_bands {
+                self.band_cost = vec![0.0; n_bands];
+            }
+            let cost = &self.band_cost;
+            order[planned..].sort_by(|&a, &b| cost[a as usize].total_cmp(&cost[b as usize]));
+            let band_cycles: Vec<AtomicU64> = (0..n_bands).map(|_| AtomicU64::new(0)).collect();
+            let pool = Pool::new(&order);
+            let cpu_done = AtomicUsize::new(0);
             let pw = frame.pw;
-            // the CPU traces its bands while the GPU traces its own
-            let gpu = self.gpu.as_mut().filter(|_| !chunks.is_empty());
+            let gpu = self.gpu.as_mut().filter(|_| planned > 0);
             let (st, cy, c_ms, sent) = std::thread::scope(|sc| {
-                let (ctx, chunks, stopping) = (&ctx, &chunks, &stopping);
+                let (ctx, pool, cpu_done, band_cycles, stopping) = (&ctx, &pool, &cpu_done, &band_cycles, &stopping);
                 let gpu_side = gpu.map(|g| {
                     sc.spawn(move || {
                         let t = Instant::now();
-                        let mut sent = Vec::with_capacity(chunks.len());
-                        for (k, bands) in chunks.iter().enumerate() {
-                            if stopping() {
+                        let mut sent: Vec<(gpu::Pending, Vec<u32>)> = Vec::new();
+                        let (mut done, mut share_ms) = (0usize, 0.0f32);
+                        let mut k = planned.min(chunk);
+                        while k > 0 && !stopping() {
+                            // (down the picture: the GPU took a fifth longer
+                            // over the same bands in the order they are dealt)
+                            let mut bands = pool.front(k).to_vec();
+                            bands.sort_unstable();
+                            if bands.is_empty() {
                                 break;
                             }
-                            let params = gpu_params(ctx, &g.layout_info, &g.tables, base, spp, pw, bands.len() * TILE, k == 0);
-                            let Some(p) = g.dispatch(&params, bands, k) else { break };
+                            let params = gpu_params(ctx, &g.layout_info, &g.tables, base, spp, pw, bands.len() * TILE, sent.is_empty());
+                            let Some(p) = g.dispatch(&params, &bands, sent.len()) else {
+                                // (not traced: the CPU's, then)
+                                pool.put_back(bands.len());
+                                break;
+                            };
                             g.wait(&p);
-                            sent.push(p);
+                            done += bands.len();
+                            sent.push((p, bands));
+                            let ms = t.elapsed().as_secs_f32() * 1000.0;
+                            k = if done < planned {
+                                (planned - done).min(chunk)
+                            } else {
+                                if share_ms == 0.0 {
+                                    share_ms = ms;
+                                }
+                                // its share is done: more of what is left, if the
+                                // CPU would be longer over it than another chunk
+                                // (the CPU's bands so far: the last it took is in hand)
+                                let cpu = if cpu_too { ms / (cpu_done.load(Ordering::Relaxed) as f32 - 0.5).max(0.5) } else { f32::INFINITY };
+                                more_for_gpu(pool.left(), ms / done as f32, cpu).min(chunk)
+                            };
                         }
-                        (sent, t.elapsed().as_secs_f32() * 1000.0)
+                        let ms = t.elapsed().as_secs_f32() * 1000.0;
+                        // (the CPU took some of its share: what all of it would have taken)
+                        if share_ms == 0.0 && done > 0 {
+                            share_ms = ms * planned as f32 / done as f32;
+                        }
+                        (sent, share_ms, ms)
                     })
                 });
                 let tc = Instant::now();
-                let (st, cy) = if cpu_bands.is_empty() {
-                    (0, 0)
-                } else {
-                    trace_pass(ctx, frame, base, spp, fresh, inv_n, &mut self.costs, &cpu_bands, stopping)
-                };
+                let (st, cy) = if cpu_too { trace_pass(ctx, frame, base, spp, fresh, inv_n, &mut self.costs, &|| pool.back(), cpu_done, cost, band_cycles, stopping) } else { (0, 0) };
                 let c_ms = tc.elapsed().as_secs_f32() * 1000.0;
                 (st, cy, c_ms, gpu_side.map(|h| h.join().unwrap()))
             });
-            let mut g_ms = 0.0f32;
-            let mut whole = true;
-            if let (Some((sent, ms)), Some(g)) = (sent, self.gpu.as_ref()) {
-                g_ms = ms;
-                whole = sent.len() == chunks.len();
-                for (p, bands) in sent.iter().zip(&chunks) {
+            let (mut st, mut cy) = (st, cy);
+            // (bands the GPU gave back after the CPU had left: the CPU's too)
+            if pool.left() > 0 && !stopping() {
+                let more = trace_pass(&ctx, frame, base, spp, fresh, inv_n, &mut self.costs, &|| pool.back(), &cpu_done, cost, &band_cycles, &stopping);
+                st += more.0;
+                cy += more.1;
+            }
+            let (mut g_ms, mut share_ms, mut g_bands) = (0.0f32, 0.0f32, 0usize);
+            let mut whole = pool.left() == 0;
+            if let (Some((sent, share, ms)), Some(g)) = (sent, self.gpu.as_ref()) {
+                (g_ms, share_ms) = (ms, share);
+                gpu_chunks = sent.len() as u32;
+                for (p, bands) in &sent {
+                    g_bands += bands.len();
                     whole &= g.read(p, |words| merge(frame, words, bands, fresh, inv_n)).is_some();
                 }
             }
+            let c_bands = cpu_done.load(Ordering::Relaxed);
             steps = st;
             cycles = cy;
             if stopping() || (stop.is_some() && !whole) {
@@ -907,21 +1043,32 @@ impl Renderer {
                 self.samples = 0;
                 return frame;
             }
-            // balance: both should finish together. Steer on finish times
-            // rather than rows per millisecond, because the GPU has a fixed
-            // cost per frame (submit, copy back) that rates would charge to
-            // its rows, starving it on small frames. The share moves in
-            // log-odds, a part of the gap each frame: the times swing when
-            // other programs are busy
-            if s.device == Device::Both && !gpu_bands.is_empty() && !cpu_bands.is_empty() && g_ms > 0.0 && c_ms > 0.0 {
-                let gap = (c_ms - g_ms) / (c_ms + g_ms);
+            // the share planned for the GPU: both should finish together,
+            // the GPU its share and the CPU all the rest (what it would
+            // have taken over them, at its pace over the bands it did
+            // trace). Steer on finish times rather than rows per
+            // millisecond, because the GPU has a fixed cost per frame
+            // (submit, copy back) that rates would charge to its rows,
+            // starving it on small frames. The share moves in log-odds, a
+            // part of the gap each frame: the times swing when other
+            // programs are busy
+            if s.device == Device::Both && g_bands > 0 && c_bands > 0 && share_ms > 0.0 && c_ms > 0.0 {
+                let rest_ms = c_ms * (n_bands - planned) as f32 / c_bands as f32;
+                let gap = (rest_ms - share_ms) / (rest_ms + share_ms);
                 let odds = self.split / (1.0 - self.split) * (0.6 * gap).exp();
                 self.split = (odds / (1.0 + odds)).clamp(0.001, 0.999);
             }
             gpu_ms = g_ms;
-            gpu_share = gpu_bands.len() as f32 / n_bands.max(1) as f32;
+            gpu_share = g_bands as f32 / n_bands.max(1) as f32;
             cpu_ms = c_ms;
-            cpu_pixels = (cpu_bands.len() * TILE * frame.pw).max(1) as f32;
+            cpu_pixels = (c_bands * TILE * frame.pw).max(1) as f32;
+            // (what the CPU's bands cost it, for the next pass's order)
+            for (cost, cycles) in self.band_cost.iter_mut().zip(&band_cycles) {
+                let c = cycles.load(Ordering::Relaxed);
+                if c > 0 {
+                    *cost = c as f32 / spp.max(1) as f32;
+                }
+            }
             self.samples = total;
             self.pixel_ms = t0.elapsed().as_secs_f32() * 1000.0 / (frame.pw * frame.ph * spp as usize) as f32;
         }
@@ -955,6 +1102,7 @@ impl Renderer {
             gpu_share,
             gpu_ms,
             cpu_ms,
+            gpu_chunks,
             focus,
         };
         frame
@@ -978,13 +1126,28 @@ struct Planes<'a> {
 }
 
 /// Traces `spp` samples per pixel into the accumulation (`fresh`: replace
-/// it), and the averages into the HDR planes. Returns the march iterations
-/// and the cycles spent; adds each object's cost to `costs`.
+/// it), and the averages into the HDR planes, for the bands it is given
+/// (`take`, until there is none; `done` counts them as they are taken,
+/// `band_cycles` what each cost; `band_cost`: what each cost a sample the
+/// last time). Returns the march iterations and the cycles spent; adds
+/// each object's cost to `costs`.
 #[allow(clippy::too_many_arguments)]
-fn trace_pass(ctx: &Ctx, frame: &mut Frame, base: u32, spp: u32, fresh: bool, inv_n: f32, costs: &mut [ObjCost], bands: &[u32], stop: &(dyn Fn() -> bool + Sync)) -> (u64, u64) {
+fn trace_pass(
+    ctx: &Ctx,
+    frame: &mut Frame,
+    base: u32,
+    spp: u32,
+    fresh: bool,
+    inv_n: f32,
+    costs: &mut [ObjCost],
+    take: &(dyn Fn() -> Option<u32> + Sync),
+    done: &AtomicUsize,
+    band_cost: &[f32],
+    band_cycles: &[AtomicU64],
+    stop: &(dyn Fn() -> bool + Sync),
+) -> (u64, u64) {
     let tiles_x = frame.pw / TILE;
     let per_tile = TILE / JOB_ROWS;
-    let jobs: Vec<usize> = bands.iter().flat_map(|&b| b as usize * tiles_x * per_tile..(b as usize + 1) * tiles_x * per_tile).collect();
     let [a0, a1, a2] = &mut frame.acc;
     let [h0, h1, h2] = &mut frame.hdr;
     let planes = Planes {
@@ -997,19 +1160,49 @@ fn trace_pass(ctx: &Ctx, frame: &mut Frame, base: u32, spp: u32, fresh: bool, in
     let steps = AtomicU64::new(0);
     let cycles = AtomicU64::new(0);
     let sink = Mutex::new(costs);
-    jobs.into_par_iter().for_each(|job| {
-        // (a pass given up: the jobs not yet begun are left)
-        if stop() {
-            return;
+    // one band in hand at a time, given out a few jobs at a time to every
+    // thread (its jobs not yet given out, where they end, how many at a
+    // time): the CPU has never taken much more than it has traced when the
+    // bands run out, and no thread waits for another at a band's end. How
+    // many jobs at a time: about GRAB_CYCLES of work by what the band cost
+    // last time, a tile's (JOB_ROWS rows each) at most. A costly tile, such
+    // as the Mandelbulb seen through the glass ball, takes 10 ms on one
+    // thread, so its jobs go to several; cheap rows a job at a time cost a
+    // fifth more, in the lock
+    let per_band = tiles_x * per_tile;
+    let hand = Mutex::new((0usize, 0usize, per_tile));
+    let some = || -> Option<std::ops::Range<usize>> {
+        let mut h = hand.lock().unwrap();
+        if h.0 >= h.1 {
+            let band = take()? as usize;
+            done.fetch_add(1, Ordering::Relaxed);
+            let job = band_cost.get(band).copied().unwrap_or(0.0) * spp as f32 / per_band as f32;
+            let at_once = if job > 0.0 { ((GRAB_CYCLES / job) as usize).clamp(1, per_tile) } else { per_tile };
+            *h = (band * per_band, (band + 1) * per_band, at_once);
         }
-        REGS.with_borrow_mut(|regs| {
-            let (n, c) = render_rows(ctx, regs, &planes, job, tiles_x, base, spp, fresh, inv_n);
-            steps.fetch_add(n, Ordering::Relaxed);
-            cycles.fetch_add(c, Ordering::Relaxed);
-            if ctx.profile {
-                regs.drain_costs(&mut sink.lock().unwrap());
-            }
-        })
+        let jobs = h.0..(h.0 + h.2).min(h.1);
+        h.0 = jobs.end;
+        Some(jobs)
+    };
+    (0..rayon::current_num_threads().max(1)).into_par_iter().for_each(|_| {
+        // (a pass given up: the jobs not yet given out are left)
+        while !stop() {
+            let Some(jobs) = some() else { break };
+            REGS.with_borrow_mut(|regs| {
+                let band = jobs.start / per_band;
+                let mut spent = 0;
+                for job in jobs {
+                    let (n, c) = render_rows(ctx, regs, &planes, job, tiles_x, base, spp, fresh, inv_n);
+                    steps.fetch_add(n, Ordering::Relaxed);
+                    spent += c;
+                }
+                cycles.fetch_add(spent, Ordering::Relaxed);
+                band_cycles[band].fetch_add(spent, Ordering::Relaxed);
+                if ctx.profile {
+                    regs.drain_costs(&mut sink.lock().unwrap());
+                }
+            })
+        }
     });
     (steps.into_inner(), cycles.into_inner())
 }
@@ -1306,6 +1499,53 @@ mod tests {
         (sc, Camera::new(Vec3::new(0.0, 1.5, 4.0), 0.0, -0.25, 55.0))
     }
 
+    /// The bands' order: all of them once, any run of it spread over the
+    /// picture; the pool deals each band once, the GPU's from the front and
+    /// the CPU's from the back; and how many more the GPU takes when it is
+    /// done with its share.
+    #[test]
+    fn bands_are_dealt_once_and_evenly() {
+        for n in [0usize, 1, 2, 3, 5, 8, 23, 68, 135, 256] {
+            let order = band_order(n);
+            let mut seen = order.clone();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..n as u32).collect::<Vec<_>>(), "{n} bands: each once");
+            // a quarter of the bands from either end: no gap wider than
+            // about twice the even one
+            if n >= 8 {
+                for run in [&order[..n / 4], &order[n - n / 4..]] {
+                    let mut r = run.to_vec();
+                    r.sort_unstable();
+                    let gap = r.windows(2).map(|w| w[1] - w[0]).max().unwrap().max(r[0] + 1).max(n as u32 - r[r.len() - 1]);
+                    assert!(gap as usize <= 2 * n / r.len() + 1, "{n} bands: a gap of {gap} in a run of {}", r.len());
+                }
+            }
+        }
+        let order = band_order(10);
+        let pool = Pool::new(&order);
+        let (a, b) = (pool.front(3).to_vec(), pool.back());
+        assert_eq!((a.as_slice(), b), (&order[..3], Some(order[9])));
+        assert_eq!(pool.left(), 6);
+        // (what the GPU could not trace goes back, for the CPU)
+        let again = pool.front(4).len();
+        pool.put_back(again);
+        assert_eq!(pool.left(), 6);
+        let mut rest: Vec<u32> = std::iter::from_fn(|| pool.back()).collect();
+        rest.reverse();
+        assert_eq!(rest, order[3..9]);
+        assert!(pool.front(2).is_empty() && pool.back().is_none() && pool.left() == 0);
+        // more for the GPU: all of them when the CPU takes no part; none
+        // when the CPU is as quick as a chunk's start; the last band when
+        // the CPU would be long over it; and so that both end together
+        assert_eq!(more_for_gpu(7, 1.0, f32::INFINITY), 7);
+        assert_eq!(more_for_gpu(1, 0.5, 1.5), 0);
+        assert_eq!(more_for_gpu(1, 0.65, 6.5), 1);
+        assert_eq!(more_for_gpu(0, 0.65, 6.5), 0);
+        let k = more_for_gpu(20, 0.5, 2.0);
+        assert!((14..=16).contains(&k), "{k} of 20");
+        assert!((CHUNK_MS + k as f32 * 0.5 - (20 - k) as f32 * 2.0).abs() <= 2.5, "both end together");
+    }
+
     /// The lens's samples: the first through its middle, the rest inside
     /// the disk and spread evenly over it, differently for each pixel.
     #[test]
@@ -1540,6 +1780,59 @@ mod tests {
         let px = x.len() / 4;
         let visible = (0..px).filter(|&i| (0..3).any(|c| (x[i * 4 + c] as i32 - y[i * 4 + c] as i32).abs() > 25)).count();
         assert!(visible * 100 <= px, "{visible} of {px} pixels differ visibly between the CPU's pass of six samples and the GPU's");
+    }
+
+    /// Both devices on one pass: its bands are dealt out as it is traced,
+    /// the GPU's from one end and the CPU's from the other. Each takes
+    /// part; every band is traced, once (the samples add up to what the
+    /// CPU alone gathers, band by band, none missing and none twice); and
+    /// the picture is the CPU's. Without a GPU it says so and passes.
+    #[test]
+    fn both_devices_share_a_pass() {
+        let (sc, cam) = small_scene();
+        let still = Waves::default();
+        // (tall: 40 bands)
+        let (w, h) = (96, 640);
+        let run = |device: Device, chunks: bool| -> Option<Renderer> {
+            let mut r = Renderer::new();
+            if device != Device::Cpu {
+                r.gpu = Some(Gpu::headless().ok()?);
+            }
+            // (a pass that may be given up: the GPU's bands in chunks)
+            r.stop = chunks.then(Default::default);
+            let s = Settings { device, max_samples: 8, ..Settings::default() };
+            for pass in 1..=5 {
+                r.render(&sc, &cam, &s, w, h, 1, &View::default(), &still);
+                assert!(!r.stopped && r.stats.traced && r.stats.samples == pass);
+                if device == Device::Both {
+                    assert!(r.stats.gpu_share > 0.0 && r.stats.gpu_share < 1.0, "pass {pass}: the GPU traced {:.0}% of the rows", r.stats.gpu_share * 100.0);
+                    assert!(r.stats.gpu_chunks >= 1);
+                }
+            }
+            Some(r)
+        };
+        let Some(whole) = run(Device::Both, false) else {
+            eprintln!("no GPU: the devices' sharing of a pass is not tested");
+            return;
+        };
+        let cpu = run(Device::Cpu, false).unwrap();
+        let fc = cpu.frame.as_ref().unwrap();
+        for (how, both) in [("whole", whole), ("in chunks", run(Device::Both, true).unwrap())] {
+            let fb = both.frame.as_ref().unwrap();
+            // every band has the five samples' sum: within a few percent of
+            // the CPU's own (the GPU's hand-over rounds; a band left out
+            // would have none of it, one traced twice double)
+            for band in 0..h / TILE {
+                let rows = band * TILE * fb.pw..(band + 1) * TILE * fb.pw;
+                let sum = |f: &Frame| f.acc.iter().map(|p| p[rows.clone()].iter().map(|&v| v as f64).sum::<f64>()).sum::<f64>();
+                let (b, c) = (sum(fb), sum(fc));
+                assert!(c > 1.0 && (b / c - 1.0).abs() < 0.05, "{how}, band {band}: {b:.1} with both devices, {c:.1} on the CPU");
+            }
+            let (x, y) = (fb.rgba(), fc.rgba());
+            let px = x.len() / 4;
+            let visible = (0..px).filter(|&i| (0..3).any(|c| (x[i * 4 + c] as i32 - y[i * 4 + c] as i32).abs() > 25)).count();
+            assert!(visible * 100 <= px, "{how}: {visible} of {px} pixels differ visibly between both devices and the CPU");
+        }
     }
 
     /// A newer view waiting ends a pass early: nothing is shown of it, and

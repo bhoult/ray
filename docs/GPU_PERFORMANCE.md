@@ -1,6 +1,6 @@
 # GPU performance: what to try, in order
 
-A plan, from reading `src/gpu/` and the numbers in the README. Steps 1 and 2 are built and measured ([below](#measured)), and so is step 5, which came later from timing passes of several samples; steps 3 and 4 are not yet: the profile needs Nsight Graphics, which the machine they were measured on does not have. Each step says how to tell whether it worked, and the later steps depend on what the earlier ones show.
+A plan, from reading `src/gpu/` and the numbers in the README. Steps 1 and 2 are built and measured ([below](#measured)), and so are steps 5 and 6, which came later from timing a video's frames; steps 3 and 4 are not yet: the profile needs Nsight Graphics, which the machine they were measured on does not have. Each step says how to tell whether it worked, and the later steps depend on what the earlier ones show.
 
 In short: two cheap changes first (wgpu's runtime checks off, per-mode kernels built in the background), then a profile, and only then a wavefront renderer, split at bounces, if the profile says the time goes where a wavefront design helps. The ray-tracing hardware and CUDA are left out, for the reasons at the end.
 
@@ -118,6 +118,31 @@ With both devices (medians of eight frames, so the share between them had not se
 | glass | 462 → 279 ms | 2621 → 1103 ms |
 
 What it does not change: a pass of one sample, which is what a moving view and (by default) a still one draw; and a video's frames at 1920 x 1080, where the render keeps to its share of the time by drawing passes of about 150 ms, one or two samples each in these scenes (fractals 1.61 → 1.60 s a frame of 16 samples, glass 1.30 → 1.24 s; showcase, whose passes are of two samples, 1.30 → 1.11 s).
+
+## 6. The bands dealt out as the pass goes (done)
+
+Not the GPU's speed but how the frame is shared with the CPU. `RAY_PASS_LOG=1` on a video's frames showed the device that finished first waiting for the other a third of every pass in showcase, and a tenth in glass and fractals. The GPU's share was fixed before each pass, as a comb of bands spread over the picture, and steered from one pass to the next. In showcase the rows differ twentyfold in cost (the middle of the picture against sky and floor), so which bands the CPU's comb fell on decided its time: with the GPU at 88% of the rows the CPU took 18 ms a sample, at 87% 80 ms, at 85% 20 ms. The steering answered each swing with another.
+
+Now (`Pool` in `src/render/mod.rs`):
+
+- The bands are in one order for every pass (counting with the bits reversed: any run of it is spread over the picture). The GPU takes a run from the front, the CPU single bands from the back. A share that moves by a band moves one band, not the whole comb.
+- The GPU takes its planned share in one chunk, since a chunk cannot be taken back and one more costs about 1.5 ms. If it is done while bands are left, it takes as many more as end the pass soonest (`more_for_gpu`): few passes need it once the share has settled (island: 50 of 280).
+- The CPU takes its costliest known bands first. A band with a few slow tiles, taken last, kept the whole pass waiting for them (island's horizon: 9.5 against 14 ms); taken first they are traced beside the rest. Its threads take jobs from the band in hand a few at a time, sized by what the band cost last time.
+- The GPU is handed each chunk's bands in picture order: in the dealing order it took a fifth longer over the same bands.
+
+| both devices, 1920 x 1080, a sample a pass | before | after |
+| --- | --- | --- |
+| showcase | 35.8 ms | 23.7 ms |
+| bonsai | 105.1 | 93.2 |
+| materials | 30.2 | 28.8 |
+| fractals | 66.9 | 65.2 |
+| glass | 56.1 | 56.1 |
+| landscape | 7.1 | 7.2 |
+| island | 12.1 | 12.3 |
+
+Medians of four runs of 32 frames each, the two builds interleaved; the machine was busy with other work throughout (other programs on the CPU, the desktop's compositor on the GPU), which is also why either device's time for the same rows varies by a third from pass to pass. The CPU alone: showcase 136 → 112 ms, island, landscape and glass within 2%. A video's frames at 16 samples: showcase 0.81 → 0.57 s, fractals 1.35 → 1.30, bonsai 2.19 → 2.09, glass the same. A moving view at 3800 x 2000 holds the same rate at the same resolution as before.
+
+What is left: the band is the unit, and for the CPU one band can be 6% of a pass (island), so the two cannot end closer together than that; and nothing says which bands the GPU is slow at, since its time comes back as one number a chunk.
 
 ## The ray-tracing hardware and CUDA
 
