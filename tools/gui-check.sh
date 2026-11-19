@@ -10,7 +10,8 @@
 #   looking from an axis;
 #   once around; a path-traced view moving in direct light; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered;
-#   a flame's seed dragged with the pointer (a draft, then the flame in full).
+#   a flame's seed dragged with the pointer (a draft, then the flame in full);
+#   a scene opened in a large view (its first frame coarse).
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -285,6 +286,15 @@ if grep -q "test: open: opened .*cornell.json" "$tmp/ko1.log" && grep -q "test: 
 run keep3 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_SAVE=10
 run keep4 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
 if grep -q "test: recover: .* objects, nothing was kept" "$tmp/keep4.log" && [ -z "$(ls "$tmp/keep/ray/recover/" 2> /dev/null)" ]; then pass "a saved scene has nothing kept"; else fail "after a save: $(grep 'test: recover' "$tmp/keep4.log" | cut -c1-120 | tr '\n' ' ') left: $(ls "$tmp/keep/ray/recover/" 2> /dev/null | tr '\n' ' ')"; fi
+
+# another scene opened in a large view: its first frame is drawn with
+# 600,000 pixels at most (not at the size the scene before moved at, nor
+# whole), and the view whole follows
+prefs "$tmp/first"
+run first-frame saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/first" RAY_PASS_LOG=1 RAY_TEST_OPEN_AT=60:saves/glass.json RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+px=$(awk '/test: open: opened/ { o = 1 } o && /^pass:/ && /moving/ { split($4, a, "x"); print a[1] * a[2]; exit }' "$tmp/first-frame.log")
+whole=$(awk '/test: open: opened/ { o = 1 } o && /^pass:/ && !/moving/ { split($4, a, "x"); w = a[1] * a[2] } END { print w + 0 }' "$tmp/first-frame.log")
+if [ -n "$px" ] && [ "$px" -le 600000 ] && [ "$px" -ge 150000 ] && [ "$whole" -ge 1500000 ]; then pass "a scene opened in a large view: its first frame has $px pixels, the view whole $whole"; else fail "a scene opened: its first frame has ${px:-no} pixels (the view whole $whole): $(grep -m1 'test: open' "$tmp/first-frame.log")"; fi
 
 # a fractal flame's seed dragged with the pointer (its own events, as egui
 # sees a drag): a quick draft of the flame while the button is down, the

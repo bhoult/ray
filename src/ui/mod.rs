@@ -821,6 +821,9 @@ pub struct App {
     /// hold the frame rate asked for (settings.motion_fps), and the size the
     /// last moving view went out at
     motion: motion::Motion,
+    /// the jobs up to this one were of the scene open before: what their
+    /// passes took says nothing of this scene's frames
+    motion_from: u64,
     motion_size: (usize, usize),
     /// when the last moving view went to the render thread (they go at the
     /// pace of the frame rate asked for), and whether the last job posted
@@ -1089,7 +1092,8 @@ impl App {
             last_pose: [0.0; 18],
             last_version: 0,
             last_trace: settings.trace_key(),
-            motion: motion::Motion::default(),
+            motion: motion::Motion::unknown(),
+            motion_from: 0,
             motion_size: (0, 0),
             last_post: Instant::now(),
             was_live: false,
@@ -1513,6 +1517,10 @@ impl App {
         self.stop_dolly();
         // (another scene's camera: a glide under way was the last one's)
         self.glides.clear();
+        // (and nothing is known of what its frames take: not from the
+        // passes of the scene before that are still to come back, either)
+        self.motion = motion::Motion::unknown();
+        self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
         self.say(format!("opened {}", self.path.display()));
         if let Some(m) = &moment {
@@ -4485,6 +4493,8 @@ impl App {
                 p.note(|| format!("moving resolution {was:.3} -> {:.3} as the view starts to move", self.motion.scale));
             }
         }
+        // (a scene nothing is known of yet: its first frame's size, by the view's)
+        self.motion.first_fits(self.render_size.0 * self.render_size.1, self.settings.motion_scale);
         let (w, h) = self.job_size();
         // moving water: the waves' clock while they are animated, and the ripples
         let now = self.now() as f32;
@@ -4835,6 +4845,7 @@ impl eframe::App for App {
             self.gpu_state = out.gpu.clone();
             // the moving view's resolution follows what its frames take
             if out.stats.traced
+                && out.serial > self.motion_from
                 && let Some(budget) = self.motion_budget()
             {
                 let most = self.settings.motion_scale;
@@ -4849,6 +4860,12 @@ impl eframe::App for App {
                     }
                 } else if out.live && out.image.size == [self.motion_size.0.max(8), self.motion_size.1.max(8)] && out.image.size == <[usize; 2]>::from(self.motion_size_of(self.render_size)) {
                     self.motion.frame(out.pass_ms, budget, most);
+                } else if out.live && self.motion.first() && self.render_size.0 * self.render_size.1 > 0 {
+                    // (the scene's first moving frame, at another size than
+                    // a moving view's: whole, for a screenshot. It says what
+                    // frames take all the same, by its pixels)
+                    let pixels = (out.image.size[0] * out.image.size[1]) as f32 / (self.render_size.0 * self.render_size.1) as f32;
+                    self.motion.first_frame(out.pass_ms, pixels, budget, most);
                 }
                 if let Some(p) = &self.pace
                     && self.motion.scale != was

@@ -34,6 +34,17 @@ pub const SHARE: f32 = 0.85;
 const HOLD_FIRST: u32 = 30;
 const HOLD_MOST: u32 = 240;
 
+/// The pixels the first frame of a scene has at most, when nothing is known
+/// of what its frames take (`Motion::unknown`), and the smallest fraction
+/// of the resolution that makes: a view of up to 740,000 pixels is drawn
+/// whole (nine tenths of its resolution or more would do: not worth a
+/// coarser frame), a 4K one at 0.3 each way. Drawn whole, the first picture of a
+/// 4K view took 0.2 to 0.7 s (the CPU alone, while the GPU's shader is
+/// built), with nothing to see meanwhile; and a view moved at once did so
+/// in frames that long.
+pub const FIRST_PIXELS: f32 = 600_000.0;
+pub const FIRST: f32 = 0.25;
+
 /// The beat a moving view's jobs go out on: with the last one out at
 /// `last`, whether the next may go now, and the time it then counts as
 /// gone at. None: not yet (its beat, `last + tick`, is still to come);
@@ -79,11 +90,15 @@ pub struct Motion {
     /// the frames since it did
     good: f32,
     up_for: u32,
+    /// nothing is known yet of what this scene's frames take: the fraction
+    /// is the one that makes FIRST_PIXELS of the view (`first_fits`), and
+    /// the first frame timed at it says where to go on
+    first: bool,
 }
 
 impl Default for Motion {
     fn default() -> Motion {
-        Motion { scale: 1.0, ms: 0.0, n: 0, fresh: false, still_ms: 0.0, timed: false, ceiling: f32::INFINITY, hold: 0, held: 0, retry: false, good: 0.0, up_for: u32::MAX }
+        Motion { scale: 1.0, ms: 0.0, n: 0, fresh: false, still_ms: 0.0, timed: false, ceiling: f32::INFINITY, hold: 0, held: 0, retry: false, good: 0.0, up_for: u32::MAX, first: false }
     }
 }
 
@@ -100,6 +115,43 @@ fn step_under(scale: f32, most: f32) -> f32 {
 }
 
 impl Motion {
+    /// For a scene just opened (or the viewer just started): nothing is
+    /// known of what its frames take, so the first frame of a large view
+    /// is drawn coarse (`first_fits`), a picture at once, and what that
+    /// takes says the fraction to go on at.
+    pub fn unknown() -> Motion {
+        Motion { first: true, ..Motion::default() }
+    }
+
+    /// Whether nothing is known yet of what the scene's frames take.
+    pub fn first(&self) -> bool {
+        self.first
+    }
+
+    /// The first moving frame of a scene nothing was known of took `ms`,
+    /// drawn with the share `pixels` of the view's pixels (the fraction in
+    /// use squared; or all of them, for a screenshot that was waiting):
+    /// the fraction at which frames fit the time.
+    pub fn first_frame(&mut self, ms: f32, pixels: f32, budget: f32, most: f32) {
+        if !(self.first && ms > 0.0 && budget > 0.0 && pixels > 0.0) {
+            return;
+        }
+        self.first = false;
+        self.timed = true;
+        self.set(step_under((budget * 0.9 * pixels / ms).sqrt(), most));
+    }
+
+    /// While nothing is known of the scene's frames: the fraction for a
+    /// view of `pixels`, the largest step that makes FIRST_PIXELS or fewer
+    /// (FIRST at the least, `most` at the most). Asked before every frame,
+    /// as the view's size settles; nothing once a frame has been timed.
+    pub fn first_fits(&mut self, pixels: usize, most: f32) {
+        if self.first {
+            let k = (FIRST_PIXELS / pixels.max(1) as f32).sqrt();
+            self.scale = step_under(if k >= 0.9 { 1.0 } else { k.max(FIRST) }, most);
+        }
+    }
+
     /// A moving frame at the fraction in use took `ms` milliseconds on the
     /// render thread; `budget` is what the frame rate allows it, `most` the
     /// largest fraction the settings allow.
@@ -110,6 +162,12 @@ impl Motion {
         self.timed = true;
         self.hold = self.hold.saturating_sub(1);
         self.up_for = self.up_for.saturating_add(1);
+        if self.first {
+            // the first frame of the scene, drawn coarse: by its pixels,
+            // the fraction at which frames fit the time
+            self.first_frame(ms, self.scale * self.scale, budget, most);
+            return;
+        }
         if std::mem::take(&mut self.fresh) {
             return;
         }
@@ -189,6 +247,8 @@ impl Motion {
         if !(self.still_ms > 0.0 && budget > 0.0) {
             return;
         }
+        // (a still pass has been timed: that says more than a first frame)
+        self.first = false;
         let expect = self.still_ms * self.scale * self.scale;
         if expect > budget * 1.3 || expect < budget * 0.5 {
             let to = step_under((budget * 0.9 / self.still_ms).sqrt(), most);
@@ -246,6 +306,74 @@ mod tests {
             }
         }
         assert!((205..=216).contains(&out), "{out} jobs in 3.6 s at 60 a second");
+    }
+
+    /// A scene nothing is known of: the first frame of a large view is
+    /// drawn coarse (600,000 pixels at most), a small view's whole, and
+    /// what the first frame takes says where to go on: whole for a scene
+    /// that is quick, a fraction that fits for one that is slow. A still
+    /// pass timed before the view first moves says it instead.
+    #[test]
+    fn a_scene_never_timed_starts_coarse() {
+        let budget = 16.0 * SHARE;
+        let (uhd, small) = (3214 * 1958, 914 * 725);
+        // the first frame's fraction: by the view's pixels
+        let first = |pixels: usize, most: f32| {
+            let mut m = Motion::unknown();
+            m.first_fits(pixels, most);
+            m.scale
+        };
+        let k = first(uhd, 1.0);
+        assert!(k > FIRST && k < 0.32 && uhd as f32 * k * k <= FIRST_PIXELS, "{k}");
+        assert_eq!(first(small, 1.0), 1.0, "a small view is drawn whole");
+        assert_eq!(first(600 * 400, 1.0), 1.0);
+        assert!(first(1280 * 720, 1.0) < 0.9, "one of 920,000 pixels is not");
+        assert!((first(20_000 * 10_000, 1.0) - FIRST).abs() < 1e-6, "no coarser than a sixteenth of the pixels");
+        assert_eq!(first(small, 0.5), 0.5, "the settings' most is kept to");
+        // a quick scene (8 ms whole) in the large view: one coarse frame, then whole
+        let mut m = Motion::unknown();
+        m.first_fits(uhd, 1.0);
+        m.start(budget, 1.0);
+        assert_eq!(m.scale, k, "no still pass timed: the first frame stays coarse");
+        m.frame(8.0 * k * k, budget, 1.0);
+        assert_eq!(m.scale, 1.0);
+        // (and its size is not asked for again: frames have been timed)
+        m.first_fits(uhd, 1.0);
+        assert_eq!(m.scale, 1.0);
+        // a slow one (700 ms whole): the smallest fraction, and one of 50 ms
+        // the fraction that fits, with frames in time there
+        let mut m = Motion::unknown();
+        m.first_fits(uhd, 1.0);
+        m.frame(700.0 * k * k, budget, 1.0);
+        assert_eq!(m.scale, MIN_SCALE);
+        let mut m = Motion::unknown();
+        m.first_fits(uhd, 1.0);
+        m.frame(50.0 * k * k, budget, 1.0);
+        let fits = m.scale;
+        assert!(fits > k && fits < 1.0 && 50.0 * fits * fits <= budget, "{fits}");
+        let after = run(&mut m, 40, 0.0, 50.0, budget, 1.0);
+        assert!(after.iter().skip(1).all(|ms| *ms <= budget * 1.1) && m.scale == fits, "{after:?} at {}", m.scale);
+        // a still pass timed first (the scene opened and left alone, then
+        // moved): the fraction comes from that, as for any view
+        let mut m = Motion::unknown();
+        m.first_fits(uhd, 1.0);
+        m.still(60.0);
+        m.start(budget, 1.0);
+        let from_still = m.scale;
+        assert!(from_still > k && 60.0 * from_still * from_still <= budget, "{from_still}");
+        m.first_fits(uhd, 1.0);
+        assert_eq!(m.scale, from_still, "the view's size is not asked for any more");
+        m.frame(60.0 * from_still * from_still, budget, 1.0);
+        m.frame(60.0 * from_still * from_still, budget, 1.0);
+        assert_eq!(m.scale, from_still, "its frames are counted as any moving frames, not as a first");
+        // the first frame drawn whole (a screenshot was waiting for it):
+        // it says as much, by its pixels
+        let mut m = Motion::unknown();
+        m.first_fits(uhd, 1.0);
+        m.first_frame(50.0, 1.0, budget, 1.0);
+        assert!(!m.first() && m.scale == fits, "{} for {fits}", m.scale);
+        m.first_frame(5.0, 1.0, budget, 1.0);
+        assert_eq!(m.scale, fits, "only the first frame is one");
     }
 
     /// A renderer whose frame takes `fixed` ms plus `per` ms for the whole
