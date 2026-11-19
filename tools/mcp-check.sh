@@ -222,7 +222,7 @@ moved = sum((a - b) ** 2 for a, b in zip(f0, f1)) ** 0.5
 check(25, f"holding w walks ({moved:.2f} m)", moved > 0.5)
 check(26, "set_preferences", not err(26) and (data(26) or {}).get("video_steady") is True)
 steady = ((data(27) or {}).get("recording") or {}).get("steady")
-check(27, "a steady recording starts", steady is not None)
+check(27, "a steady recording starts, at most 90% busy", steady is not None and abs((steady.get("max_load") or 0) - 0.9) < 1e-3)
 check(28, "glide_camera", not err(28))
 import subprocess
 def probe(path):

@@ -391,6 +391,13 @@ fn short_way(mut knots: Vec<Pose>) -> Vec<Pose> {
 /// Flying through the saved views: seconds a leg, unless told.
 const TOUR_LEG_SECS: f32 = 3.0;
 
+/// The share of the time frames rendered whole may keep the GPU and the CPU
+/// busy (a steady recording's, a screenshot's; the control socket's
+/// render_video says its own, this by default): after each pass the
+/// renderer rests for the remainder, so that a long render leaves the
+/// desktop usable.
+const WHOLE_LOAD: f32 = 0.9;
+
 /// Once around (View > Go once around): how long it takes, seconds.
 const AROUND_SECS: f32 = 8.0;
 
@@ -1727,7 +1734,7 @@ impl App {
         let (out, text) = self.shot_moment([w, h]);
         let mut st = record::Steady::new(self.config.video_fps, self.config.screenshot_samples, [w, h], Some(1), self.now());
         // (no more than 90% busy, as render_video: the window stays smooth)
-        st.load = 0.9;
+        st.load = WHOLE_LOAD;
         self.say(format!("screenshot: rendering {w} x {h}, {} samples a pixel", st.wants(self.settings.max_samples)));
         self.steady = Some(st);
         self.still = Some(Still { out, text, posted: None });
@@ -2170,7 +2177,7 @@ impl App {
         let size = if w > 0 && h > 0 { video_size(w as f32, h as f32) } else { video_size(self.view_px.0, self.view_px.1) };
         let frames = (AROUND_SECS * fps as f32).round() as u64;
         let mut steady = record::Steady::new(fps, self.config.video_steady_samples, size, Some(frames), self.now());
-        steady.load = 0.9;
+        steady.load = WHOLE_LOAD;
         match self.start_recording(Some(steady), self.config.video_quality) {
             Ok(path) => {
                 self.go_around();
@@ -3653,7 +3660,11 @@ impl App {
                     let steady = self.config.video_steady.then(|| {
                         let [w, h] = self.config.video_size;
                         let size = if w > 0 && h > 0 { video_size(w as f32, h as f32) } else { video_size(self.view_px.0, self.view_px.1) };
-                        record::Steady::new(self.config.video_fps, self.config.video_steady_samples, size, None, self.now())
+                        let mut st = record::Steady::new(self.config.video_fps, self.config.video_steady_samples, size, None, self.now());
+                        // (as every frame rendered whole: it ran flat out
+                        // until now, for as long as the recording went on)
+                        st.load = WHOLE_LOAD;
+                        st
                     });
                     if let Err(e) = self.start_recording(steady, self.config.video_quality) {
                         self.say(format!("cannot record: {e}"));
