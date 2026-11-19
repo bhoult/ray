@@ -16,6 +16,12 @@ use std::time::SystemTime;
 /// How long edits may go without being kept, seconds.
 pub const EVERY: f32 = 60.0;
 
+/// Copies not written for this long are removed when the viewer starts:
+/// they are for the edits of a window closed or a program stopped, not a
+/// store, and every scene ever left with unsaved edits would have one
+/// (a scratch scene made over the MCP and never opened again, for one).
+pub const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
 /// Where the files are: beside the preferences ($XDG_CONFIG_HOME/ray/recover).
 pub fn dir() -> PathBuf {
     super::config::Config::path().parent().map_or_else(|| PathBuf::from("recover"), |p| p.join("recover"))
@@ -84,6 +90,23 @@ pub fn clear(dir: &Path, scene: &Path) {
     discard(dir, scene);
 }
 
+/// Removes what is in `dir` and was last written longer ago than `age`
+/// (the copies, and any part of one left by a write that was cut short).
+/// How many files went.
+pub fn prune(dir: &Path, age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let now = SystemTime::now();
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = name.ends_with(".json") || name.contains(".part-");
+            let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > age));
+            ours && old && e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(e.path()).is_ok()
+        })
+        .count()
+}
+
 /// How long ago `when` was, in words: "3 minutes ago", "yesterday".
 pub fn ago(when: SystemTime) -> String {
     let secs = SystemTime::now().duration_since(when).map_or(0, |d| d.as_secs());
@@ -139,6 +162,30 @@ mod tests {
         clear(&dir, a);
         assert!(take(&dir, a).is_none());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no parts left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Old copies go when the viewer starts; fresh ones, and what is not a
+    /// copy, stay.
+    #[test]
+    fn old_copies_are_removed() {
+        let dir = std::env::temp_dir().join(format!("ray-test-{}-prune", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scene = Path::new("/somewhere/old scene.json");
+        write(&dir, scene, "old").unwrap();
+        let _ = take(&dir, scene);
+        write(&dir, scene, "old too").unwrap();
+        write(&dir, Path::new("/somewhere/new scene.json"), "new").unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a copy").unwrap();
+        let long_ago = SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
+        for f in [file(&dir, scene), kept(&dir, scene), dir.join("notes.txt")] {
+            std::fs::File::options().write(true).open(&f).unwrap().set_modified(long_ago).unwrap();
+        }
+        assert_eq!(prune(&dir, KEEP), 2, "the old scene's two copies");
+        assert!(!file(&dir, scene).exists() && !kept(&dir, scene).exists());
+        assert!(file(&dir, Path::new("/somewhere/new scene.json")).exists() && dir.join("notes.txt").exists());
+        assert_eq!(prune(&dir, KEEP), 0);
+        assert_eq!(prune(&dir.join("not there"), KEEP), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

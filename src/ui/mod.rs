@@ -69,6 +69,8 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     std::thread::spawn(crate::render::ticks_per_us);
     record::probe();
     display::ask(None);
+    // (unsaved edits kept long ago and never asked for: gone)
+    std::thread::spawn(|| recover::prune(&recover::dir(), recover::KEEP));
     // the window on Vulkan (probing GL as well took 70 ms at start); where
     // that cannot open a window, again with GL
     match launch(&path, wgpu::Backends::PRIMARY, &config, config_error.clone()) {
