@@ -131,6 +131,16 @@ reqs = [
     # (a turntable recorded: it starts with as many frames as its turn has, and is stopped)
     ("run_command", {"name": "record once around"}),
     ("render_video", {"stop": True}),
+    # (waiting: for the recording's file, for a glide to end, for a time, and for what is not there to wait for)
+    ("wait", {"for": "recording", "timeout": 20}),
+    ("set_camera", {"position": [0, 2, 6], "look_at": [0, 2, 0]}),
+    ("glide_camera", {"orbit_degrees": 180, "around": [0, 2, 0], "seconds": 0.4, "even": True}),
+    ("wait", {}),
+    ("set_camera", {}),
+    ("glide_camera", {"turn_degrees": 5, "seconds": 30}),
+    ("wait", {"timeout": 0.3}),
+    ("wait", {"seconds": 0.2}),
+    ("wait", {"for": "the paint to dry"}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -336,6 +346,13 @@ check(86, "a view that is not there is said so", err(86) and "no view '9'" in te
 r87 = ((data(87) or {}).get("recording") or {}).get("steady") or {}
 check(87, f"record once around starts a steady recording of the whole turn ({r87.get('of_frames')} frames at {r87.get('fps')} a second), the camera going round", not err(87) and r87.get("of_frames") == 8 * (r87.get("fps") or 0) and abs((r87.get("max_load") or 0) - 0.9) < 1e-3 and (data(87) or {}).get("gliding") is True)
 check(88, "and stops when told", not err(88) and "finishing" in (data(88) or {}))
+w89, w92, c93, w95, w96 = data(89) or {}, data(92) or {}, data(93) or {}, data(95) or {}, data(96) or {}
+check(89, f"wait for a recording: answered once its file is whole ({w89.get('waited')} s)", not err(89) and w89.get("timed_out") is False and w89.get("recording") is None and bool(w89.get("last_video")))
+check(92, f"wait: answered when the glide is over ({w92.get('waited')} s)", not err(92) and w92.get("timed_out") is False and w92.get("gliding") is False and 0.2 < (w92.get("waited") or 0) < 3)
+check(93, f"and the camera is where the glide said it would end ({c93.get('position')})", not err(93) and near(c93.get("position"), [0, 2, -6], 1e-6) and abs(abs(c93.get("yaw_degrees", 0)) - 180) < 1e-3)
+check(95, f"a wait past its timeout says the glide is still going ({w95.get('waited')} s)", not err(95) and w95.get("timed_out") is True and w95.get("gliding") is True and 0.25 < (w95.get("waited") or 0) < 1.5)
+check(96, f"wait some seconds ({w96.get('waited')} s)", not err(96) and w96.get("timed_out") is False and 0.15 < (w96.get("waited") or 0) < 1.0)
+check(97, "a wait for something else is refused", err(97) and "glide" in text(97))
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:

@@ -23,6 +23,24 @@ pub struct PendingShot {
     serial: Option<u64>,
 }
 
+/// A `wait` over the control socket: answered when what it waits for is
+/// over, or at its deadline.
+pub struct PendingWait {
+    reply: std::sync::mpsc::Sender<Result<Value, String>>,
+    what: Wait,
+    since: Instant,
+    deadline: Instant,
+}
+
+/// What a `wait` waits for: the camera's glides to end; a recording to end
+/// and its file to be whole; or nothing but the time.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    Glide,
+    Recording,
+    Seconds,
+}
+
 impl App {
     /// Carries out the commands that came in since the last frame.
     pub(super) fn serve_remote(&mut self) {
@@ -37,6 +55,23 @@ impl App {
                 self.shots.push(PendingShot { reply: q.reply, width, samples, deadline: Instant::now() + Duration::from_secs_f64(secs), serial: None });
                 continue;
             }
+            // (answered later too: when what it waits for is over)
+            if q.cmd == "wait" {
+                let a = &q.args;
+                let what = match a.get("for").and_then(Value::as_str).unwrap_or(if a.get("seconds").is_some() { "seconds" } else { "glide" }) {
+                    "glide" | "glides" | "camera" => Wait::Glide,
+                    "recording" | "video" => Wait::Recording,
+                    "seconds" | "time" => Wait::Seconds,
+                    other => {
+                        let _ = q.reply.send(Err(format!("wait for '{other}'? It is \"glide\" (the camera's glides), \"recording\" or \"seconds\"")));
+                        continue;
+                    }
+                };
+                let limit = if what == Wait::Seconds { a.get("seconds").and_then(Value::as_f64).unwrap_or(1.0) } else { a.get("timeout").and_then(Value::as_f64).unwrap_or(30.0) };
+                let now = Instant::now();
+                self.waits.push(PendingWait { reply: q.reply, what, since: now, deadline: now + Duration::from_secs_f64(limit.clamp(0.0, 110.0)) });
+                continue;
+            }
             let rendering = self.still.is_some();
             let r = self.command(&q.cmd, &q.args);
             // (run_command screenshot: answered once the picture, rendered
@@ -47,6 +82,35 @@ impl App {
             }
             let _ = q.reply.send(r);
         }
+    }
+
+    /// Answers the waits whose time has come: what each waited for is over
+    /// (the status then, and how long it took), or its deadline has passed
+    /// with it still going (`timed_out`).
+    pub(super) fn finish_waits(&mut self) {
+        if self.waits.is_empty() {
+            return;
+        }
+        let over = |app: &App, what: Wait| match what {
+            Wait::Glide => app.glides.is_empty(),
+            // (ended, and the encoder done with the file)
+            Wait::Recording => app.recorder.is_none() && app.record_done.is_none(),
+            Wait::Seconds => false,
+        };
+        let now = Instant::now();
+        let mut waiting = Vec::new();
+        for w in std::mem::take(&mut self.waits) {
+            let done = over(self, w.what);
+            if !done && now < w.deadline {
+                waiting.push(w);
+                continue;
+            }
+            let mut status = self.status();
+            status["waited"] = json!(((now - w.since).as_secs_f64() * 1000.0).round() / 1000.0);
+            status["timed_out"] = json!(!done && w.what != Wait::Seconds);
+            let _ = w.reply.send(Ok(status));
+        }
+        self.waits = waiting;
     }
 
     /// Answers the run_command screenshots waiting for the one rendering,
@@ -520,6 +584,11 @@ impl App {
         // (in the world's terms: upright, out of a walker's floor of its own,
         // looking the way it did)
         self.level_view();
+        // the camera put somewhere, or turned: a glide under way is over
+        // (it went on moving the camera from wherever this put it)
+        if ["view", "position", "look_at", "yaw_degrees", "pitch_degrees", "fov_degrees"].iter().any(|k| a.get(*k).is_some_and(|v| !v.is_null())) {
+            self.glides.clear();
+        }
         // one of the scene's saved views first: its number (from 1) or name
         if let Some(which) = a.get("view") {
             let which = which.as_str().map(str::to_string).or_else(|| which.as_u64().map(|n| n.to_string())).ok_or("view: a saved view's number or name")?;

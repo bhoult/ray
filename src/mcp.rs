@@ -112,7 +112,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_camera",
-            "Move the viewer's camera: position and look_at (points), or yaw / pitch in degrees (yaw 0 looks along -z), and the vertical field of view. Or to one of the scene's saved views (`view`: its number from 1, or its name), with the rest applied over it. `save_view` keeps the camera as it then is among the scene's views (a name, or true for the next number): they are in the scene file once it is saved, Ctrl+1 to 9 in the viewer goes to them, and a headless render takes one with --view. With no arguments it returns the camera as it is; the answer lists the saved views.",
+            "Move the viewer's camera: position and look_at (points), or yaw / pitch in degrees (yaw 0 looks along -z), and the vertical field of view. Or to one of the scene's saved views (`view`: its number from 1, or its name), with the rest applied over it. `save_view` keeps the camera as it then is among the scene's views (a name, or true for the next number): they are in the scene file once it is saved, Ctrl+1 to 9 in the viewer goes to them, and a headless render takes one with --view. Setting anything ends a glide under way. With no arguments it returns the camera as it is; the answer lists the saved views.",
             json!({"type": "object", "properties": {"position": vec3, "look_at": vec3, "yaw_degrees": {"type": "number"}, "pitch_degrees": {"type": "number"}, "fov_degrees": {"type": "number"}, "view": {"description": "A saved view to go to: its number (from 1) or its name.", "oneOf": [{"type": "integer"}, {"type": "string"}]}, "save_view": {"description": "Keep the camera as a saved view: a name, or true.", "oneOf": [{"type": "boolean"}, {"type": "string"}]}}}),
             "camera",
         ),
@@ -129,6 +129,16 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
             "screenshot",
         ),
         ("drop_all", "Let every movable object fall and settle with the physics (locked objects, terrain and water stay).", json!({"type": "object", "properties": {}}), "drop_all"),
+        (
+            "wait",
+            "Wait until something is over, instead of asking viewer_status again and again: the camera's glides (`for`: \"glide\", the default: after glide_camera, a view gone to, once around), a recording with its file whole (\"recording\": after render_video or a recording command), or just `seconds`. At most `timeout` seconds (default 30, at most 110; a long video wants several waits). Returns the viewer's status with `waited` (seconds) and `timed_out` (true: it was still going).",
+            json!({"type": "object", "properties": {
+                "for": {"type": "string", "enum": ["glide", "recording", "seconds"], "description": "What to wait for (default: glide; seconds when `seconds` is given)."},
+                "timeout": {"type": "number", "description": "The longest to wait, seconds (default 30, at most 110)."},
+                "seconds": {"type": "number", "description": "With for: seconds, how long (at most 110)."}
+            }}),
+            "wait",
+        ),
         (
             "hold_keys",
             "Hold keys or mouse buttons for some seconds, as if pressed: in game mode w a s d walk (or swim), shift runs, space jumps (looking down in water: dives), r / f grow and shrink, lmb is the gravity gun (held to charge, fired on release), rmb the rocket; elsewhere the editor's keys (w a s d fly, q / e turn). Look with set_camera's yaw_degrees and pitch_degrees, or glide_camera to turn smoothly (in game mode that turns the walker without moving it). Holding a key already held holds it longer. Seconds are the scene's: during a steady recording they pass a video frame at a time.",
@@ -343,7 +353,8 @@ mod tests {
             assert!(!all[..i].iter().any(|t| t.0 == *name), "{name} twice");
             assert!(desc.len() > 10, "{name}: a description");
             assert_eq!(schema.get("type").and_then(Value::as_str), Some("object"), "{name}: its schema");
-            let answered = *cmd == "launch" || *cmd == "screenshot" || control.contains(&format!("\"{cmd}\" =>"));
+            // (screenshot and wait are answered later, where the commands come in)
+            let answered = *cmd == "launch" || control.contains(&format!("\"{cmd}\" =>")) || control.contains(&format!("q.cmd == \"{cmd}\""));
             assert!(answered, "{name}: the viewer has no command '{cmd}'");
         }
         let run = all.iter().find(|t| t.0 == "run_command").expect("run_command");

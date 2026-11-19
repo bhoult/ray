@@ -729,6 +729,8 @@ pub struct App {
     /// a screenshot rendering whole (P), and MCP callers waiting for it
     still: Option<Still>,
     still_waiters: Vec<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+    /// the control socket's waits (for a glide or a recording to end)
+    waits: Vec<control::PendingWait>,
     /// how the last one went: its file, or why it failed
     last_still: Option<Result<PathBuf, String>>,
     /// jobs posted to the render thread, and the one the shown image is of
@@ -1011,6 +1013,7 @@ impl App {
             window_shot: None,
             still: None,
             still_waiters: Vec::new(),
+            waits: Vec::new(),
             last_still: None,
             posted: 0,
             shown_serial: 0,
@@ -4795,6 +4798,11 @@ impl eframe::App for App {
         self.render.pause(shooting);
         self.finish_shots();
         self.finish_stills();
+        self.finish_waits();
+        // (a wait is answered within a twentieth of a second of its time)
+        if !self.waits.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         self.test_hook(ctx);
         self.had_focus = ctx.memory(|m| m.focused().is_some());
         // RAY_TEST_GAME=1: into game mode once the view has a size (tests)
