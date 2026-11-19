@@ -93,6 +93,10 @@ pub fn title(ui: &mut egui::Ui, text: &str, right: impl FnOnce(&mut egui::Ui)) {
 
 /// A section of a panel: a header that folds it away.
 pub fn section<R>(ui: &mut egui::Ui, id: impl std::hash::Hash, text: &str, open: bool, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    // (RAY_TEST_SECTIONS=name,name: those sections open from the start and
+    // the others closed, for tests' pictures of rows that are closed by
+    // default or far down a panel)
+    let open = std::env::var("RAY_TEST_SECTIONS").map_or(open, |v| v.split(',').any(|n| n.trim().eq_ignore_ascii_case(text)));
     ui.add_space(4.0);
     egui::CollapsingHeader::new(egui::RichText::new(text).strong().color(ui.visuals().strong_text_color()))
         .id_salt(id)

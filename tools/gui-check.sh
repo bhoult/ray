@@ -6,8 +6,8 @@
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
-#   eased step; a saved view gone back to; orbit; copy and paste; unsaved
-#   edits kept as the window closes and recovered.
+#   eased step; a saved view gone back to; orbit; copy and paste; the lens
+#   focused on a point; unsaved edits kept as the window closes and recovered.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -129,6 +129,17 @@ if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" 
 prefs "$tmp/nopaste"
 run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
 if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
+
+# the lens focused on a point of the view (Render > Camera > focus on, and a
+# click): the distance to it along the way the camera looks, autofocus off;
+# on the sky nothing changes
+printf '{ "camera": { "position": [0, 1, 5], "look_at": [0, 1, 0] }, "render": { "aperture": 0.02 }, "objects": [{ "type": "plane", "locked": true }, { "type": "sphere", "radius": 0.5, "position": [0, 1, 0] }] }\n' > "$tmp/lens.json"
+prefs "$tmp/lens"
+run lens "$tmp/lens.json" 30 RAY_TEST_CONFIG="$tmp/lens" RAY_TEST_FOCUS=0.5,0.5
+prefs "$tmp/lens-sky"
+run lens-sky "$tmp/lens.json" 30 RAY_TEST_CONFIG="$tmp/lens-sky" RAY_TEST_FOCUS=0.5,0.02
+at=$(grep -o "test: focus: [0-9.]* m" "$tmp/lens.log" | grep -o "[0-9.]*" | head -1)
+if [ -n "$at" ] && python3 -c "import sys; sys.exit(0 if abs(float('$at') - 4.5) < 0.02 else 1)" && grep -q "test: focus: 0.0000 m .*the setting 0.0000, picking false" "$tmp/lens-sky.log"; then pass "the lens focuses on a point clicked ($at m), and stays as it was on the sky"; else fail "focus on a point: $(grep 'test: focus' "$tmp/lens.log" "$tmp/lens-sky.log" | cut -c1-140 | tr '\n' ' ')"; fi
 
 # unsaved edits are kept: an object pasted and the window closed without
 # saving; the next time the scene is opened they are offered, and Recover

@@ -18,6 +18,10 @@
 #   WHEEL=notches     the wheel turned over the middle of the view
 #   VIEWS=1           the view saved, the camera moved, the view gone back to
 #   FILTER=text       the object list filtered by that text
+#   FOCUS=x,y         the lens focused on what is there in the view (shares
+#                     of its width and height)
+#   SECTIONS=a,b      the panels' sections of those names open from the
+#                     start, the others closed
 #   RECOVER=1         what was kept of the scene's unsaved edits recovered
 #   SAVE=n            the scene saved at frame n
 #   PASTE=json | selection  that text pasted (Ctrl+V), or the selected

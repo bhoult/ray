@@ -632,6 +632,9 @@ pub struct App {
     test_orbit: Option<[f64; 3]>,
     /// RAY_TEST_WHEEL: where the camera was as the wheel turned
     test_wheel: Option<[f64; 3]>,
+    /// the next click in the view says what the lens focuses on (Render >
+    /// Camera > focus on; Esc gives it up)
+    pick_focus: bool,
     file_dialog: Option<FileDialog>,
     /// the control socket (the MCP server's way in), and screenshots it
     /// asked for that wait for the image to settle
@@ -914,6 +917,7 @@ impl App {
             test_drag: None,
             test_orbit: None,
             test_wheel: None,
+            pick_focus: false,
             file_dialog: None,
             remote: if std::env::var_os("RAY_NO_SOCKET").is_some() { None } else { remote::Remote::start(ctx.clone()) },
             shots: Vec::new(),
@@ -2336,6 +2340,25 @@ impl App {
         pick_ray(&self.scene, &c, &self.settings, c.pos, d)
     }
 
+    /// The lens focuses on what is under `pos` in the view (autofocus off:
+    /// the distance stays as the camera moves): the plane through that point
+    /// that faces the camera. Nothing there: said, and the lens left as it
+    /// was. The distance.
+    fn focus_at(&mut self, pos: egui::Pos2) -> Option<f32> {
+        self.pick_focus = false;
+        let (c, d) = self.view_ray(pos);
+        let Some(hit) = pick_ray(&self.scene, &c, &self.settings, c.pos, d) else {
+            self.say("nothing there to focus on (the sky): the lens stays as it was");
+            return None;
+        };
+        // (the lens's distance is along the way the camera looks, not along
+        // this ray: off the middle of the view the ray is the longer)
+        let focus = (hit.t * d.dot(c.f)).max(1e-3);
+        self.settings.focus = focus;
+        self.say(format!("in focus at {} (autofocus is off: Render > Camera)", length_text(focus as f64)));
+        Some(focus)
+    }
+
     /// Selects what is under `pos`: the hit node of the hit object, or a
     /// cloud in front of it.
     fn select_at(&mut self, pos: egui::Pos2) {
@@ -2579,7 +2602,17 @@ impl App {
         let handles = self.handles();
         let tool = self.tool;
         let on_handle = |p: egui::Pos2| handles.as_ref().and_then(|h| Self::handle_at(h, tool, p));
-        if resp.clicked_by(B::Primary)
+        // (a click that says what to focus on is not a selection)
+        if self.pick_focus {
+            if resp.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            }
+            if resp.clicked_by(B::Primary)
+                && let Some(p) = resp.interact_pointer_pos()
+            {
+                self.focus_at(p);
+            }
+        } else if resp.clicked_by(B::Primary)
             && let Some(p) = resp.interact_pointer_pos()
             && on_handle(p).is_none()
         {
@@ -3169,7 +3202,10 @@ impl App {
         // clears the selection (not when it just left a text field or a menu)
         let busy = self.had_focus || egui::Popup::is_any_open(ctx);
         if pressed(egui::Key::Escape) && !busy {
-            if self.help {
+            if self.pick_focus {
+                self.pick_focus = false;
+                self.say("the lens stays as it was");
+            } else if self.help {
                 self.help = false;
             } else if self.file_dialog.is_some() {
                 self.file_dialog = None;
@@ -4397,6 +4433,22 @@ impl eframe::App for App {
         if std::env::var("RAY_TEST_RECORD").is_ok_and(|v| v.split(',').any(|f| f.trim().parse() == Ok(self.frames))) {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
+        }
+        // RAY_TEST_FOCUS=x,y: at frame 20 the lens is focused on what is at
+        // that place in the view (shares of its width and height), as
+        // Render > Camera > focus on and a click there (tests)
+        if self.frames == 20
+            && let Ok(v) = std::env::var("RAY_TEST_FOCUS")
+            && let Some((x, y)) = v.split_once(',').and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)))
+        {
+            let r = self.view_rect;
+            let at = egui::pos2(r.left() + r.width() * x, r.top() + r.height() * y);
+            let (c, d) = self.view_ray(at);
+            let along = pick_ray(&self.scene, &c, &self.settings, c.pos, d).map_or(0.0, |p| p.t);
+            let middle = pick_ray(&self.scene, &c, &self.settings, c.pos, c.f).map_or(0.0, |p| p.t);
+            self.pick_focus = true;
+            let focus = self.focus_at(at);
+            eprintln!("test: focus: {:.4} m (the point is {along:.4} m off along its ray; the middle of the view is {middle:.4} m off), the setting {:.4}, picking {}", focus.unwrap_or(0.0), self.settings.focus, self.pick_focus);
         }
         // RAY_TEST_RECOVER=1: what was kept of this scene's unsaved edits
         // (if anything) is said at frame 8 and recovered at frame 10 (tests)

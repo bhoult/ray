@@ -244,6 +244,20 @@ impl App {
                 if !auto {
                     s.focus = metres;
                 }
+                // focus on a point of the view: the next click there
+                let picking = self.pick_focus;
+                let pick = style::row(ui, "focus on", "Focus the lens on something in the view: press this, then click it. The distance is set (autofocus off), so it stays in focus where it is while the camera turns. Esc gives the click up.", |ui| {
+                    ui.add_enabled(lens, egui::Button::new(if picking { "click it in the view…" } else { "⌖ a point in the view" }).selected(picking))
+                        .on_hover_text("Press, then click what should be sharp.")
+                        .on_disabled_hover_text("Needs a lens: depth of field above 0.")
+                        .clicked()
+                });
+                if pick {
+                    self.pick_focus = !picking;
+                    if self.pick_focus {
+                        self.say("click what the lens should focus on (Esc: leave it)");
+                    }
+                }
             });
             if self.settings.aperture > 0.0 && st.focus > 0.0 {
                 style::note(ui, format!("In focus at {}.", super::length_text(st.focus as f64)));
