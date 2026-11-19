@@ -608,6 +608,29 @@ impl App {
         }
         let fov = num("fov_degrees").unwrap_or(base_fov).clamp(5.0, 150.0);
         let linear = a.get("even").and_then(Value::as_bool).unwrap_or(false);
+        // through saved views in turn, in one smooth curve: all of them
+        // (true), or those named (their numbers from 1, or names)
+        if let Some(which) = a.get("through_views").filter(|w| !w.is_null() && **w != json!(false)) {
+            if self.game.is_some() {
+                return Err("through_views: not in game mode (the walker stands where it stands; leave game mode first)".into());
+            }
+            let views: Vec<usize> = match which.as_array() {
+                Some(list) => list
+                    .iter()
+                    .map(|w| {
+                        let name = w.as_str().map(str::to_string).or_else(|| w.as_u64().map(|n| n.to_string())).ok_or("through_views: saved views' numbers or names")?;
+                        let v = self.scene.view(&name).ok_or_else(|| format!("no view '{name}' (the scene has {})", self.scene.views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")))?;
+                        Ok(self.scene.views.iter().position(|x| std::ptr::eq(x, v)).unwrap_or(0))
+                    })
+                    .collect::<Result<_, String>>()?,
+                None => (0..self.scene.views.len()).collect(),
+            };
+            let from = (base_pos, [base_yaw, base_pitch, base_fov]);
+            let g = self.tour_glide(from, &views, t0, a.get("seconds").and_then(Value::as_f64).map(|s| (s as f32).clamp(0.0, 600.0)), linear).ok_or("through_views: no saved views to go through (set_camera save_view saves one)")?;
+            let out = json!({"seconds": g.secs, "starts_in": t0 - self.now(), "through": g.path.len() - 1, "position": g.to_pos.unwrap_or(base_pos), "yaw_degrees": g.to[0].to_degrees(), "pitch_degrees": g.to[1].to_degrees(), "fov_degrees": g.to[2]});
+            self.glides.push_back(g);
+            return Ok(out);
+        }
         // round a point: by so many degrees, the point staying where it is
         // in the view (a place, a look_at or a turn given with it do not
         // apply; the pitch and the field of view glide as asked)
@@ -643,6 +666,7 @@ impl App {
             secs,
             linear,
             orbit: None,
+            path: Vec::new(),
         });
         Ok(json!({"seconds": secs, "starts_in": t0 - self.now(), "position": to_pos.unwrap_or(base_pos), "yaw_degrees": yaw.to_degrees(), "pitch_degrees": pitch.to_degrees(), "fov_degrees": fov}))
     }

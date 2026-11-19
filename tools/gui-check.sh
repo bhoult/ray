@@ -6,7 +6,8 @@
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
-#   eased step; a saved view gone back to; orbit; once around; copy and paste; the lens
+#   eased step; a saved view gone back to, and the views flown through; orbit;
+#   once around; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
@@ -140,6 +141,18 @@ if python3 -c "
 import re, sys
 m = re.search(r'test: around: ([0-9.]+) m from the point \(it was ([0-9.]+)\), ([0-9.]+) degrees round, gliding true', open(sys.argv[1]).read())
 sys.exit(0 if m and abs(float(m.group(1)) - float(m.group(2))) < 1e-3 and 35 < min(float(m.group(3)), 360 - float(m.group(3))) < 55 else 1)" "$tmp/around.log"; then pass "once around: $(grep -o 'test: around: .*' "$tmp/around.log" | cut -c15-90)"; else fail "once around: $(grep 'test: around' "$tmp/around.log" | cut -c1-140)"; fi
+
+# flying through the saved views (View > Views > Fly through them): from
+# somewhere else through view 1 to view 2, at the first half way and at the
+# second in the end, looking its way
+prefs "$tmp/tour"
+run tour "$tmp/turn.json" 130 RAY_TEST_CONFIG="$tmp/tour" RAY_TEST_TOUR=1
+if python3 -c "
+import re, sys
+t = open(sys.argv[1]).read()
+half = re.search(r'at frame 60 the camera is ([0-9.]+) and ([0-9.]+) m from the views', t)
+end = re.search(r'at frame 110 the camera is ([0-9.]+) and ([0-9.]+) m from the views, ([0-9.]+) degrees from the last one.s way, gliding false', t)
+sys.exit(0 if half and end and float(half.group(1)) < 0.2 and float(half.group(2)) > 1 and float(end.group(2)) < 1e-3 and float(end.group(3)) < 0.01 else 1)" "$tmp/tour.log"; then pass "flying through the views: through the first to the second"; else fail "flying through the views: $(grep 'test: tour' "$tmp/tour.log" | cut -c1-150 | tr '\n' ' ')"; fi
 
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;

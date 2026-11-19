@@ -124,6 +124,10 @@ reqs = [
     ("set_camera", {}),
     ("run_command", {"name": "go once around"}),
     ("glide_camera", {"orbit_degrees": 90, "seconds": 0.2}),
+    # (through the saved views: a second one saved, then all of them, then one that is not there)
+    ("set_camera", {"position": [3, 1.5, -2], "yaw_degrees": 200, "pitch_degrees": -5, "save_view": "far side"}),
+    ("glide_camera", {"through_views": True, "seconds": 0.5}),
+    ("glide_camera", {"through_views": ["check view", 9]}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -323,6 +327,9 @@ turned = (c81.get("yaw_degrees", 999) - to_point + 180) % 360 - 180
 check(81, f"and the camera goes round the point, as far from it and looking at it ({off:.3f} m off, {turned:+.2f} degrees from looking at it)", not err(81) and abs(off - 6) < 0.01 and abs(p81[1] - 2) < 1e-6 and abs(turned) < 0.1 and abs(c81.get("pitch_degrees", 9)) < 0.1)
 check(82, "the once-around command starts a glide", not err(82) and (data(82) or {}).get("gliding") is True)
 check(83, "an orbit about what is in the middle of the view", not err(83) and len((data(83) or {}).get("around") or []) == 3)
+g85 = data(85) or {}
+check(85, f"glide_camera through_views goes through the saved views to the last ({g85.get('through')} of them, to {g85.get('position')})", not err(85) and g85.get("through") == 2 and near(g85.get("position"), [3, 1.5, -2]) and abs(g85.get("yaw_degrees", 0) % 360 - 200) < 1e-3)
+check(86, "a view that is not there is said so", err(86) and "no view '9'" in text(86))
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:

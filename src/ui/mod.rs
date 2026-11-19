@@ -323,25 +323,69 @@ struct Glide {
     secs: f32,
     linear: bool,
     orbit: Option<([f64; 3], f32)>,
+    /// or through these poses in turn, in one smooth curve (the first is
+    /// where it starts, `to_pos` and `to` the last): each a place and the
+    /// yaw, pitch and field of view there
+    path: Vec<Pose>,
 }
 
+/// A camera pose on a path: where it is, and its yaw and pitch (radians) and
+/// field of view (degrees).
+type Pose = ([f64; 3], [f32; 3]);
+
 impl Glide {
-    /// The camera's place and its yaw and pitch a share `e` of the way
-    /// through (none: the place stays).
-    fn at(&self, e: f32) -> (Option<[f64; 3]>, f32, f32) {
+    /// The camera's place (none: it stays), yaw, pitch and field of view a
+    /// share `e` of the way through.
+    fn at(&self, e: f32) -> (Option<[f64; 3]>, f32, f32, f32) {
         let pitch = self.from[1] + (self.to[1] - self.from[1]) * e;
+        let fov = self.from[2] + (self.to[2] - self.from[2]) * e;
+        if self.path.len() >= 2 {
+            let (place, [yaw, pitch, fov]) = through(&self.path, e);
+            return (Some(place), yaw, pitch, fov);
+        }
         match self.orbit {
             // (from the start each time, not step by step: no drift)
             Some((pivot, angle)) => {
                 let mut c = Camera::new(Vec3::ZERO, self.from[0], self.from[1], 60.0);
                 c.set_exact(self.from_pos);
                 c.orbit(pivot, angle * e, (self.to[1] - self.from[1]) * e);
-                (Some(c.exact()), c.yaw, c.pitch)
+                (Some(c.exact()), c.yaw, c.pitch, fov)
             }
-            None => (self.to_pos.map(|to| std::array::from_fn(|i| self.from_pos[i] + (to[i] - self.from_pos[i]) * e as f64)), self.from[0] + (self.to[0] - self.from[0]) * e, pitch),
+            None => (self.to_pos.map(|to| std::array::from_fn(|i| self.from_pos[i] + (to[i] - self.from_pos[i]) * e as f64)), self.from[0] + (self.to[0] - self.from[0]) * e, pitch, fov),
         }
     }
 }
+
+/// The pose a share `e` of the way along a smooth curve through `knots` (two
+/// at least), each leg the same share of the way: a Catmull-Rom spline, which
+/// passes through every knot and keeps its direction across it (the ends
+/// stand in for the knots there are none of beyond them).
+fn through(knots: &[Pose], e: f32) -> Pose {
+    let legs = knots.len() - 1;
+    let s = e.clamp(0.0, 1.0) as f64 * legs as f64;
+    let i = (s.floor() as usize).min(legs - 1);
+    let u = s - i as f64;
+    let k = |j: isize| &knots[(i as isize + j).clamp(0, legs as isize) as usize];
+    let (p0, p1, p2, p3) = (k(-1), k(0), k(1), k(2));
+    let curve = |a: f64, b: f64, c: f64, d: f64| 0.5 * (2.0 * b + (c - a) * u + (2.0 * a - 5.0 * b + 4.0 * c - d) * u * u + (3.0 * b - a - 3.0 * c + d) * u * u * u);
+    let place = std::array::from_fn(|n| curve(p0.0[n], p1.0[n], p2.0[n], p3.0[n]));
+    let look = std::array::from_fn(|n| curve(p0.1[n] as f64, p1.1[n] as f64, p2.1[n] as f64, p3.1[n] as f64) as f32);
+    (place, look)
+}
+
+/// A path's poses with each yaw the short way round from the one before
+/// (a path from 350 degrees to 10 turns 20, not 340 the other way).
+fn short_way(mut knots: Vec<Pose>) -> Vec<Pose> {
+    let (pi, tau) = (std::f32::consts::PI, std::f32::consts::TAU);
+    for i in 1..knots.len() {
+        let before = knots[i - 1].1[0];
+        knots[i].1[0] = before + (knots[i].1[0] - before + pi).rem_euclid(tau) - pi;
+    }
+    knots
+}
+
+/// Flying through the saved views: seconds a leg, unless told.
+const TOUR_LEG_SECS: f32 = 3.0;
 
 /// Once around (View > Go once around): how long it takes, seconds.
 const AROUND_SECS: f32 = 8.0;
@@ -1893,7 +1937,7 @@ impl App {
         let Some(g) = self.glides.front() else { return };
         let k = ((now - g.t0) as f32 / g.secs.max(1e-3)).clamp(0.0, 1.0);
         let e = if g.linear { k } else { k * k * (3.0 - 2.0 * k) };
-        let (place, yaw, pitch) = g.at(e);
+        let (place, yaw, pitch, fov) = g.at(e);
         if self.game.is_none()
             && let Some(p) = place
         {
@@ -1901,7 +1945,7 @@ impl App {
         }
         self.cam.yaw = yaw;
         self.cam.pitch = pitch.clamp(-1.55, 1.55);
-        self.cam.fov = g.from[2] + (g.to[2] - g.from[2]) * e;
+        self.cam.fov = fov.clamp(5.0, 170.0);
         if k >= 1.0 {
             self.glides.pop_front();
         }
@@ -1997,6 +2041,7 @@ impl App {
                 secs: VIEW_GLIDE_SECS,
                 linear: false,
                 orbit: None,
+                path: Vec::new(),
             });
         }
         self.say(if walking { format!("view {}: {} (the walker looks its way; Tab leaves game mode to go there)", slot + 1, v.name) } else { format!("view {}: {}", slot + 1, v.name) });
@@ -2008,12 +2053,58 @@ impl App {
     /// `t0` and taking `secs`.
     #[allow(clippy::too_many_arguments)]
     fn orbit_glide(pivot: [f64; 3], angle: f32, pos: [f64; 3], from: [f32; 3], to_pitch: f32, to_fov: f32, t0: f64, secs: f32, linear: bool) -> Glide {
-        let mut g = Glide { from_pos: pos, to_pos: None, from, to: [from[0], to_pitch.clamp(-1.55, 1.55), to_fov], t0, secs, linear, orbit: Some((pivot, angle)) };
+        let mut g = Glide { from_pos: pos, to_pos: None, from, to: [from[0], to_pitch.clamp(-1.55, 1.55), to_fov], t0, secs, linear, orbit: Some((pivot, angle)), path: Vec::new() };
         // (where it ends: what a glide queued after it starts from)
-        let (place, yaw, pitch) = g.at(1.0);
+        let (place, yaw, pitch, _) = g.at(1.0);
         g.to_pos = place;
         g.to = [yaw, pitch, to_fov];
         g
+    }
+
+    /// A glide from the pose `from` through the saved views `views` (their
+    /// places in the scene's list) in turn, in one smooth curve, starting at
+    /// `t0`; `secs` for all of it (none: TOUR_LEG_SECS a leg). None when
+    /// there is nowhere to go (no such views, or only where it starts).
+    fn tour_glide(&self, from: Pose, views: &[usize], t0: f64, secs: Option<f32>, linear: bool) -> Option<Glide> {
+        let mut knots = vec![from];
+        for v in views.iter().filter_map(|&i| self.scene.views.get(i)) {
+            let pose: Pose = (v.position, [v.yaw, v.pitch, v.fov]);
+            // (already there: not a leg of its own)
+            let last = knots.last().unwrap();
+            let here = (0..3).all(|n| (last.0[n] - pose.0[n]).abs() < 1e-6) && (last.1[0] - pose.1[0]).abs() < 1e-4 && (last.1[1] - pose.1[1]).abs() < 1e-4;
+            if !here {
+                knots.push(pose);
+            }
+        }
+        if knots.len() < 2 {
+            return None;
+        }
+        let knots = short_way(knots);
+        let (first, last) = (knots[0], *knots.last().unwrap());
+        let secs = secs.unwrap_or(TOUR_LEG_SECS * (knots.len() - 1) as f32);
+        Some(Glide { from_pos: first.0, to_pos: Some(last.0), from: first.1, to: last.1, t0, secs, linear, orbit: None, path: knots })
+    }
+
+    /// View > Views > Fly through them: from where the camera is through
+    /// every saved view in turn, in one smooth curve. In game mode there is
+    /// no flying: the walker stands where it stands.
+    fn fly_through_views(&mut self) -> bool {
+        if self.game.is_some() {
+            self.say("flying through the views is the camera's: Tab leaves game mode");
+            return false;
+        }
+        self.stop_dolly();
+        self.level_view();
+        self.glides.clear();
+        let all: Vec<usize> = (0..self.scene.views.len()).collect();
+        let from: Pose = (self.cam.exact(), [self.cam.yaw, self.cam.pitch, self.cam.fov]);
+        let Some(g) = self.tour_glide(from, &all, self.now(), None, false) else {
+            self.say("no views to fly through (Ctrl+Shift+1 saves this one)");
+            return false;
+        };
+        self.say(format!("through {} view{} in {:.0} s (a fly key or a drag in the view takes the camera back; F10 records it)", all.len(), if all.len() == 1 { "" } else { "s" }, g.secs));
+        self.glides.push_back(g);
+        true
     }
 
     /// View > Go once around: the camera goes once round the selection (the
@@ -2081,6 +2172,11 @@ impl App {
             }
             let next = views.len() + 1;
             let keys = if next <= 9 { format!(" (Ctrl+Shift+{next})") } else { String::new() };
+            let mut fly = false;
+            if views.len() >= 2 {
+                fly = ui.button(format!("Fly through them ({:.0} s)", TOUR_LEG_SECS * views.len() as f32)).on_hover_text("From where the camera is through every view in turn, in one smooth curve, three seconds a view: a fly-through of the scene. A fly key or a drag in the view takes the camera back; recorded (F10, steady for a slow scene) it is a video of the tour.").clicked();
+                ui.separator();
+            }
             if ui.button(format!("Save this view as {next}{keys}")).on_hover_text("Keep the view as it is now, in the scene: where the camera is, the way it looks and its field of view. Ctrl+Shift+1 to 9 saves over a view or adds the next; Ctrl+1 to 9 glides back to one. Save the scene to keep them; a headless render takes one with --view.").clicked() {
                 self.save_view(views.len(), None);
                 ui.close();
@@ -2091,6 +2187,10 @@ impl App {
             }
             if let Some(i) = remove {
                 self.remove_view(i);
+            }
+            if fly {
+                self.fly_through_views();
+                ui.close();
             }
         });
     }
@@ -4509,6 +4609,37 @@ impl eframe::App for App {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
         }
+        // RAY_TEST_TOUR=seconds: two views saved (the second from elsewhere),
+        // the camera put somewhere else again, and View > Views > Fly
+        // through them at frame 30, in that many seconds; where it is half
+        // way and when the time is up (tests)
+        if let Some(secs) = std::env::var("RAY_TEST_TOUR").ok().and_then(|v| v.parse::<f32>().ok()) {
+            match self.frames {
+                20 => {
+                    self.save_view(0, None);
+                    self.cam.translate(Vec3::new(2.0, 0.5, -1.0));
+                    self.cam.look(0.6, -0.1);
+                    self.save_view(1, None);
+                }
+                25 => {
+                    self.cam.translate(Vec3::new(-3.0, 1.0, 2.0));
+                    self.cam.look(-1.0, 0.2);
+                }
+                30 => {
+                    self.fly_through_views();
+                    if let Some(g) = self.glides.back_mut() {
+                        g.secs = secs;
+                    }
+                }
+                f if f == 30 + (secs * 30.0) as u32 || f == 30 + (secs * 60.0) as u32 + 20 => {
+                    let e = self.cam.exact();
+                    let off: Vec<String> = self.scene.views.iter().map(|v| format!("{:.4}", ((e[0] - v.position[0]).powi(2) + (e[1] - v.position[1]).powi(2) + (e[2] - v.position[2]).powi(2)).sqrt())).collect();
+                    let yaw = self.scene.views.last().map_or(0.0, |v| ((v.yaw - self.cam.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI).to_degrees().abs());
+                    eprintln!("test: tour: at frame {f} the camera is {} m from the views, {yaw:.2} degrees from the last one's way, gliding {}", off.join(" and "), !self.glides.is_empty());
+                }
+                _ => {}
+            }
+        }
         // RAY_TEST_AROUND=1: View > Go once around at frame 20; a second
         // later, how far the camera is from the point it goes round and how
         // far round it is (tests)
@@ -4947,7 +5078,7 @@ mod tests {
         let off = |p: [f64; 3]| ((p[0] - pivot[0]).powi(2) + (p[2] - pivot[2]).powi(2)).sqrt();
         for k in 0..=8 {
             let e = k as f32 / 8.0;
-            let (place, yaw, at_pitch) = g.at(e);
+            let (place, yaw, at_pitch, _) = g.at(e);
             let p = place.unwrap();
             assert!((off(p) - 8.0).abs() < 1e-4 && (p[1] - 3.5).abs() < 1e-4, "{e}: {p:?}");
             assert!((at_pitch - pitch).abs() < 1e-6);
@@ -4966,10 +5097,47 @@ mod tests {
         let far = half.to_pos.unwrap();
         assert!((far[2] - (pivot[2] - 8.0)).abs() < 1e-4 && (far[0] - pivot[0]).abs() < 1e-4, "{far:?}");
         // a plain glide: straight from one pose to the other
-        let plain = Glide { from_pos: [0.0, 0.0, 0.0], to_pos: Some([2.0, 4.0, 6.0]), from: [0.0, 0.0, 60.0], to: [1.0, -0.5, 40.0], t0: 0.0, secs: 1.0, linear: true, orbit: None };
-        assert_eq!(plain.at(0.5), (Some([1.0, 2.0, 3.0]), 0.5, -0.25));
+        let plain = Glide { from_pos: [0.0, 0.0, 0.0], to_pos: Some([2.0, 4.0, 6.0]), from: [0.0, 0.0, 60.0], to: [1.0, -0.5, 40.0], t0: 0.0, secs: 1.0, linear: true, orbit: None, path: Vec::new() };
+        assert_eq!(plain.at(0.5), (Some([1.0, 2.0, 3.0]), 0.5, -0.25, 50.0));
         let turn = Glide { to_pos: None, ..plain };
-        assert_eq!(turn.at(1.0), (None, 1.0, -0.5));
+        assert_eq!(turn.at(1.0), (None, 1.0, -0.5, 40.0));
+    }
+
+    /// A path through several poses: it is at each of them in turn, each leg
+    /// the same share of the way; it does not turn a corner at one (the way
+    /// it is going just before is the way it goes just after); and it turns
+    /// the short way round between two.
+    #[test]
+    fn a_path_goes_through_its_poses() {
+        use super::{Pose, short_way, through};
+        let knots: Vec<Pose> = short_way(vec![
+            ([0.0, 1.0, 0.0], [0.1, 0.0, 60.0]),
+            ([4.0, 1.0, 0.0], [6.1, -0.2, 50.0]),
+            ([4.0, 3.0, 5.0], [5.9, -0.4, 40.0]),
+            ([-2.0, 2.0, 8.0], [0.2, 0.0, 70.0]),
+        ]);
+        // (the short way round: 0.1 to 6.1 radians is back 0.28, not on 6)
+        assert!((knots[1].1[0] - (6.1 - std::f32::consts::TAU)).abs() < 1e-5, "{:?}", knots[1].1);
+        assert!(knots.windows(2).all(|w| (w[1].1[0] - w[0].1[0]).abs() < std::f32::consts::PI));
+        let close = |a: Pose, b: Pose| (0..3).all(|n| (a.0[n] - b.0[n]).abs() < 1e-5 && (a.1[n] - b.1[n]).abs() < 1e-4);
+        for (i, k) in knots.iter().enumerate() {
+            assert!(close(through(&knots, i as f32 / 3.0), *k), "at pose {i}: {:?}", through(&knots, i as f32 / 3.0));
+        }
+        // across the poses in the middle: no corner
+        for i in 1..3 {
+            let (at, h) = (i as f32 / 3.0, 1e-3);
+            let (a, m, b) = (through(&knots, at - h), through(&knots, at), through(&knots, at + h));
+            for n in 0..3 {
+                let (before, after) = ((m.0[n] - a.0[n]) / h as f64, (b.0[n] - m.0[n]) / h as f64);
+                assert!((before - after).abs() < 0.2, "pose {i}, axis {n}: going {before:.3} before and {after:.3} after");
+            }
+        }
+        // two poses: a straight line
+        let two = [knots[0], knots[1]];
+        let mid = through(&two, 0.5);
+        assert!((mid.0[0] - 2.0).abs() < 1e-9 && (mid.1[2] - 55.0).abs() < 1e-4, "{mid:?}");
+        // (and past the ends: the ends)
+        assert!(close(through(&knots, 1.5), knots[3]) && close(through(&knots, -1.0), knots[0]));
     }
 
     /// The wheel's eased step: an even share of what is left each moment,
