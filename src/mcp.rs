@@ -36,7 +36,7 @@ Edits are checked by compiling the scene: a bad node is refused with the reason,
 fn commands_text() -> &'static str {
     static TEXT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
-        let names: Vec<String> = crate::ui::actions::ACTIONS.iter().map(crate::ui::actions::command_name).collect();
+        let names: Vec<String> = crate::ui::actions::ACTIONS.iter().filter(|a| !crate::ui::actions::HANDS_ONLY.contains(&a.act)).map(crate::ui::actions::command_name).collect();
         format!(
             "Run one of the editor's commands, as its menu entry or key does (toggles toggle): {}. Returns the viewer's status, with what the command said on screen (`said`) when it said something (screenshot answers once its picture, rendered whole first, is written: `file`); a command that cannot run now (undo with nothing to undo) says why.",
             names.join(", ")
@@ -344,9 +344,13 @@ mod tests {
             assert!(answered, "{name}: the viewer has no command '{cmd}'");
         }
         let run = all.iter().find(|t| t.0 == "run_command").expect("run_command");
+        // (its list of names: every command but the clipboard's, the hands' alone)
+        let list = run.1.split_once("): ").and_then(|(_, rest)| rest.split_once(". ")).map(|(list, _)| list).expect("run_command lists its commands");
+        let named: Vec<&str> = list.split(", ").collect();
         for a in crate::ui::actions::ACTIONS {
             let n = crate::ui::actions::command_name(a);
-            assert!(run.1.contains(&n), "run_command does not name {n}");
+            let hands = crate::ui::actions::HANDS_ONLY.contains(&a.act);
+            assert_eq!(named.contains(&n.as_str()), !hands, "run_command and {n}");
         }
         assert!(call("no_such_tool", json!({}))["isError"] == json!(true));
     }

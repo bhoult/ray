@@ -398,6 +398,59 @@ impl App {
         Ok(())
     }
 
+    /// Adds what the clipboard holds to the scene, when that is an object's
+    /// JSON (as Copy puts one there) or a list of them, and says how it went.
+    pub(super) fn paste(&mut self, text: &str) {
+        let said = self.paste_nodes(text).unwrap_or_else(|e| e);
+        self.say(said);
+    }
+
+    /// The objects in `text` as new top-level objects, the first selected.
+    /// One that would stand where an object already stands (a copy pasted
+    /// into its own scene) goes a little aside, as Duplicate puts it, and is
+    /// named a copy. Refused whole when one of them does not compile.
+    fn paste_nodes(&mut self, text: &str) -> Result<String, String> {
+        let not_one = "the clipboard holds no scene object (an object's JSON, as Ctrl+C copies one)";
+        let mut nodes = match serde_json::from_str::<Value>(text.trim()) {
+            Ok(Value::Array(a)) => a,
+            Ok(o @ Value::Object(_)) => vec![o],
+            _ => return Err(not_one.into()),
+        };
+        if nodes.is_empty() || nodes.iter().any(|n| n.get("type").and_then(Value::as_str).is_none()) {
+            return Err(not_one.into());
+        }
+        let place = |n: &Value| -> [f64; 3] {
+            let p = n.get("position").and_then(Value::as_array);
+            std::array::from_fn(|i| p.and_then(|p| p.get(i)).and_then(Value::as_f64).unwrap_or(0.0))
+        };
+        let mut taken: Vec<[f64; 3]> = self.doc.objects().iter().map(place).collect();
+        for n in &mut nodes {
+            let mut p = place(n);
+            let mut aside = false;
+            while taken.contains(&p) {
+                p = [p[0] + 0.6, p[1], p[2] + 0.6];
+                aside = true;
+            }
+            taken.push(p);
+            if aside && let Some(o) = n.as_object_mut() {
+                o.insert("position".into(), doc::vec3(p));
+                if let Some(Value::String(name)) = o.get("name").cloned() {
+                    o.insert("name".into(), Value::String(format!("{name} copy")));
+                }
+            }
+        }
+        let (first, count) = (self.doc.objects().len(), nodes.len());
+        let name = doc::label(&nodes[0]);
+        self.edit(|v| {
+            let objs = v.as_object_mut().ok_or("the scene is not an object")?.entry("objects").or_insert_with(|| json!([]));
+            objs.as_array_mut().ok_or("objects is not a list")?.extend(nodes);
+            Ok(())
+        })
+        .map_err(|e| format!("not pasted: {e}"))?;
+        self.sel = Selection::Node { top: first, sub: vec![] };
+        Ok(if count == 1 { format!("pasted {name}") } else { format!("pasted {count} objects") })
+    }
+
     /// An object by index, or by name (exact, then ignoring case).
     fn find_object(&self, r: Option<&Value>) -> Result<usize, String> {
         let objs = self.doc.objects();

@@ -17,6 +17,9 @@ pub enum Act {
     Redo,
     Duplicate,
     Delete,
+    Copy,
+    Cut,
+    Paste,
     DropAll,
     Reset,
     Pause,
@@ -85,6 +88,19 @@ pub const ACTIONS: &[Action] = &[
     Action { act: Act::Redo, name: "Redo", keys: &[cmd_shift(Key::Z), cmd(Key::Y)], tip: "Do again what Undo took back." },
     Action { act: Act::Duplicate, name: "Duplicate", keys: &[cmd(Key::D)], tip: "Copy the selected object (or part) next to it." },
     Action { act: Act::Delete, name: "Delete", keys: &[key(Key::Delete)], tip: "Remove the selected object or part (a combinator keeps at least one child)." },
+    Action {
+        act: Act::Copy,
+        name: "Copy",
+        keys: &[cmd(Key::C)],
+        tip: "Copy the selected object (or part) to the clipboard, as its JSON: Paste adds it to this scene or to another, and it pastes into a text file as it would stand in a scene file.",
+    },
+    Action { act: Act::Cut, name: "Cut", keys: &[cmd(Key::X)], tip: "Copy the selected object (or part) to the clipboard and take it out of the scene." },
+    Action {
+        act: Act::Paste,
+        name: "Paste",
+        keys: &[cmd(Key::V)],
+        tip: "Add the object on the clipboard to the scene: one copied here or in another scene, or an object's JSON from anywhere (a list of them adds them all). A copy pasted where its original stands goes a little aside.",
+    },
     Action {
         act: Act::DropAll,
         name: "Drop all",
@@ -162,6 +178,11 @@ pub fn pressed(ctx: &egui::Context) -> Vec<Act> {
     out
 }
 
+/// The commands that are the hands' alone, not the MCP's run_command's: the
+/// clipboard is the user's (a remote Paste would put whatever is on it into
+/// the scene, a remote Copy would replace it).
+pub const HANDS_ONLY: &[Act] = &[Act::Copy, Act::Cut, Act::Paste];
+
 /// A command's name for the MCP's run_command: its menu name in snake case
 /// ("Record video" -> record_video, "Open…" -> open).
 pub fn command_name(a: &Action) -> String {
@@ -171,7 +192,7 @@ pub fn command_name(a: &Action) -> String {
 /// The command `name` (as command_name gives it; case and … do not matter).
 pub fn by_command(name: &str) -> Option<&'static Action> {
     let want = name.trim().trim_end_matches('…').to_lowercase().replace([' ', '-'], "_");
-    ACTIONS.iter().find(|a| command_name(a) == want)
+    ACTIONS.iter().find(|a| command_name(a) == want && !HANDS_ONLY.contains(&a.act))
 }
 
 #[cfg(test)]
@@ -186,10 +207,12 @@ mod tests {
         for (i, n) in names.iter().enumerate() {
             assert!(!n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_'), "'{n}'");
             assert!(!names[..i].contains(n), "'{n}' twice");
-            assert!(by_command(n).is_some_and(|a| a.act == ACTIONS[i].act), "'{n}' not found again");
+            assert!(HANDS_ONLY.contains(&ACTIONS[i].act) || by_command(n).is_some_and(|a| a.act == ACTIONS[i].act), "'{n}' not found again");
         }
         assert!(by_command("Record video").is_some_and(|a| a.act == Act::Record));
         assert!(by_command("open…").is_some_and(|a| a.act == Act::Open));
         assert!(by_command("fly").is_none());
+        // (the clipboard's commands are not for a remote)
+        assert!(by_command("paste").is_none() && by_command("copy").is_none() && by_command("cut").is_none());
     }
 }

@@ -5,7 +5,8 @@
 #   screenshots of the view, and of the whole window when the preference says
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
-#   sending a crate off; the scene held still gathering samples.
+#   sending a crate off; the scene held still gathering samples; copy and
+#   paste.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -81,6 +82,15 @@ prefs "$tmp/going"
 run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=120
 going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
 if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples ($held; $going with its fountain running)"; else fail "held still: ${held:-?} samples, ${going:-?} with the fountain running"; fi
+
+# copy and paste: the selected object's JSON pasted back is a copy beside
+# it, selected; a shape that is none is refused, and the scene stays
+prefs "$tmp/paste"
+run paste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/paste" RAY_TEST_SELECT=2 RAY_TEST_PASTE=selection
+if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" "$tmp/paste.log"; then pass "copy and paste: a copy of the selection, selected"; else fail "copy and paste: $(grep 'test: paste' "$tmp/paste.log" | cut -c1-120)"; fi
+prefs "$tmp/nopaste"
+run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
+if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
 
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"

@@ -194,6 +194,7 @@ How soon the first moving image comes after the view begins to move, from a stil
 | Q / E, arrows | turn left / right; arrows also up and down (when not carrying) |
 | . | frame the selection |
 | Del, Ctrl+D | delete, duplicate |
+| Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste: the selected object (or part) goes to the clipboard as its JSON, and pastes into this scene or another as a new object (a copy pasted where its original stands goes a little aside). It is text: an object's JSON from a file, a message or an assistant pastes the same way, a list of them all at once, and one that does not compile is refused with the reason |
 | Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y | undo, redo |
 | Ctrl+S, Ctrl+Shift+S, Ctrl+O | save, save as, open (File > Open recent has the last dozen scenes opened or saved; the open file's folder is listed, `saves/` by default, with each scene's description; *saves/*, *screenshots/* and *↑* go to other folders); saving stores the camera and every render setting |
 | F5, F9 | quick save, quick load: the scene, the camera and every setting in one slot (the quick save file in Preferences; `saves/quicksave.json` by default) |
@@ -318,7 +319,7 @@ Frames in these tests are a 60 Hz display's (the viewer keeps to that pace under
 - `tools/parity.sh out-dir [baseline-dir]`: every saved scene on CPU and GPU (320 x 180, 8 frames, about 10 seconds); fails when more than 1% of a scene's pixels differ visibly between them (5% path traced); with a baseline folder it lists what a change did to every scene: run it into a folder before a change and into another after.
 - `tools/generators-check.sh`: every generator in `tools/scenes` (the bonsai with another seed too, the ones that add to a scene onto a copy, settling) into a temporary folder, and every scene they write loading whole.
 - `tools/mcp-check.sh`: the MCP server driving a headless viewer: opening, adding, updating, undoing, a refused edit, commands by name (and ones that cannot run), the quick save, a screenshot, saving and failing to save, game mode, screenshots carrying their moment and opening as it (the free camera, and the walker at its height), get_out (the walker stuck in a fractal at 10 nm, then the camera), a screenshot while things fall (the view drawn whole for it, though a moving view is drawn at fewer pixels), the scene held still and let go on.
-- `tools/gui-check.sh`: the interface, headless: both kinds of screenshot, a recording, the Open, Preferences and Help windows, the object list's tree, game mode floating in deep water, the gravity gun sending a crate off, the showcase (whose fountain never lets it settle) gathering samples once it is held still.
+- `tools/gui-check.sh`: the interface, headless: both kinds of screenshot, a recording, the Open, Preferences and Help windows, the object list's tree, game mode floating in deep water, the gravity gun sending a crate off, the showcase (whose fountain never lets it settle) gathering samples once it is held still, copy and paste.
 
 Not covered: real mouse and keyboard input on a real desktop (the checks inject keys and buttons), the egui layout itself (looked at, not asserted), the microphone, NVENC on other hardware.
 

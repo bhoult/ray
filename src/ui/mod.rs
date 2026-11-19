@@ -131,7 +131,7 @@ fn why_not(act: Act) -> &'static str {
     match act {
         Act::Undo => "Nothing to undo.",
         Act::Redo => "Nothing to redo.",
-        Act::Duplicate | Act::Delete | Act::Frame => "Select an object first.",
+        Act::Duplicate | Act::Delete | Act::Frame | Act::Copy | Act::Cut => "Select an object first.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
         _ => "",
     }
@@ -755,6 +755,8 @@ pub struct App {
     frames: u32,
     /// RAY_PACE=from-to: frame pacing measured over those frames (pace.rs)
     pace: Option<pace::Pace>,
+    /// egui's context (the clipboard is reached through it)
+    ctx: egui::Context,
 }
 
 /// The least time between two frames of the window (about 170 a second at most),
@@ -926,6 +928,7 @@ impl App {
             }),
             frames: 0,
             pace: pace::Pace::from_env(),
+            ctx: ctx.clone(),
         };
         // RAY_TEST_SELECT=n selects object n, n/a/b its part a's part b,
         // =env the environment (tests)
@@ -2775,6 +2778,17 @@ impl App {
             }
             return;
         }
+        // the clipboard (egui hands Ctrl+C, Ctrl+X and Ctrl+V on as events of
+        // their own, the last with the clipboard's text)
+        let clips: Vec<egui::Event> = ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))).cloned().collect());
+        for e in clips {
+            match e {
+                egui::Event::Copy => self.run_act(Act::Copy),
+                egui::Event::Cut => self.run_act(Act::Cut),
+                egui::Event::Paste(text) => self.paste(&text),
+                _ => {}
+            }
+        }
         let (mut mv, mut look, mut fast, mut slow) = (Vec3::ZERO, (0.0f32, 0.0f32), false, false);
         ctx.input(|i| {
             let k = |key: egui::Key| if i.key_down(key) && !i.modifiers.command { 1.0 } else { 0.0 };
@@ -2888,6 +2902,11 @@ impl App {
             Act::Redo => self.redo(),
             Act::Duplicate => self.duplicate(),
             Act::Delete => self.delete(),
+            Act::Copy => self.copy_selection(false),
+            Act::Cut => self.copy_selection(true),
+            // (the clipboard's text comes with the next frame's input, as
+            // Ctrl+V's does: keys() pastes it)
+            Act::Paste => self.ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
             Act::DropAll => self.drop_all(),
             Act::Reset => self.reset_scene(),
             Act::Pause => self.pause(self.paused.is_none()),
@@ -2981,7 +3000,7 @@ impl App {
         match act {
             Act::Undo => self.doc.can_undo(),
             Act::Redo => self.doc.can_redo(),
-            Act::Duplicate | Act::Delete | Act::Frame => node,
+            Act::Duplicate | Act::Delete | Act::Frame | Act::Copy | Act::Cut => node,
             Act::QuickLoad => self.quick_save_path().exists(),
             _ => true,
         }
@@ -3081,6 +3100,22 @@ impl App {
     fn duplicate(&mut self) {
         let sel = self.sel.clone();
         self.sel = self.doc.duplicate(&sel, [0.6, 0.0, 0.6]);
+    }
+
+    /// Copies the selected object (or part) to the clipboard, as its JSON;
+    /// `cut`: and takes it out of the scene.
+    fn copy_selection(&mut self, cut: bool) {
+        let Selection::Node { top, sub } = self.sel.clone() else { return };
+        let Some(node) = self.doc.node(top, &sub) else { return };
+        let name = doc::label(node);
+        let Ok(text) = serde_json::to_string_pretty(node) else { return };
+        self.ctx.copy_text(text);
+        if cut {
+            self.delete();
+            self.say(format!("cut {name} (Ctrl+V puts it back, here or in another scene)"));
+        } else {
+            self.say(format!("copied {name} (Ctrl+V adds a copy, here or in another scene)"));
+        }
     }
 
     /// Points the camera at the selected object from a distance that fits it.
@@ -3258,6 +3293,9 @@ impl App {
                 ui.separator();
                 self.item(ui, Act::Duplicate);
                 self.item(ui, Act::Delete);
+                self.item(ui, Act::Copy);
+                self.item(ui, Act::Cut);
+                self.item(ui, Act::Paste);
                 ui.separator();
                 self.item(ui, Act::DropAll);
                 self.item(ui, Act::Reset);
@@ -3964,6 +4002,20 @@ impl eframe::App for App {
         if std::env::var("RAY_TEST_RECORD").is_ok_and(|v| v.split(',').any(|f| f.trim().parse() == Ok(self.frames))) {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
+        }
+        // RAY_TEST_PASTE=json at frame 20: that text pasted, as Ctrl+V with
+        // it on the clipboard; =selection: the selected object's JSON, as
+        // Ctrl+C then Ctrl+V (tests: the clipboard itself is the desktop's)
+        if self.frames == 20
+            && let Ok(text) = std::env::var("RAY_TEST_PASTE")
+        {
+            let text = match (&self.sel, text.as_str()) {
+                (Selection::Node { top, sub }, "selection") => self.doc.node(*top, sub).and_then(|n| serde_json::to_string_pretty(n).ok()).unwrap_or_default(),
+                _ => text,
+            };
+            self.paste(&text);
+            let said = self.message.as_ref().map_or("", |m| m.0.as_str());
+            eprintln!("test: paste: {said}; {} objects, selected {:?}", self.doc.objects().len(), self.sel);
         }
         // RAY_TEST_PAUSE=n: Z (the scene held still) at frame n (tests)
         if std::env::var("RAY_TEST_PAUSE").is_ok_and(|v| v.trim().parse() == Ok(self.frames)) {
