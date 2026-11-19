@@ -6,7 +6,7 @@
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
-#   eased step; orbit; copy and paste.
+#   eased step; a saved view gone back to; orbit; copy and paste.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -95,6 +95,13 @@ if python3 -c "
 import sys
 first, eased, at_once, jumped = (float(v) for v in sys.argv[1:5])
 sys.exit(0 if 0.1 * eased < first < 0.6 * eased and abs(eased - jumped) < 1e-3 * jumped and abs(at_once - jumped) < 1e-3 * jumped and jumped > 0.1 else 1)" "$(moved wheel 21)" "$(moved wheel 80)" "$(moved jump 21)" "$(moved jump 80)" 2> /dev/null; then pass "the wheel's step is eased ($(moved wheel 21) m after a frame, $(moved wheel 80) m in the end), or at once with the preference off"; else fail "the wheel: eased $(moved wheel 21) then $(moved wheel 80), at once $(moved jump 21) then $(moved jump 80)"; fi
+
+# saved views: the view saved (Ctrl+Shift+1), the camera moved and turned,
+# then back to it (Ctrl+1): gliding there (part way after ten frames), and
+# there in the end
+prefs "$tmp/views"
+run views saves/glass.json 110 RAY_TEST_CONFIG="$tmp/views" RAY_TEST_VIEWS=1
+if grep -q "at frame 100 the camera is 0.0000 m and 0.00 degrees from view 1 of 1" "$tmp/views.log" && grep "at frame 40 " "$tmp/views.log" | grep -qv "is 0.0000 m"; then pass "a saved view: the camera glides back to it"; else fail "a saved view: $(grep 'test: views' "$tmp/views.log" | cut -c1-110 | tr '\n' ' ')"; fi
 
 # orbit: the view turned 70 degrees about the point in its middle keeps
 # that point in the middle

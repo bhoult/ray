@@ -777,6 +777,9 @@ const TEST_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667)
 /// How long after the last input someone is taken to be at the controls.
 const ALERT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the camera takes to glide to a saved view, seconds.
+const VIEW_GLIDE_SECS: f32 = 0.6;
+
 /// The wheel's eased step: how long it takes to cover 63% of what is left
 /// (95% after three times this, all of it after six).
 const DOLLY_SECS: f32 = 0.06;
@@ -1781,6 +1784,112 @@ impl App {
             c.setup(self.view_rect.width().max(1.0) as u32, self.view_rect.height().max(1.0) as u32);
         }
         c
+    }
+
+    /// Saves the view as the scene's view `slot` (from 0: in its place if
+    /// there is one, else as the next), named `name` (none: as it was, or
+    /// by its number). It goes into the document, as any edit. Its number.
+    pub(super) fn save_view(&mut self, slot: usize, name: Option<&str>) -> usize {
+        let c = self.cam;
+        let at = slot.min(self.scene.views.len());
+        let mut view = serde_json::json!({ "position": c.exact(), "yaw": c.yaw.to_degrees() as f64, "pitch": c.pitch.to_degrees() as f64, "fov": c.fov as f64 });
+        self.doc.checkpoint(true);
+        let views = self.doc.array_mut("views");
+        let name = name.map(str::to_string).or_else(|| views.get(at).and_then(|v| v.get("name")).and_then(|n| n.as_str()).map(str::to_string));
+        if let Some(n) = name {
+            view["name"] = n.into();
+        }
+        if at < views.len() {
+            views[at] = view;
+        } else {
+            views.push(view);
+        }
+        self.doc.touch();
+        // (compiled now: the view is there to go to at once)
+        self.compile();
+        self.say(format!("view {} saved (Ctrl+{} comes back to it; it is in the scene, so save the scene to keep it)", at + 1, at + 1));
+        at + 1
+    }
+
+    /// Goes to the scene's saved view `slot` (from 0): gliding there, the
+    /// short way round (at once while the scene is held still: glides are
+    /// on its clock).
+    pub(super) fn go_to_view(&mut self, slot: usize) -> bool {
+        let Some(v) = self.scene.views.get(slot).cloned() else {
+            self.say(format!("no view {} saved (Ctrl+Shift+{} saves this one as it)", slot + 1, slot + 1));
+            return false;
+        };
+        self.stop_dolly();
+        self.level_view();
+        self.glides.clear();
+        if self.paused.is_some() || self.steady.is_some() {
+            self.cam.set_exact(v.position);
+            (self.cam.yaw, self.cam.pitch, self.cam.fov) = (v.yaw, v.pitch, v.fov);
+        } else {
+            let (pi, tau) = (std::f32::consts::PI, std::f32::consts::TAU);
+            let yaw = self.cam.yaw + (v.yaw - self.cam.yaw + pi).rem_euclid(tau) - pi;
+            self.glides.push_back(Glide {
+                from_pos: self.cam.exact(),
+                to_pos: Some(v.position),
+                from: [self.cam.yaw, self.cam.pitch, self.cam.fov],
+                to: [yaw, v.pitch, v.fov],
+                t0: self.now(),
+                secs: VIEW_GLIDE_SECS,
+                linear: false,
+            });
+        }
+        self.say(format!("view {}: {}", slot + 1, v.name));
+        true
+    }
+
+    /// Takes the scene's saved view `slot` (from 0) out of the list.
+    fn remove_view(&mut self, slot: usize) {
+        if slot >= self.scene.views.len() {
+            return;
+        }
+        self.doc.checkpoint(true);
+        let views = self.doc.array_mut("views");
+        if slot < views.len() {
+            views.remove(slot);
+        }
+        self.doc.touch();
+        self.compile();
+    }
+
+    /// View > Views: the scene's saved views to go to (and to take out),
+    /// and this view to save.
+    fn views_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Views", |ui| {
+            let views: Vec<String> = self.scene.views.iter().map(|v| v.name.clone()).collect();
+            let (mut go, mut remove) = (None, None);
+            for (i, name) in views.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let keys = if i < 9 { ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9][i])) } else { String::new() };
+                    if ui.add(egui::Button::new(format!("{}  {name}", i + 1)).shortcut_text(keys)).on_hover_text("Go to this view.").clicked() {
+                        go = Some(i);
+                    }
+                    if ui.small_button("✕").on_hover_text("Take this view out of the list (Ctrl+Z brings it back).").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if !views.is_empty() {
+                ui.separator();
+            }
+            let next = views.len() + 1;
+            let keys = if next <= 9 { format!(" (Ctrl+Shift+{next})") } else { String::new() };
+            if ui.button(format!("Save this view as {next}{keys}")).on_hover_text("Keep the view as it is now, in the scene: where the camera is, the way it looks and its field of view. Ctrl+Shift+1 to 9 saves over a view or adds the next; Ctrl+1 to 9 glides back to one. Save the scene to keep them; a headless render takes one with --view.").clicked() {
+                self.save_view(views.len(), None);
+                ui.close();
+            }
+            if let Some(i) = go {
+                self.go_to_view(i);
+                ui.close();
+            }
+            if let Some(i) = remove {
+                self.remove_view(i);
+            }
+        });
     }
 
     /// The point an orbit begun at `at` (in the view) turns about: what is
@@ -2944,6 +3053,16 @@ impl App {
             self.speed = (self.speed * 1.5).min(5000.0);
             self.say(format!("fly speed {:.3} m/s", self.speed));
         }
+        // the saved views: Ctrl+Shift+1 to 9 saves this one, Ctrl+1 to 9
+        // goes to it (taken before the modes' digits see them)
+        let digits = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
+        for (slot, key) in digits.into_iter().enumerate() {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, key)) {
+                self.save_view(slot, None);
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
+                self.go_to_view(slot);
+            }
+        }
         let modes = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7];
         for (key, mode) in modes.into_iter().zip(Mode::ALL) {
             if pressed(key) {
@@ -3406,6 +3525,7 @@ impl App {
                 ui.separator();
                 self.item(ui, Act::Frame);
                 self.item(ui, Act::StartView);
+                self.views_menu(ui);
                 self.item(ui, Act::GetOut);
                 ui.separator();
                 ui.menu_button("Render mode", |ui| {
@@ -4108,10 +4228,36 @@ impl eframe::App for App {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
         }
+        // RAY_TEST_VIEWS=1: the view saved at frame 20 (Ctrl+Shift+1), the
+        // camera moved and turned at 25, back to the view at 30 (Ctrl+1);
+        // how far it is from it part way and in the end (tests)
+        if std::env::var_os("RAY_TEST_VIEWS").is_some() {
+            match self.frames {
+                20 => {
+                    self.save_view(0, None);
+                    self.test_wheel = Some(self.cam.exact());
+                }
+                25 => {
+                    self.cam.translate(Vec3::new(3.0, 1.0, -2.0));
+                    self.cam.look(0.8, 0.2);
+                }
+                30 => {
+                    self.go_to_view(0);
+                }
+                40 | 100 => {
+                    let (e, from) = (self.cam.exact(), self.test_wheel.unwrap_or_default());
+                    let off = ((e[0] - from[0]).powi(2) + (e[1] - from[1]).powi(2) + (e[2] - from[2]).powi(2)).sqrt();
+                    let yaw = self.scene.views.first().map_or(0.0, |v| (v.yaw - self.cam.yaw).abs());
+                    eprintln!("test: views: at frame {} the camera is {off:.4} m and {:.2} degrees from view 1 of {}", self.frames, yaw.to_degrees(), self.scene.views.len());
+                }
+                _ => {}
+            }
+        }
         // (RAY_TEST_WHEEL: how far the camera has come, a frame after the
         // wheel turned and a second after)
         if let Some(from) = self.test_wheel
             && matches!(self.frames, 21 | 80)
+            && std::env::var_os("RAY_TEST_WHEEL").is_some()
         {
             let e = self.cam.exact();
             let moved = ((e[0] - from[0]).powi(2) + (e[1] - from[1]).powi(2) + (e[2] - from[2]).powi(2)).sqrt();

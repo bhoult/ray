@@ -111,6 +111,12 @@ reqs = [
     # (the scene held still, and let go on)
     ("run_command", {"name": "pause"}),
     ("run_command", {"name": "pause"}),
+    # (a view saved under a name, the camera moved away, the view gone back to)
+    ("set_camera", {"position": [1.25, 2.5, 6.125], "yaw_degrees": 20, "pitch_degrees": -15, "save_view": "check view"}),
+    ("set_camera", {"position": [9, 9, 9], "yaw_degrees": 100}),
+    ("set_camera", {"view": "check view"}),
+    ("set_camera", {"view": "no such view"}),
+    ("get_scene", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -293,6 +299,12 @@ for i in (67, 69):
 check(70, "set_render_settings takes \"display\" back", not err(70) and (data(70) or {}).get("motion_fps") == "display")
 check(71, "run_command pause holds the scene still", not err(71) and (data(71) or {}).get("paused") is True)
 check(72, "and again lets it go on", not err(72) and (data(72) or {}).get("paused") is False)
+c73, c75 = data(73) or {}, data(75) or {}
+check(73, f"set_camera save_view keeps the camera as a view of the scene's ({c73.get('views')})", not err(73) and c73.get("saved_view") == 1 and c73.get("views") == ["check view"])
+check(75, "set_camera view goes back to it", not err(75) and near(c75.get("position"), [1.25, 2.5, 6.125]) and abs(c75.get("yaw_degrees", 0) - 20) < 1e-3 and abs(c75.get("pitch_degrees", 0) + 15) < 1e-3)
+check(76, "a view that is not there is said so, with the ones that are", err(76) and "check view" in text(76))
+v77 = ((data(77) or {}).get("document") or {}).get("views") or []
+check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
     print(f"mcp-check: {len(fails)} failed (the viewer's log: {t}/viewer.log)")
     sys.exit(1)

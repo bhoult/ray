@@ -25,6 +25,28 @@ pub struct SceneDef {
     /// render settings this scene starts with (any subset of `Settings`)
     #[serde(default)]
     pub render: Option<serde_json::Value>,
+    /// views to come back to: the viewer's Ctrl+Shift+1 to 9 saves one,
+    /// Ctrl+1 to 9 goes to it; `--view` renders from one
+    #[serde(default)]
+    pub views: Vec<ViewDef>,
+}
+
+/// A saved view: where the camera was and how it looked (angles in degrees,
+/// as the camera's).
+#[derive(Deserialize, Serialize, Debug, Clone)]
+#[serde(deny_unknown_fields, default)]
+pub struct ViewDef {
+    pub name: Option<String>,
+    pub position: [f64; 3],
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov: f32,
+}
+
+impl Default for ViewDef {
+    fn default() -> Self {
+        ViewDef { name: None, position: [0.0, 2.0, 8.0], yaw: 0.0, pitch: 0.0, fov: 60.0 }
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]

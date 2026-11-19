@@ -512,6 +512,27 @@ impl Bvh {
     }
 }
 
+/// A saved view (the scene's `views`): its name (its number in the list
+/// when it has none) and its pose.
+#[derive(Clone, Debug)]
+pub struct SavedView {
+    pub name: String,
+    pub position: [f64; 3],
+    /// radians
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fov: f32,
+}
+
+impl SavedView {
+    /// The camera at this view (not set up for an image).
+    pub fn camera(&self) -> crate::camera::Camera {
+        let mut c = crate::camera::Camera::new(Vec3::ZERO, self.yaw, self.pitch, self.fov);
+        c.set_exact(self.position);
+        c
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CameraStart {
     pub pos: Vec3,
@@ -567,6 +588,8 @@ pub struct Scene {
     pub wave_speed: f32,
     /// render settings from the file
     pub render: Option<serde_json::Value>,
+    /// the saved views, in the file's order
+    pub views: Vec<SavedView>,
     /// the radius of the finite part of the scene around the origin
     pub extent: f32,
     pub stats: Stats,
@@ -724,6 +747,16 @@ impl Scene {
             eprintln!("ray: {}: {p} (left out)", path.display());
         }
         Ok(s)
+    }
+
+    /// The saved view `which`: its number in the list, from 1, or its name
+    /// (as written, else ignoring case).
+    pub fn view(&self, which: &str) -> Option<&SavedView> {
+        let which = which.trim();
+        if let Ok(n) = which.parse::<usize>() {
+            return n.checked_sub(1).and_then(|i| self.views.get(i));
+        }
+        self.views.iter().find(|v| v.name == which).or_else(|| self.views.iter().find(|v| v.name.eq_ignore_ascii_case(which)))
     }
 
     /// Compiles a scene document (the JSON as a value). With the `cache` of
@@ -961,6 +994,18 @@ impl Scene {
             gravity: def.environment.gravity.unwrap_or(EARTH_GRAVITY).clamp(0.0, 1000.0),
             wave_speed,
             render: def.render.clone(),
+            views: def
+                .views
+                .iter()
+                .enumerate()
+                .map(|(i, v)| SavedView {
+                    name: v.name.clone().unwrap_or_else(|| format!("view {}", i + 1)),
+                    position: v.position,
+                    yaw: v.yaw.to_radians(),
+                    pitch: v.pitch.to_radians().clamp(-1.55, 1.55),
+                    fov: v.fov.clamp(5.0, 170.0),
+                })
+                .collect(),
             extent,
             stats,
             problems,
@@ -1451,6 +1496,29 @@ mod tests {
         assert!(Arc::ptr_eq(&leaf(&a), &leaf(&b)), "the leaf's surface was built again");
         assert!(leaf(&b).grid.get().is_some(), "its grid is built with it");
         assert!(Arc::ptr_eq(&alone(&a), &alone(&b)), "the surface alone was built again");
+    }
+
+    /// A scene's saved views: each a name (its number without one) and a
+    /// pose, found again by number or by name.
+    #[test]
+    fn views_are_read() {
+        let v = serde_json::json!({ "objects": [{ "type": "sphere" }], "views": [
+            { "position": [1, 2, 3], "yaw": 90, "pitch": -10, "fov": 40 },
+            { "name": "from above", "position": [0, 50, 0.000001], "pitch": -80 }
+        ]});
+        let s = Scene::from_value(&v, &mut TerrainCache::default()).unwrap();
+        assert_eq!(s.views.len(), 2);
+        assert_eq!((s.views[0].name.as_str(), s.views[1].name.as_str()), ("view 1", "from above"));
+        assert!((s.views[0].yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-6 && s.views[0].fov == 40.0);
+        let c = s.views[1].camera();
+        assert_eq!(c.exact(), [0.0, 50.0, 0.000001], "the place to the last digit");
+        assert!((c.pitch + 80f32.to_radians()).abs() < 1e-6 && c.fov == 60.0);
+        assert_eq!(s.view("2").map(|v| v.name.as_str()), Some("from above"));
+        assert_eq!(s.view("From Above").map(|v| v.position[1]), Some(50.0));
+        assert!(s.view("3").is_none() && s.view("0").is_none() && s.view("nowhere").is_none());
+        // (what is no view is refused, as any unknown field)
+        let bad = serde_json::json!({ "views": [{ "position": [0, 0, 0], "zoom": 2 }] });
+        assert!(Scene::from_value(&bad, &mut TerrainCache::default()).is_err());
     }
 
     /// Compiling again reads from their JSON only the objects that changed

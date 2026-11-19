@@ -112,8 +112,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_camera",
-            "Move the viewer's camera: position and look_at (points), or yaw / pitch in degrees (yaw 0 looks along -z), and the vertical field of view.",
-            json!({"type": "object", "properties": {"position": vec3, "look_at": vec3, "yaw_degrees": {"type": "number"}, "pitch_degrees": {"type": "number"}, "fov_degrees": {"type": "number"}}}),
+            "Move the viewer's camera: position and look_at (points), or yaw / pitch in degrees (yaw 0 looks along -z), and the vertical field of view. Or to one of the scene's saved views (`view`: its number from 1, or its name), with the rest applied over it. `save_view` keeps the camera as it then is among the scene's views (a name, or true for the next number): they are in the scene file once it is saved, Ctrl+1 to 9 in the viewer goes to them, and a headless render takes one with --view. With no arguments it returns the camera as it is; the answer lists the saved views.",
+            json!({"type": "object", "properties": {"position": vec3, "look_at": vec3, "yaw_degrees": {"type": "number"}, "pitch_degrees": {"type": "number"}, "fov_degrees": {"type": "number"}, "view": {"description": "A saved view to go to: its number (from 1) or its name.", "oneOf": [{"type": "integer"}, {"type": "string"}]}, "save_view": {"description": "Keep the camera as a saved view: a name, or true.", "oneOf": [{"type": "boolean"}, {"type": "string"}]}}}),
             "camera",
         ),
         (

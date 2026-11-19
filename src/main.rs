@@ -55,6 +55,8 @@ headless options:
   --mode M            direct | path_trace (pt) | normals | albedo | depth | steps | cost
   --bounces N         reflection / GI bounces
   --camera x,y,z,yaw,pitch   camera position and angles (degrees)
+  --view N|NAME       from one of the scene's saved views (its number, from 1,
+                      or its name)
   --set JSON          render settings, e.g. '{\"ao\": false, \"max_steps\": 96}'
   --bench             print the time of every frame
   --device D          gpu+cpu sharing (both, the default), gpu or cpu
@@ -109,6 +111,7 @@ struct Args {
     mode: Option<Mode>,
     bounces: Option<u32>,
     camera: Option<[f32; 5]>,
+    view: Option<String>,
     set: Option<serde_json::Value>,
     bench: bool,
     drop: Option<(usize, f32)>,
@@ -126,6 +129,7 @@ fn parse_args() -> Result<Args, String> {
         mode: None,
         bounces: None,
         camera: None,
+        view: None,
         set: None,
         bench: false,
         drop: None,
@@ -171,6 +175,7 @@ fn parse_args() -> Result<Args, String> {
                 }
                 a.camera = Some([v[0], v[1], v[2], v[3], v[4]]);
             }
+            "--view" => a.view = Some(value(&mut it, "--view")?),
             "--set" => {
                 a.set = Some(serde_json::from_str(&value(&mut it, "--set")?).map_err(|e| format!("--set: {e}"))?)
             }
@@ -396,6 +401,14 @@ fn run_args() -> Result<(), String> {
     }
     s.max_samples = s.max_samples.max(args.frames * s.spp);
     let mut cam = start_camera(&scene);
+    // (one of the scene's saved views; --camera's numbers still go over it)
+    if let Some(which) = &args.view {
+        let v = scene.view(which).ok_or_else(|| {
+            let names: Vec<String> = scene.views.iter().enumerate().map(|(i, v)| format!("{} ({})", i + 1, v.name)).collect();
+            format!("--view {which}: the scene has no such view{}", if names.is_empty() { " (it has none saved)".to_string() } else { format!(" (it has {})", names.join(", ")) })
+        })?;
+        cam = v.camera();
+    }
     if let Some(c) = args.camera {
         cam.place(math::Vec3::new(c[0], c[1], c[2]));
         cam.yaw = c[3].to_radians();

@@ -517,6 +517,18 @@ impl App {
         // (in the world's terms: upright, out of a walker's floor of its own,
         // looking the way it did)
         self.level_view();
+        // one of the scene's saved views first: its number (from 1) or name
+        if let Some(which) = a.get("view") {
+            let which = which.as_str().map(str::to_string).or_else(|| which.as_u64().map(|n| n.to_string())).ok_or("view: a saved view's number or name")?;
+            let v = self.scene.view(&which).cloned().ok_or_else(|| {
+                let names: Vec<&str> = self.scene.views.iter().map(|v| v.name.as_str()).collect();
+                format!("no view '{which}' (the scene has {})", if names.is_empty() { "none saved".to_string() } else { names.join(", ") })
+            })?;
+            self.glides.clear();
+            self.stop_dolly();
+            self.cam.set_exact(v.position);
+            (self.cam.yaw, self.cam.pitch, self.cam.fov) = (v.yaw, v.pitch, v.fov);
+        }
         if let Some(p) = a.get("position").and_then(doc::as_vec3) {
             self.cam.set_exact(p);
             // (put there: a wheel's glide in hand would carry it on)
@@ -538,7 +550,17 @@ impl App {
         if let Some(f) = a.get("fov_degrees").and_then(Value::as_f64) {
             self.cam.fov = (f as f32).clamp(5.0, 150.0);
         }
-        Ok(self.camera_json())
+        // and the camera as it now is kept as a view of the scene's: under a
+        // name (over the view of that name, if there is one), or true for
+        // the next number
+        let mut out = self.camera_json();
+        if let Some(keep) = a.get("save_view").filter(|k| !k.is_null() && **k != json!(false)) {
+            let name = keep.as_str();
+            let slot = name.and_then(|n| self.scene.views.iter().position(|v| v.name == n)).unwrap_or(self.scene.views.len());
+            out["saved_view"] = json!(self.save_view(slot, name));
+        }
+        out["views"] = json!(self.scene.views.iter().map(|v| v.name.as_str()).collect::<Vec<_>>());
+        Ok(out)
     }
 
     /// The camera eases to a pose over `seconds` of the scene's clock (as

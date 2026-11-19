@@ -16,6 +16,7 @@
 #   PAUSE=n           Z (the scene held still) at frame n
 #   ORBIT=degrees     the view turned about the point in its middle
 #   WHEEL=notches     the wheel turned over the middle of the view
+#   VIEWS=1           the view saved, the camera moved, the view gone back to
 #   PASTE=json | selection  that text pasted (Ctrl+V), or the selected
 #                     object's JSON (Ctrl+C, Ctrl+V), at frame 20
 #   SCREENSHOT=n      P at frame n;  RECORD=n,m  F10 at those frames (MIC=1:
