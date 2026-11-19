@@ -704,8 +704,10 @@ impl App {
             (_, _, Some(o), Some(d)) => (o, d.normalize()),
             _ => return Err("give x and z (the ground below), or origin and direction".into()),
         };
-        // (as the view sees it: its fractal detail is the frame's)
-        let c = self.view_cam();
+        // (as the still view sees it: its fractal detail is the whole
+        // frame's. The moving view's coarser one made the answer depend on
+        // whether an edit had just been made: a tenth of a millimetre here)
+        let c = self.still_cam();
         let Some(mut p) = pick_ray(&self.scene, &c, &self.settings, o, d) else { return Ok(json!({"hit": false})) };
         // (a march stops within a pixel's footprint of a surface, as seen from
         // where the ray began: from 900 m up, 8 cm off on a fractal. Begun

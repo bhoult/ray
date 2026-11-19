@@ -2012,8 +2012,20 @@ impl App {
     /// detail follows them; fewer while moving, as post_job renders them),
     /// for what must collide with what is drawn.
     fn view_cam(&self) -> Camera {
+        self.cam_at(self.job_size())
+    }
+
+    /// The camera as the still view is drawn: the whole resolution, moving
+    /// or not. For what is asked of the scene from outside (a ray cast over
+    /// the control socket): the answer is as fine whether or not something
+    /// happens to be moving in the view.
+    pub(super) fn still_cam(&self) -> Camera {
+        self.cam_at(self.render_size)
+    }
+
+    /// The camera set up for a picture of `w` x `h` pixels (none: the view's).
+    fn cam_at(&self, (w, h): (usize, usize)) -> Camera {
         let mut c = self.cam;
-        let (w, h) = self.job_size();
         if w > 0 {
             c.setup(w as u32, h as u32);
         } else {
