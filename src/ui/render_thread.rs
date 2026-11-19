@@ -37,12 +37,16 @@ pub struct Job {
     /// the view or the scene is changing (another job follows shortly): drawn
     /// once, in the moving view's frame, and never given up for a newer one
     pub live: bool,
+    /// only the finished image is of use (a steady recording's frame, a
+    /// screenshot rendered whole): the passes before it go to the window
+    /// SHOW_EVERY apart at most
+    pub whole: bool,
 }
 
 impl Job {
     /// Whether two jobs render the same image.
     pub fn same(&self, b: &Job) -> bool {
-        self.live == b.live && self.s == b.s && self.view == b.view && self.same_trace(b)
+        self.live == b.live && self.whole == b.whole && self.s == b.s && self.view == b.view && self.same_trace(b)
     }
 
     /// Whether two jobs trace the same image: one goes on gathering samples
@@ -179,6 +183,13 @@ impl Drop for RenderThread {
 /// sees the share, not seconds flat out and a pause.
 const BURST_MS: f32 = 150.0;
 
+/// The passes of an image wanted whole (`Job::whole`) go to the window this
+/// far apart at most, the finished one at once. Every image shown is a frame
+/// the window draws, on the GPU the render is using: with one for every pass
+/// (and the window redrawing at its frame rate besides) a video's frames
+/// took 13-21% longer.
+const SHOW_EVERY: Duration = Duration::from_millis(500);
+
 /// After a moving view's image, the thread waits this long for the next view
 /// before it gathers more samples for this one (the window posts a still
 /// view's job as the motion ends, sooner than this).
@@ -207,6 +218,12 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
     let mut linger: Option<Instant> = None;
     // the last traced pass's milliseconds a sample a pixel
     let mut sample_ms = 0.0f32;
+    // when an image last went to the window
+    let mut shown = Instant::now();
+    // RAY_PASS_LOG=1: every pass on stderr (its size, samples, what each
+    // device took and its share), to see where a frame's time goes
+    let log = std::env::var_os("RAY_PASS_LOG").is_some();
+    let mut last_end: Option<Instant> = None;
     loop {
         {
             let mut pending = sh.job.lock().unwrap();
@@ -248,32 +265,57 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             continue;
         }
         let frame = renderer.frame.as_ref().unwrap();
-        // to RGBA on every core (a single thread would leave the others idle
-        // between frames), straight into memory not yet written
-        let n = frame.w * frame.h;
-        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(n);
-        pixels.spare_capacity_mut()[..n].par_chunks_mut(frame.w).enumerate().for_each(|(row, dst)| {
-            for (d, &p) in dst.iter_mut().zip(&frame.out[row * frame.pw..][..frame.w]) {
-                d.write(egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8));
-            }
-        });
-        // SAFETY: the rows above wrote all `n` pixels
-        unsafe { pixels.set_len(n) };
         let traced = renderer.stats.traced;
-        let out = Output {
-            image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
-            stats: renderer.stats,
-            costs: renderer.costs.clone(),
-            prices: renderer.prices.clone(),
-            scene_id: job.scene_id,
-            serial: job.serial,
-            gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling())),
-            live: job.live,
-            pass_ms: started.elapsed().as_secs_f32() * 1000.0,
-        };
+        if log {
+            let st = renderer.stats;
+            let since = last_end.map_or(0.0, |t| (started - t).as_secs_f32() * 1000.0);
+            eprintln!(
+                "pass: job {} {}x{} samples {} (+{}) trace {:.1} ms (GPU {:.0}% of rows in {:.1}, CPU {:.1}) post {:.1}, the pass {:.1} ms, {since:.1} ms after the last",
+                job.serial,
+                job.w,
+                job.h,
+                st.samples,
+                s.spp,
+                st.trace_ms,
+                st.gpu_share * 100.0,
+                st.gpu_ms,
+                st.cpu_ms,
+                st.post_ms,
+                started.elapsed().as_secs_f32() * 1000.0
+            );
+        }
+        // an image wanted whole: the passes before the last are shown only
+        // so often (the last: all its samples, or nothing more to trace)
+        let done = !traced || !s.accumulate || renderer.stats.samples >= s.max_samples.max(1);
+        if !job.whole || done || shown.elapsed() >= SHOW_EVERY {
+            shown = Instant::now();
+            // to RGBA on every core (a single thread would leave the others idle
+            // between frames), straight into memory not yet written
+            let n = frame.w * frame.h;
+            let mut pixels: Vec<egui::Color32> = Vec::with_capacity(n);
+            pixels.spare_capacity_mut()[..n].par_chunks_mut(frame.w).enumerate().for_each(|(row, dst)| {
+                for (d, &p) in dst.iter_mut().zip(&frame.out[row * frame.pw..][..frame.w]) {
+                    d.write(egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8));
+                }
+            });
+            // SAFETY: the rows above wrote all `n` pixels
+            unsafe { pixels.set_len(n) };
+            let out = Output {
+                image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
+                stats: renderer.stats,
+                costs: renderer.costs.clone(),
+                prices: renderer.prices.clone(),
+                scene_id: job.scene_id,
+                serial: job.serial,
+                gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling())),
+                live: job.live,
+                pass_ms: started.elapsed().as_secs_f32() * 1000.0,
+            };
+            *sh.out.lock().unwrap() = Some(out);
+            ctx.request_repaint();
+        }
         idle = !traced;
-        *sh.out.lock().unwrap() = Some(out);
-        ctx.request_repaint();
+        last_end = Some(Instant::now());
         if traced {
             sample_ms = started.elapsed().as_secs_f32() * 1000.0 / s.spp.clamp(1, 64) as f32;
             // (its first pass: left alone that long, it gathers samples)

@@ -3766,6 +3766,7 @@ impl App {
             // a moving view takes all of it)
             load: self.steady.as_ref().map_or(if live { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
             live,
+            whole: self.steady.is_some(),
         };
         if self.last_job.as_ref().is_none_or(|j| !j.same(&job)) {
             // whether its image starts anew (else it goes on from the last
@@ -4314,7 +4315,8 @@ impl eframe::App for App {
         // recording is of the view, and moves on with the images)
         if self.recorder.is_some() {
             if self.steady.is_some() {
-                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+                // (nothing to keep time by: the render's images wake the
+                // window, and a frame just taken asks for the next below)
             } else {
                 let every = std::time::Duration::from_secs_f32(1.0 / self.config.video_fps.clamp(5, 120) as f32);
                 let since = self.last_capture.elapsed();
@@ -4332,7 +4334,14 @@ impl eframe::App for App {
         // render thread asks for a frame with each image), so it is not
         // redrawn for nothing meanwhile
         let water_moves = self.waves_moving() || (self.scene.water.is_some() && !self.world.ripples.is_empty());
-        if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves || self.dolly != [0.0; 3] {
+        if self.steady.is_some() {
+            // a frame rendered whole (a steady recording, a screenshot): the
+            // scene holds still until it is done, so there is nothing to
+            // redraw for but its images, which wake the window themselves.
+            // Redrawn at the frame rate, the window took the GPU from the
+            // render: a video's frames 13-21% longer
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        } else if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves || self.dolly != [0.0; 3] {
             ctx.request_repaint_after(self.tick().saturating_sub(self.last.elapsed()));
         } else if self.active() {
             // (the view stood still a moment ago: a frame as that moment
@@ -4393,6 +4402,10 @@ impl App {
                     let stepped = s.tick(image.is_some());
                     if let Some(image) = image {
                         r.frame(image, None, 1.0);
+                        // (the next frame's view goes out in this frame of
+                        // the window; where nothing changed, the image shown
+                        // is the next frame's too, taken at once)
+                        ctx.request_repaint();
                     }
                     step = Some(stepped);
                 }
