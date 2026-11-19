@@ -49,6 +49,9 @@ pub struct Config {
     pub auto_reload: bool,
     /// the share of the CPU's cores the renderer uses (from the next start)
     pub cpu_share: f32,
+    /// the share of the time a still view's passes may keep the GPU and the
+    /// CPU busy (after each pass the renderer rests for the remainder)
+    pub still_share: f32,
 }
 
 impl Default for Config {
@@ -71,6 +74,7 @@ impl Default for Config {
             ui_scale: 1.0,
             auto_reload: true,
             cpu_share: 0.9,
+            still_share: 0.9,
         }
     }
 }
@@ -166,7 +170,7 @@ impl App {
         egui::Window::new("⚙ Preferences")
             .open(&mut open)
             .default_width(460.0)
-            .default_height(560.0)
+            .default_height(720.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.preferences(ui));
             });
@@ -175,13 +179,16 @@ impl App {
     }
 
     fn preferences(&mut self, ui: &mut egui::Ui) {
+        // (one width for the names in every section, so that their editors
+        // line up down the window)
+        const PREFS_LABEL_W: f32 = 150.0;
         style::note(ui, format!("For every scene; kept in {} (a scene's render settings are in the Render panel and saved with the scene).", Config::path().display()));
         if let Some(e) = &self.config_error {
             ui.colored_label(style::ERROR, e);
         }
         let c = &mut self.config;
         style::section(ui, "prefs recording", "Recording (F10)", true, |ui| {
-            style::props(ui, "prefs recording", |ui| {
+            style::props_wide(ui, PREFS_LABEL_W, "prefs recording", |ui| {
                 folder(ui, "videos folder", "Where recordings go (~ is your home folder). Created when needed.", &mut c.videos);
                 style::check(ui, "microphone", "Recordings take in the system's default microphone (Settings > Sound > Input), for narrating.", &mut c.microphone);
                 style::slider(ui, "frame rate", "Frames a second in the video. The window's own frame rate is what it is: slower frames are shown for longer.", &mut c.video_fps, 15..=60, false);
@@ -202,9 +209,9 @@ impl App {
             });
         });
         style::section(ui, "prefs files", "Files", true, |ui| {
-            style::props(ui, "prefs files", |ui| {
+            style::props_wide(ui, PREFS_LABEL_W, "prefs files", |ui| {
                 folder(ui, "screenshots folder", "Where screenshots (P, F12) go: a ray folder in your Pictures folder unless set otherwise (~ is your home folder; a relative folder is from where ray was started: ray's own folder from the desktop launcher).", &mut c.screenshots);
-                style::check(ui, "screenshots include the interface", "Screenshots are the whole window as you see it (panels, menus, the game-mode gauge), not the 3D view alone. Also in the File menu.", &mut c.screenshot_interface);
+                style::check(ui, "with the interface", "Screenshots are the whole window as you see it (panels, menus, the game-mode gauge), not the 3D view alone. Also in the File menu.", &mut c.screenshot_interface);
                 if !c.screenshot_interface {
                     let sizes: [(&str, [u32; 2]); 5] = [("the view's", [0, 0]), ("1280 x 720", [1280, 720]), ("1920 x 1080", [1920, 1080]), ("2560 x 1440", [2560, 1440]), ("3840 x 2160", [3840, 2160])];
                     let shown = sizes.iter().find(|(_, v)| *v == c.screenshot_size).map_or_else(|| format!("{} x {}", c.screenshot_size[0], c.screenshot_size[1]), |(n, _)| n.to_string());
@@ -232,22 +239,27 @@ impl App {
             });
         });
         style::section(ui, "prefs mouse", "Mouse", true, |ui| {
-            style::props(ui, "prefs mouse", |ui| {
+            style::props_wide(ui, PREFS_LABEL_W, "prefs mouse", |ui| {
                 style::slider(ui, "look speed", "How fast the view turns with the mouse (looking around and in game mode), times the usual.", &mut c.look_speed, 0.2..=4.0, true);
                 style::check(ui, "invert up / down", "Moving the mouse up looks down, as in a flight simulator.", &mut c.invert_look);
             });
         });
         style::section(ui, "prefs interface", "Interface", true, |ui| {
-            style::props(ui, "prefs interface", |ui| {
+            style::props_wide(ui, PREFS_LABEL_W, "prefs interface", |ui| {
                 style::slider(ui, "size", "How big the menus, panels and text are (1: as the desktop has it).", &mut c.ui_scale, 0.6..=2.5, false);
             });
         });
         style::section(ui, "prefs performance", "Performance", true, |ui| {
-            style::props(ui, "prefs performance", |ui| {
+            style::props_wide(ui, PREFS_LABEL_W, "prefs performance", |ui| {
                 let tip = "The share of the CPU's cores the renderer may use; the rest keeps the interface and the desktop smooth. Takes effect when ray next starts.";
                 let mut pct = c.cpu_share * 100.0;
                 if style::slider(ui, "CPU for rendering (%)", tip, &mut pct, 10.0..=100.0, false) {
                     c.cpu_share = (pct / 100.0).clamp(0.1, 1.0);
+                }
+                let tip = "The share of the time a still view may keep the GPU and the CPU busy while it gathers samples: after each pass the renderer rests for the remainder, so the rest of the desktop stays smooth while an image refines (at 100% a long accumulation holds the GPU the whole time). A moving view always gets all of it.";
+                let mut pct = c.still_share * 100.0;
+                if style::slider(ui, "busy while still (%)", tip, &mut pct, 25.0..=100.0, false) {
+                    c.still_share = (pct / 100.0).clamp(0.25, 1.0);
                 }
             });
         });

@@ -52,12 +52,14 @@ struct Compile {
     rx: std::sync::Mutex<std::sync::mpsc::Receiver<Result<wgpu::ComputePipeline, String>>>,
 }
 
-/// A submitted frame: its output buffer and how many rows it has.
+/// A submitted frame (or a chunk of one): which readback buffer it comes
+/// back in and how many rows it has.
 pub struct Pending {
     pub index: wgpu::SubmissionIndex,
     pub rows: u32,
     pub width: u32,
-    pub submitted: Instant,
+    /// the readback buffer (`Gpu::staging`)
+    slot: usize,
     /// set when the readback mapping succeeded
     mapped: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -91,7 +93,10 @@ pub struct Gpu {
     terrain_buf: Option<wgpu::Buffer>,
     bands_buf: Option<wgpu::Buffer>,
     out_buf: Option<wgpu::Buffer>,
-    staging: Option<wgpu::Buffer>,
+    /// the readback buffers: one for a frame traced whole, one for each
+    /// chunk of a frame traced in chunks (the next chunk is traced while
+    /// the last waits to be read)
+    staging: Vec<wgpu::Buffer>,
     uniform: wgpu::Buffer,
     bind: Option<wgpu::BindGroup>,
     pub layout_info: codegen::Layout,
@@ -170,7 +175,7 @@ impl Gpu {
             terrain_buf: None,
             bands_buf: None,
             out_buf: None,
-            staging: None,
+            staging: Vec::new(),
             uniform,
             bind: None,
             layout_info: codegen::Layout::default(),
@@ -404,9 +409,9 @@ impl Gpu {
         self.spec.is_some_and(|s| self.kernel(s).is_none()) && self.compiling.iter().any(|c| c.generated == self.want)
     }
 
-    /// Makes sure the band, output and staging buffers hold `bands` bands of
-    /// `width` pixels.
-    fn reserve(&mut self, bands: usize, width: u32) {
+    /// Makes sure the band and output buffers and readback buffer `slot`
+    /// hold `bands` bands of `width` pixels.
+    fn reserve(&mut self, bands: usize, width: u32, slot: usize) {
         let out_bytes = (bands * 16 * width as usize * 8).max(64) as u64;
         let grow = |b: &Option<wgpu::Buffer>, size: u64| b.as_ref().is_none_or(|b| b.size() < size);
         if grow(&self.bands_buf, (bands * 4).max(16) as u64) {
@@ -425,13 +430,21 @@ impl Gpu {
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             }));
-            self.staging = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+            self.bind = None;
+        }
+        // (a smaller one stands in until its turn: slots are filled in order)
+        while self.staging.len() <= slot || self.staging[slot].size() < out_bytes {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ray readback"),
-                size: out_bytes,
+                size: if self.staging.len() <= slot && self.staging.len() < slot { 64 } else { out_bytes },
                 usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
-            self.bind = None;
+            });
+            if self.staging.len() <= slot {
+                self.staging.push(b);
+            } else {
+                self.staging[slot] = b;
+            }
         }
         if self.bind.is_none() {
             fn entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
@@ -452,12 +465,15 @@ impl Gpu {
         }
     }
 
-    /// Traces `bands` (band indices, 16 rows each) and starts the readback.
-    pub fn dispatch(&mut self, params: &FrameParams, bands: &[u32]) -> Option<Pending> {
+    /// Traces `bands` (band indices, 16 rows each) and starts the readback,
+    /// into readback buffer `slot` (0 for a frame traced whole; a frame
+    /// traced in chunks gives each chunk its own, so that one chunk can be
+    /// traced while another waits to be read).
+    pub fn dispatch(&mut self, params: &FrameParams, bands: &[u32], slot: usize) -> Option<Pending> {
         if self.kernel(params.spec).is_none() || self.scene_buf.is_none() {
             return None;
         }
-        self.reserve(bands.len(), params.width);
+        self.reserve(bands.len(), params.width, slot);
         let rows = bands.len() as u32 * 16;
         self.queue.write_buffer(&self.uniform, 0, bytemuck_words(&params.words));
         if let Some(scene) = &self.scene_buf {
@@ -474,15 +490,14 @@ impl Gpu {
             pass.dispatch_workgroups(params.width.div_ceil(8), rows.div_ceil(8), 1);
         }
         let bytes = rows as u64 * params.width as u64 * 8;
-        enc.copy_buffer_to_buffer(self.out_buf.as_ref()?, 0, self.staging.as_ref()?, 0, bytes);
-        let submitted = Instant::now();
+        enc.copy_buffer_to_buffer(self.out_buf.as_ref()?, 0, self.staging.get(slot)?, 0, bytes);
         let index = self.queue.submit([enc.finish()]);
         let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = mapped.clone();
-        self.staging.as_ref()?.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
+        self.staging.get(slot)?.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {
             flag.store(r.is_ok(), std::sync::atomic::Ordering::Release);
         });
-        Some(Pending { index, rows, width: params.width, submitted, mapped })
+        Some(Pending { index, rows, width: params.width, slot, mapped })
     }
 
     /// Waits for a submitted frame (blocking); the instant it finished.
@@ -494,11 +509,11 @@ impl Gpu {
     /// The finished frame's pixels: (RGB9E5, object) pairs, `rows` x `width`;
     /// None when the GPU failed it.
     pub fn read<R>(&self, p: &Pending, f: impl FnOnce(&[u32]) -> R) -> Option<R> {
+        let staging = self.staging.get(p.slot)?;
         if !p.mapped.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
         let bytes = p.rows as u64 * p.width as u64 * 8;
-        let staging = self.staging.as_ref()?;
         let r = {
             let view = staging.slice(..bytes).get_mapped_range();
             let words: &[u32] = words_of(&view);

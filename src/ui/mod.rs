@@ -16,11 +16,14 @@ mod help;
 mod inspector;
 mod library;
 mod materials;
+mod motion;
+mod pace;
 mod panel;
 mod perf;
 pub mod physics;
 mod previews;
 mod control;
+mod display;
 mod remote;
 mod render_thread;
 pub mod schema;
@@ -30,7 +33,7 @@ use crate::camera::Camera;
 use crate::math::{Mat3, Vec3};
 use crate::render::{FrameStats, ObjCost, View, Waves, pick_ray};
 use crate::scene::{Scene, TerrainCache};
-use crate::settings::{Mode, Settings};
+use crate::settings::{Mode, MotionRate, Settings};
 use actions::Act;
 use doc::{Doc, Selection};
 use eframe::egui;
@@ -64,6 +67,7 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     // thread: the heat map's and the inspector's costs ask for it)
     std::thread::spawn(crate::render::ticks_per_us);
     record::probe();
+    display::ask(None);
     // the window on Vulkan (probing GL as well took 70 ms at start); where
     // that cannot open a window, again with GL
     match launch(&path, wgpu::Backends::PRIMARY, &config, config_error.clone()) {
@@ -88,7 +92,9 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
     let settings = crate::initial_settings(&scene, None).map_err(|e| format!("ray: {e}"))?;
     // (the app id names the window to the desktop, which finds ray.desktop by
     // it: tools/install-desktop.sh; without one GNOME calls it "Unknown")
-    let mut viewport = egui::ViewportBuilder::default().with_title("ray").with_app_id("ray").with_inner_size([1700.0, 1000.0]);
+    // RAY_TEST_WINDOW=WxH: the window's size (tests: a 4K monitor's worth)
+    let size = std::env::var("RAY_TEST_WINDOW").ok().and_then(|v| v.split_once('x').and_then(|(w, h)| Some([w.trim().parse().ok()?, h.trim().parse().ok()?]))).unwrap_or([1700.0, 1000.0]);
+    let mut viewport = egui::ViewportBuilder::default().with_title("ray").with_app_id("ray").with_inner_size(size);
     if let Some(icon) = icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -178,6 +184,8 @@ fn window_device(backends: wgpu::Backends) -> eframe::egui_wgpu::WgpuConfigurati
             }),
             ..base
         }),
+        // RAY_PRESENT=vsync: wait for the display (tests compare the two)
+        present_mode: if std::env::var("RAY_PRESENT").is_ok_and(|v| v == "vsync") { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync },
         ..Default::default()
     }
 }
@@ -636,10 +644,37 @@ pub struct App {
     defaults_cache: Option<inspector::DefaultsCache>,
     /// when the right button started charging a throw
     charge: Option<Instant>,
-    /// when the view or the scene last changed (fast-while-moving)
+    /// when the view or the scene last changed (fast-while-moving), and what
+    /// they were then: the camera, the document, the settings that change
+    /// the traced image
     last_change: Instant,
     last_pose: [f32; 18],
     last_version: u64,
+    last_trace: Settings,
+    /// the fraction of the resolution a moving view is drawn at, steered to
+    /// hold the frame rate asked for (settings.motion_fps), and the size the
+    /// last moving view went out at
+    motion: motion::Motion,
+    motion_size: (usize, usize),
+    /// when the last moving view went to the render thread (they go at the
+    /// pace of the frame rate asked for), and whether the last job posted
+    /// was a moving view's
+    last_post: Instant,
+    was_live: bool,
+    /// when the recording last asked for a frame of the window
+    last_capture: Instant,
+    /// when there last was input (the pointer moved, a key, the wheel): for
+    /// a while after, the still view's passes give way to a new view within
+    /// a slice (RenderThread::alert)
+    last_input: Instant,
+    test_alert: Option<bool>,
+    /// the refresh rate of the display the window is on, where the desktop
+    /// says (display.rs)
+    display_hz: Option<f32>,
+    /// the moving view's images a second, smoothed (0: not moving), and
+    /// when the last one came
+    view_fps: f32,
+    last_live: Instant,
     last: Instant,
     frame_ms: f32,
     view_rect: egui::Rect,
@@ -713,7 +748,16 @@ pub struct App {
     #[cfg(feature = "profile")]
     heap: crate::prof::Heap,
     frames: u32,
+    /// RAY_PACE=from-to: frame pacing measured over those frames (pace.rs)
+    pace: Option<pace::Pace>,
 }
+
+/// The least time between two frames of the window (about 170 a second at most),
+/// and under test (a 60 Hz display's).
+const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(6);
+const TEST_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667);
+/// How long after the last input someone is taken to be at the controls.
+const ALERT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The most pixels a frame may have (about 12 MP, e.g. 4620 x 2600; memory
 /// and the texture stay reasonable) and the longest side (the GPU's texture limit).
@@ -823,6 +867,17 @@ impl App {
             last_change: Instant::now(),
             last_pose: [0.0; 18],
             last_version: 0,
+            last_trace: settings.trace_key(),
+            motion: motion::Motion::default(),
+            motion_size: (0, 0),
+            last_post: Instant::now(),
+            was_live: false,
+            last_capture: Instant::now(),
+            last_input: Instant::now(),
+            test_alert: std::env::var("RAY_TEST_ALERT").ok().map(|v| v != "0"),
+            display_hz: None,
+            view_fps: 0.0,
+            last_live: Instant::now(),
             last: Instant::now(),
             frame_ms: 0.0,
             view_rect: egui::Rect::NOTHING,
@@ -863,6 +918,7 @@ impl App {
                 (PathBuf::from(p), n)
             }),
             frames: 0,
+            pace: pace::Pace::from_env(),
         };
         // RAY_TEST_SELECT=n selects object n, n/a/b its part a's part b,
         // =env the environment (tests)
@@ -921,6 +977,13 @@ impl App {
 
     fn say(&mut self, m: impl Into<String>) {
         self.message = Some((m.into(), Instant::now()));
+    }
+
+    /// A part of the frame ends here (pace.rs PARTS), when pacing is measured.
+    fn lap(&mut self, part: usize) {
+        if let Some(p) = &mut self.pace {
+            p.lap(part);
+        }
     }
 
     /// Recompiles when the document changed.
@@ -1507,10 +1570,52 @@ impl App {
         (c, c.ray(pos.x - r.left(), pos.y - r.top()))
     }
 
+    /// Whether the view or the scene is changing now (it changed within the
+    /// last 150 ms): its jobs are `live`, drawn once each at an even pace.
+    fn active(&self) -> bool {
+        // (a steady recording draws every frame whole)
+        self.steady.is_none() && self.last_change.elapsed().as_secs_f32() < 0.15
+    }
+
     /// Whether the view is moving, for "fast while moving" (fewer pixels).
     fn moving(&self) -> bool {
-        // (a steady recording draws every frame whole)
-        self.settings.fast_motion && self.steady.is_none() && self.last_change.elapsed().as_secs_f32() < 0.15
+        self.settings.fast_motion && self.active()
+    }
+
+    /// The frames a second the window keeps to while something moves: the
+    /// rate asked of the moving view, or the display's (60 where the
+    /// desktop does not say what it is).
+    fn pace_fps(&self) -> f32 {
+        match self.settings.motion_fps {
+            MotionRate::Fps(n) => n as f32,
+            MotionRate::Display | MotionRate::Off => self.display_hz.map_or(display::FALLBACK, display::frame_rate),
+        }
+        .clamp(10.0, 240.0)
+    }
+
+    /// The time between two frames at that rate.
+    fn tick(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f32(1.0 / self.pace_fps())
+    }
+
+    /// What a moving view's pass may take on the render thread, milliseconds
+    /// (None: the resolution while moving is the fixed one).
+    fn motion_budget(&self) -> Option<f32> {
+        (self.settings.fast_motion && self.settings.motion_fps != MotionRate::Off).then(|| 1000.0 / self.pace_fps() * motion::SHARE)
+    }
+
+    /// The fraction of the resolution, each way, a moving view is drawn at:
+    /// the settings' fixed one, or with a frame rate to hold what that takes
+    /// (never more than the fixed one).
+    fn motion_factor(&self) -> f32 {
+        let most = self.settings.motion_scale.clamp(0.1, 1.0);
+        if self.motion_budget().is_some() { self.motion.scale.clamp(motion::MIN_SCALE.min(most), most) } else { most }
+    }
+
+    /// The size a moving view is drawn at, for a view of `w` x `h` pixels.
+    fn motion_size_of(&self, (w, h): (usize, usize)) -> (usize, usize) {
+        let k = self.motion_factor();
+        (((w as f32 * k) as usize).max(8), ((h as f32 * k) as usize).max(8))
     }
 
     /// The scene's clock, seconds (waves, ripples, stars, held keys, the
@@ -1560,12 +1665,7 @@ impl App {
         if let Some(st) = &self.steady {
             return (st.size[0], st.size[1]);
         }
-        let (w, h) = self.render_size;
-        if !self.moving() {
-            return (w, h);
-        }
-        let k = self.settings.motion_scale.clamp(0.1, 1.0);
-        (((w as f32 * k) as usize).max(8), ((h as f32 * k) as usize).max(8))
+        if self.moving() { self.motion_size_of(self.render_size) } else { self.render_size }
     }
 
     /// The camera set up as the render sees it (its pixels: the fractals'
@@ -3179,10 +3279,44 @@ impl App {
                     open_externally(dir);
                 }
             }
+            // what the view is doing, at the right end (where there is room
+            // for it: a narrow window's menu bar is full already)
+            if ui.available_width() > 330.0 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.view_status(ui));
+            }
         });
     }
 
-    fn post_job(&mut self) {
+    /// The view's state in a few words, at the right of the menu bar: while
+    /// it moves, the images a second and their size; standing, the samples
+    /// gathered, as a bar until it has them all.
+    fn view_status(&self, ui: &mut egui::Ui) {
+        let weak = ui.visuals().weak_text_color();
+        let st = &self.stats;
+        let (w, h) = self.render_size;
+        if self.active() && self.view_fps > 0.0 {
+            let (mw, mh) = self.job_size();
+            let size = if (mw, mh) == (w, h) { format!("{w} × {h}") } else { format!("{mw} × {mh} of {w} × {h}") };
+            ui.label(egui::RichText::new(format!("{:.0} fps · {size}", self.view_fps)).color(style::ACCENT)).on_hover_text(
+                "The view is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops.",
+            );
+            return;
+        }
+        let debug = !matches!(self.settings.mode, Mode::Direct | Mode::PathTrace);
+        let most = self.settings.max_samples.max(1);
+        if debug || !self.settings.accumulate {
+            ui.label(egui::RichText::new(format!("{w} × {h}")).color(weak)).on_hover_text("The view's size in pixels (the window's times Render > resolution).");
+        } else if st.samples >= most {
+            ui.label(egui::RichText::new(format!("{} samples · {w} × {h}", st.samples)).color(weak))
+                .on_hover_text("The image has all its samples (Render > max samples): the renderer rests until something changes.");
+        } else {
+            ui.label(egui::RichText::new(format!("{} / {most} samples · {w} × {h}", st.samples)).color(weak))
+                .on_hover_text("The view stands still and gathers samples: edges smooth out, and a path-traced image loses its grain. It starts anew when the view or the scene changes.");
+            ui.add(egui::ProgressBar::new(st.samples as f32 / most as f32).desired_width(72.0).desired_height(6.0));
+        }
+    }
+
+    fn post_job(&mut self, ctx: &egui::Context) {
         // a steady recording's frame holds still until it is in the video:
         // its view goes out once (a walker in the water settling by a
         // micrometre each window frame restarted the frame's samples, and
@@ -3193,12 +3327,17 @@ impl App {
             }
             st.posted_for = Some(st.frames);
         }
-        // anything moving? then (optionally) one sample per frame and fewer pixels
+        // anything changing: the camera, the scene, a setting that changes
+        // the traced image, bodies in motion? Then one sample per frame and
+        // (optionally) fewer pixels. (A mouse button held in the view is not
+        // a change: a click to select left the view coarse for a moment.)
         let pose = self.cam.pose();
-        if pose != self.last_pose || self.doc.version != self.last_version || self.gesture.is_some() || !self.world.bodies.is_empty() {
+        let trace = self.settings.trace_key();
+        if pose != self.last_pose || self.doc.version != self.last_version || trace != self.last_trace || !self.world.bodies.is_empty() {
             self.last_change = Instant::now();
             self.last_pose = pose;
             self.last_version = self.doc.version;
+            self.last_trace = trace;
         }
         let mut s = self.settings;
         // a steady recording's frame accumulates its samples and stops there
@@ -3212,6 +3351,21 @@ impl App {
         }
         if self.moving() {
             s.spp = 1;
+        }
+        // the view starts to move: the fraction of the resolution it moves
+        // at, from what the still view's passes took
+        let live = self.active();
+        if live
+            && !self.was_live
+            && let Some(budget) = self.motion_budget()
+        {
+            let was = self.motion.scale;
+            self.motion.start(budget, self.settings.motion_scale);
+            if let Some(p) = &self.pace
+                && self.motion.scale != was
+            {
+                p.note(|| format!("moving resolution {was:.3} -> {:.3} as the view starts to move", self.motion.scale));
+            }
         }
         let (w, h) = self.job_size();
         // moving water: the waves' clock while they are animated, and the ripples
@@ -3238,11 +3392,38 @@ impl App {
                 twinkle: self.twinkling().then(|| self.now() as f32),
             },
             serial: self.posted + 1,
-            load: self.steady.as_ref().map_or(1.0, |s| s.load),
+            // (a still view's passes leave the desktop a share of the time;
+            // a moving view takes all of it)
+            load: self.steady.as_ref().map_or(if live { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
+            live,
         };
         if self.last_job.as_ref().is_none_or(|j| !j.same(&job)) {
+            // whether its image starts anew (else it goes on from the last
+            // job's samples: only what comes after the trace differs)
+            let anew = self.last_job.as_ref().is_none_or(|j| !j.same_trace(&job));
+            // a changing view's jobs go out at an even pace, the frame rate
+            // asked for: each is drawn once, so views posted any faster
+            // would only be dropped, and the motion shown would be uneven
+            if job.live && anew {
+                let (now, tick) = (Instant::now(), self.tick());
+                let due = self.last_post + tick;
+                if now + std::time::Duration::from_micros(500) < due {
+                    ctx.request_repaint_after(due - now);
+                    return;
+                }
+                // (on the beat when it is not far behind: no drift)
+                self.last_post = if now < due + tick / 2 { due } else { now };
+                self.motion_size = (w, h);
+            }
             self.posted += 1;
-            self.render.post(job.clone());
+            if let Some(p) = &mut self.pace {
+                p.posted(self.posted);
+                if job.live && !self.was_live {
+                    p.began();
+                }
+            }
+            self.was_live = job.live;
+            self.render.post(job.clone(), anew);
             self.last_job = Some(job);
         }
         // (the job a screenshot rendering whole waits for: this one)
@@ -3421,11 +3602,26 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // no more window frames than can be seen. The window does not wait
+        // for the display (a hidden one would wait a second a frame, with
+        // the control socket and a recording behind it), so without this,
+        // every pointer event and repaint request would redraw it, hundreds
+        // of times a second, on the GPU the image is traced on. (Tests: a
+        // frame is a 60 Hz display's, as RAY_TEST_FRAMES and the frames of
+        // RAY_TEST_HOLD count them.)
+        let least = if self.test_shot.is_some() { TEST_FRAME } else { MIN_FRAME };
+        if let Some(rest) = least.checked_sub(self.last.elapsed()) {
+            std::thread::sleep(rest);
+        }
         let now = Instant::now();
         let mut dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
         self.frames += 1;
+        if let Some(p) = &mut self.pace {
+            p.dropped = self.render.dropped();
+            p.frame(self.frames);
+        }
 
         if self.last_check.elapsed().as_secs_f32() > 0.5 {
             self.last_check = Instant::now();
@@ -3440,11 +3636,53 @@ impl eframe::App for App {
         }
 
         if let Some(out) = self.render.take() {
+            if let Some(p) = &mut self.pace {
+                let gap = p.since_image();
+                if gap > 60.0 || (out.live && std::env::var_os("RAY_PACE_ALL").is_some()) {
+                    let st = &out.stats;
+                    p.note(|| {
+                        format!(
+                            "image of job {} after {gap:.0} ms: {} x {}, live {}, pass {:.1} ms (trace {:.1}: GPU {:.0}% of rows in {:.1}, CPU {:.1}; post {:.1}), {} samples, {} posted",
+                            out.serial, out.image.size[0], out.image.size[1], out.live, out.pass_ms, st.trace_ms, st.gpu_share * 100.0, st.gpu_ms, st.cpu_ms, st.post_ms, st.samples, self.posted
+                        )
+                    });
+                }
+                p.image(out.serial, out.image.size, out.live);
+            }
+            // (the menu bar's frames a second: of the moving view's images)
+            if out.live && out.stats.traced {
+                let dt = self.last_live.elapsed().as_secs_f32();
+                self.last_live = Instant::now();
+                self.view_fps = if dt > 0.3 || self.view_fps == 0.0 { (1.0 / dt.max(1e-3)).min(self.pace_fps()) } else { self.view_fps + (1.0 / dt.max(1e-3) - self.view_fps) * 0.1 };
+            } else if !out.live {
+                self.view_fps = 0.0;
+            }
             self.shown = Some(out.image.clone());
             self.shown_serial = out.serial;
             self.gpu_state = out.gpu.clone();
+            // the moving view's resolution follows what its frames take
+            if out.stats.traced
+                && let Some(budget) = self.motion_budget()
+            {
+                let most = self.settings.motion_scale;
+                let was = self.motion.scale;
+                if !out.live {
+                    self.motion.still(out.pass_ms / out.stats.spp.max(1) as f32);
+                } else if out.live && out.image.size == [self.motion_size.0.max(8), self.motion_size.1.max(8)] && out.image.size == <[usize; 2]>::from(self.motion_size_of(self.render_size)) {
+                    self.motion.frame(out.pass_ms, budget, most);
+                }
+                if let Some(p) = &self.pace
+                    && self.motion.scale != was
+                {
+                    p.note(|| format!("moving resolution {was:.3} -> {:.3} after a pass of {:.1} ms at {} x {} (live {}), budget {budget:.1} ms", self.motion.scale, out.pass_ms, out.image.size[0], out.image.size[1], out.live));
+                }
+            }
+            let size = out.image.size;
             let image = egui::ImageData::Color(out.image);
             match &mut self.texture {
+                // (in place while the size stays: `set` makes a new texture
+                // on the GPU every time)
+                Some(t) if t.size() == size => t.set_partial([0, 0], image, egui::TextureOptions::LINEAR),
                 Some(t) => t.set(image, egui::TextureOptions::LINEAR),
                 None => {
                     eprintln!("ray: first frame shown {} ms after start", since_start());
@@ -3461,6 +3699,7 @@ impl eframe::App for App {
             }
         }
         self.perf.tick();
+        self.lap(0);
 
         // the preferences: the interface's size, and any change saved
         // (when the button is let go: changing the size under a slider being
@@ -3483,6 +3722,17 @@ impl eframe::App for App {
         let ppp = ctx.pixels_per_point();
         let screen = ctx.content_rect();
         self.window_px = [(screen.width() * ppp).round() as usize, (screen.height() * ppp).round() as usize];
+        // the display the window is on, and its refresh rate (asked of the
+        // desktop again when the window is on one not yet heard of)
+        let monitor = ctx.input(|i| i.viewport().monitor_size).map(|m| [(m.x * ppp).round() as u32, (m.y * ppp).round() as u32]);
+        self.display_hz = display::rate_for(monitor);
+        if self.display_hz.is_none() {
+            display::ask(monitor);
+        }
+        let rate = (self.pace_fps(), self.display_hz, monitor);
+        if let Some(p) = &mut self.pace {
+            p.rate = rate;
+        }
         // a steady recording: the scene moves 1/fps once this frame is in
         // the video, and holds still meanwhile
         if let Some(step) = self.record_frame(ctx, ppp) {
@@ -3503,6 +3753,7 @@ impl eframe::App for App {
         } else {
             self.interface(ctx);
         }
+        self.lap(1);
 
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK)).show(ctx, |ui| {
             let rect = ui.max_rect();
@@ -3534,6 +3785,7 @@ impl eframe::App for App {
             self.render_size = render_size(rect.width() * ppp * scale, rect.height() * ppp * scale);
             self.view_px = (rect.width() * ppp, rect.height() * ppp);
         });
+        self.lap(2);
         // out of game mode: the view upright again (from a floor of the
         // walker's own) and the pointer free
         if self.game.is_none() {
@@ -3548,8 +3800,23 @@ impl eframe::App for App {
         self.serve_remote();
         self.emit_step(dt);
         self.physics_step(dt);
+        self.lap(3);
         self.compile();
-        self.post_job();
+        self.lap(4);
+        // someone at the controls (input within the last few seconds, keys
+        // held from outside, a glide): the still view's passes give way to
+        // a view that starts to move
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving() || i.pointer.any_down()) || !self.held.is_empty() || !self.glides.is_empty() {
+            self.last_input = Instant::now();
+        }
+        // (RAY_TEST_ALERT=1 or 0: always, never: tests)
+        let alert = match &self.test_alert {
+            Some(on) => *on,
+            None => self.last_input.elapsed() < ALERT,
+        };
+        self.render.alert(alert);
+        self.post_job(ctx);
+        self.lap(5);
         // (a screenshot of the window on its way: the GPU is the window's)
         let shooting = self.window_shot.is_some() || self.test_shot.as_ref().is_some_and(|(_, n)| self.frames >= *n);
         self.render.pause(shooting);
@@ -3571,20 +3838,35 @@ impl eframe::App for App {
         if std::env::var("RAY_TEST_SCREENSHOT").is_ok_and(|v| v.trim().parse() == Ok(self.frames)) {
             self.run_act(Act::Screenshot);
         }
-        // (a steady recording is of the view)
+        // recording: a frame of the window at the video's rate (a steady
+        // recording is of the view, and moves on with the images)
         if self.recorder.is_some() {
-            if self.steady.is_none() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(record::Tag)));
+            if self.steady.is_some() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            } else {
+                let every = std::time::Duration::from_secs_f32(1.0 / self.config.video_fps.clamp(5, 120) as f32);
+                let since = self.last_capture.elapsed();
+                if since + std::time::Duration::from_micros(500) >= every {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(record::Tag)));
+                    // (on the beat unless far behind)
+                    self.last_capture = if since < every * 2 { self.last_capture + every } else { Instant::now() };
+                }
+                ctx.request_repaint_after(every.saturating_sub(self.last_capture.elapsed()));
             }
-            ctx.request_repaint();
         }
 
-        // keep drawing while something moves; an accumulating image wakes the
-        // window itself (the render thread asks for a frame with each image),
-        // so it is not redrawn at the display's rate for nothing meanwhile
+        // keep drawing while something moves, at the pace of the frame rate
+        // asked for; an accumulating image wakes the window itself (the
+        // render thread asks for a frame with each image), so it is not
+        // redrawn for nothing meanwhile
         let water_moves = self.waves_moving() || (self.scene.water.is_some() && !self.world.ripples.is_empty());
-        if self.gesture.is_some() || self.game.is_some() || self.recorder.is_some() || !self.glides.is_empty() || !self.world.bodies.is_empty() || water_moves {
-            ctx.request_repaint();
+        if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves {
+            ctx.request_repaint_after(self.tick().saturating_sub(self.last.elapsed()));
+        } else if self.active() {
+            // (the view stood still a moment ago: a frame as that moment
+            // ends, to send the still view's job; nothing else would wake
+            // the window, the renderer waiting for it)
+            ctx.request_repaint_after(std::time::Duration::from_millis(150).saturating_sub(self.last_change.elapsed()) + std::time::Duration::from_millis(1));
         } else if self.twinkling() {
             ctx.request_repaint_after(std::time::Duration::from_millis(33));
         } else if self.emitting() {

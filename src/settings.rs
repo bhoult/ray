@@ -67,6 +67,54 @@ impl Device {
     }
 }
 
+/// The frames a second a moving view holds, by drawing at as small a
+/// fraction of its resolution as that takes (ui/motion.rs). In a scene file:
+/// `"display"`, a number, or `"off"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MotionRate {
+    /// the display's own rate, where the desktop says what it is (60 where
+    /// it does not; half or a third of a rate over 90)
+    Display,
+    /// this many
+    Fps(u32),
+    /// none: the resolution while moving is the fixed fraction
+    /// (`motion_scale`)
+    Off,
+}
+
+impl MotionRate {
+    /// The rates the render panel offers.
+    pub const RATES: [u32; 8] = [24, 30, 48, 60, 72, 90, 120, 144];
+}
+
+impl Serialize for MotionRate {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            MotionRate::Display => s.serialize_str("display"),
+            MotionRate::Fps(n) => s.serialize_u32(*n),
+            MotionRate::Off => s.serialize_str("off"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for MotionRate {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<MotionRate, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(f64),
+            Word(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Number(n) if n >= 1.0 => Ok(MotionRate::Fps((n.round() as u32).clamp(5, 240))),
+            Raw::Number(_) => Ok(MotionRate::Off),
+            Raw::Word(w) if w == "display" => Ok(MotionRate::Display),
+            Raw::Word(w) if w == "off" => Ok(MotionRate::Off),
+            Raw::Word(w) => Err(serde::de::Error::custom(format!("motion_fps: \"{w}\" is not \"display\", \"off\" or a number of frames a second"))),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -112,8 +160,13 @@ pub struct Settings {
     pub max_dist: f32,
     /// while the view or the scene changes: one sample per frame, no extra samples
     pub fast_motion: bool,
-    /// while the view or the scene changes: render at this fraction of the resolution
+    /// while the view or the scene changes: render at this fraction of the
+    /// resolution (with `motion_fps`: at most this fraction)
     pub motion_scale: f32,
+    /// while the view or the scene changes: the frames a second to hold, by
+    /// drawing at as small a fraction of the resolution as that takes
+    /// (ui/motion.rs)
+    pub motion_fps: MotionRate,
     /// water waves move (the picture never settles while there is water)
     pub animate_water: bool,
     // ---- post: no accumulation restart
@@ -170,6 +223,7 @@ impl Default for Settings {
             max_dist: 1000.0,
             fast_motion: true,
             motion_scale: 1.0,
+            motion_fps: MotionRate::Display,
             animate_water: false,
             exposure: 1.0,
             bloom: true,
@@ -205,6 +259,7 @@ impl Settings {
             scale: 1.0,
             fast_motion: true,
             motion_scale: 1.0,
+            motion_fps: MotionRate::Display,
             device: Device::Both,
             ..*self
         }
@@ -213,5 +268,32 @@ impl Settings {
     /// Applies a scene's "render" block over the defaults.
     pub fn from_json(v: &serde_json::Value) -> Result<Settings, String> {
         serde_json::from_value(v.clone()).map_err(|e| format!("render settings: {e}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A moving view's frame rate in a scene file: "display", a number, "off".
+    #[test]
+    fn motion_rates_read_and_write() {
+        let read = |v: serde_json::Value| Settings::from_json(&serde_json::json!({ "motion_fps": v })).map(|s| s.motion_fps);
+        assert_eq!(read("display".into()), Ok(MotionRate::Display));
+        assert_eq!(read(30.into()), Ok(MotionRate::Fps(30)));
+        assert_eq!(read(59.94.into()), Ok(MotionRate::Fps(60)));
+        assert_eq!(read("off".into()), Ok(MotionRate::Off));
+        assert_eq!(read(0.into()), Ok(MotionRate::Off));
+        assert!(read("fast".into()).is_err());
+        for rate in [MotionRate::Display, MotionRate::Fps(72), MotionRate::Off] {
+            let s = Settings { motion_fps: rate, ..Settings::default() };
+            let v = serde_json::to_value(s).unwrap();
+            assert_eq!(Settings::from_json(&v).unwrap().motion_fps, rate, "{v}");
+        }
+        // (a scene from before the setting: the display's)
+        assert_eq!(Settings::from_json(&serde_json::json!({})).unwrap().motion_fps, MotionRate::Display);
+        // it does not change the traced image
+        let a = Settings { motion_fps: MotionRate::Fps(30), ..Settings::default() };
+        assert_eq!(a.trace_key(), Settings::default().trace_key());
     }
 }

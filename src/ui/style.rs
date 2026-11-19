@@ -109,13 +109,19 @@ pub fn note(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Response {
 /// A grid of property rows (`row`, `slider`, `check`, `choice`), its
 /// sliders as wide as the panel allows.
 pub fn props<R>(ui: &mut egui::Ui, id: impl std::hash::Hash, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    props_wide(ui, LABEL_W, id, body)
+}
+
+/// `props` with names `label_w` wide (a window whose sections should line
+/// up gives them all the width of its longest name).
+pub fn props_wide<R>(ui: &mut egui::Ui, label_w: f32, id: impl std::hash::Hash, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let w = ui.available_width();
     ui.scope(|ui| {
         // set before the grid: inside it the cells' widths come from the last frame
         // (room for the value box too: a row wider than the panel would widen
         // it, and the next frame's sliders with it)
-        ui.spacing_mut().slider_width = (w - LABEL_W - 104.0).clamp(60.0, 260.0);
-        egui::Grid::new(id).num_columns(2).min_col_width(LABEL_W).spacing([10.0, 5.0]).show(ui, body).inner
+        ui.spacing_mut().slider_width = (w - label_w - 104.0).clamp(60.0, 260.0);
+        egui::Grid::new(id).num_columns(2).min_col_width(label_w).spacing([10.0, 5.0]).show(ui, body).inner
     })
     .inner
 }

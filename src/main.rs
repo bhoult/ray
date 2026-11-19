@@ -425,6 +425,12 @@ fn run_args() -> Result<(), String> {
             Err(e) => println!("GPU unavailable ({e}); CPU only"),
         }
     }
+    // RAY_BENCH_SLICED=1: every pass in slices, as the viewer traces a still
+    // view's (a pass a newer view may end: render/mod.rs SLICE_MS), to
+    // measure what the slices cost
+    if std::env::var_os("RAY_BENCH_SLICED").is_some() {
+        r.stop = Some(Default::default());
+    }
     let mut waves = render::Waves { time: args.time, wave_time: args.time * scene.wave_speed, ripples: Vec::new() };
     if let Ok(v) = std::env::var("RAY_TEST_RIPPLES") {
         for r in v.split(';') {

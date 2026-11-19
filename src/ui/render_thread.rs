@@ -2,6 +2,11 @@
 //! settings, size); the thread renders it, accumulating while it does not
 //! change and sleeping once converged, and hands back the newest frame. A slow
 //! scene then slows only the image, not the panels.
+//!
+//! A view in motion (`Job::live`) is drawn once and the thread waits for the
+//! next one, rather than gathering samples for a view already left; a still
+//! view's passes give way to a newer view between their slices (render/mod.rs
+//! SLICE_MS), so motion starts within a slice of asking, not a pass.
 
 use crate::camera::Camera;
 use crate::render::{FrameStats, ObjCost, Renderer, View, Waves};
@@ -9,10 +14,10 @@ use crate::scene::Scene;
 use crate::settings::Settings;
 use eframe::egui;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 pub struct Job {
@@ -29,12 +34,29 @@ pub struct Job {
     /// the share of the time it may keep the GPU and the CPU busy (1: all
     /// of it): after each pass the thread rests for the rest
     pub load: f32,
+    /// the view or the scene is changing (another job follows shortly): drawn
+    /// once, in the moving view's frame, and never given up for a newer one
+    pub live: bool,
 }
 
 impl Job {
     /// Whether two jobs render the same image.
     pub fn same(&self, b: &Job) -> bool {
-        self.scene_id == b.scene_id && self.cam == b.cam && self.s == b.s && self.w == b.w && self.h == b.h && self.view == b.view && self.waves == b.waves
+        self.live == b.live && self.s == b.s && self.view == b.view && self.same_trace(b)
+    }
+
+    /// Whether two jobs trace the same image: one goes on gathering samples
+    /// where the other was (they may differ in what comes after the trace:
+    /// exposure, bloom, the outline of the selection).
+    pub fn same_trace(&self, b: &Job) -> bool {
+        self.scene_id == b.scene_id
+            && self.cam == b.cam
+            && self.s.trace_key() == b.s.trace_key()
+            && self.w == b.w
+            && self.h == b.h
+            && self.waves == b.waves
+            && self.view.heat == b.view.heat
+            && self.view.profile == b.view.profile
     }
 }
 
@@ -51,6 +73,10 @@ pub struct Output {
     pub serial: u64,
     /// the GPU's state: its name, and an error when it cannot render
     pub gpu: Option<(String, Option<String>, f32, bool)>,
+    /// the job's `live`, and how long its pass took on this thread, all of
+    /// it (trace, post, the pixels handed over), milliseconds
+    pub live: bool,
+    pub pass_ms: f32,
 }
 
 struct Shared {
@@ -60,6 +86,15 @@ struct Shared {
     quit: AtomicBool,
     /// no more samples of an unchanged image for now (a new job still renders)
     paused: AtomicBool,
+    /// how urgently the pending job wants the pass in hand ended
+    /// (render::STOP_SAMPLES, STOP_STILL; 0: it can wait), and the passes
+    /// given up so far
+    stop: Arc<AtomicU8>,
+    dropped: AtomicU64,
+    /// someone is at the controls: a still view's passes are traced in
+    /// slices, to give way to a view that starts to move within a slice
+    /// (off, they are traced whole, which takes about a tenth less time)
+    alert: AtomicBool,
 }
 
 pub struct RenderThread {
@@ -75,6 +110,9 @@ impl RenderThread {
             out: Mutex::new(None),
             quit: AtomicBool::new(false),
             paused: AtomicBool::new(false),
+            stop: Arc::new(AtomicU8::new(0)),
+            dropped: AtomicU64::new(0),
+            alert: AtomicBool::new(false),
         });
         let sh = shared.clone();
         let handle = std::thread::Builder::new()
@@ -84,10 +122,30 @@ impl RenderThread {
         RenderThread { shared, handle: Some(handle) }
     }
 
-    /// Replaces the pending job.
-    pub fn post(&self, job: Job) {
-        *self.shared.job.lock().unwrap() = Some(job);
+    /// Replaces the pending job. `anew`: its image starts anew (it does not
+    /// go on from the last job's samples), so a pass still adding samples to
+    /// the old image is given up for it; and if it is of a view in motion, a
+    /// still view's first pass too.
+    pub fn post(&self, job: Job, anew: bool) {
+        let mut pending = self.shared.job.lock().unwrap();
+        if anew {
+            let level = if job.live { crate::render::STOP_STILL } else { crate::render::STOP_SAMPLES };
+            self.shared.stop.fetch_max(level, Ordering::Relaxed);
+        }
+        *pending = Some(job);
+        drop(pending);
         self.shared.wake.notify_one();
+    }
+
+    /// Whether someone is at the controls (there was input a moment ago): a
+    /// still view's passes then give way to a new view between their slices.
+    pub fn alert(&self, on: bool) {
+        self.shared.alert.store(on, Ordering::Relaxed);
+    }
+
+    /// The passes given up for a newer view so far.
+    pub fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Ordering::Relaxed)
     }
 
     /// Stops (or lets go on) accumulating samples of an unchanged image: the
@@ -121,6 +179,11 @@ impl Drop for RenderThread {
 /// sees the share, not seconds flat out and a pause.
 const BURST_MS: f32 = 150.0;
 
+/// After a moving view's image, the thread waits this long for the next view
+/// before it gathers more samples for this one (the window posts a still
+/// view's job as the motion ends, sooner than this).
+const LINGER: Duration = Duration::from_millis(250);
+
 fn run(sh: Arc<Shared>, ctx: egui::Context) {
     let mut renderer = Renderer::new();
     // a device of its own, not the window's: work on one queue runs in order,
@@ -140,21 +203,34 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
     };
     let mut cur: Option<Job> = None;
     let mut idle = true;
+    // a moving view's image went out: until when the next view is waited for
+    let mut linger: Option<Instant> = None;
     // the last traced pass's milliseconds a sample a pixel
     let mut sample_ms = 0.0f32;
     loop {
         {
             let mut pending = sh.job.lock().unwrap();
-            // sleep while there is nothing new and the current image is finished
-            while pending.is_none() && (cur.is_none() || idle || sh.paused.load(Ordering::Relaxed)) && !sh.quit.load(Ordering::Relaxed) {
-                pending = sh.wake.wait(pending).unwrap();
+            // sleep while there is nothing new and the current image is
+            // finished, or was a moving view's (the next view is on its way)
+            while pending.is_none() && !sh.quit.load(Ordering::Relaxed) {
+                let now = Instant::now();
+                if cur.is_none() || idle || sh.paused.load(Ordering::Relaxed) {
+                    pending = sh.wake.wait(pending).unwrap();
+                } else if let Some(until) = linger.filter(|&t| now < t) {
+                    pending = sh.wake.wait_timeout(pending, until - now).unwrap().0;
+                } else {
+                    break;
+                }
             }
             if sh.quit.load(Ordering::Relaxed) {
                 return;
             }
             if let Some(j) = pending.take() {
                 cur = Some(j);
+                // (under the lock: a job posted from here on asks again)
+                sh.stop.store(0, Ordering::Relaxed);
             }
+            linger = None;
         }
         let job = cur.as_ref().unwrap();
         let load = job.load.clamp(0.1, 1.0);
@@ -163,14 +239,27 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             s.spp = ((BURST_MS / sample_ms) as u32).clamp(1, s.spp.max(1));
         }
         let started = Instant::now();
-        let frame = renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
-        // to RGBA on every core (a single thread would leave the others idle between frames)
-        let mut pixels = vec![egui::Color32::BLACK; frame.w * frame.h];
-        pixels.par_chunks_mut(frame.w).enumerate().for_each(|(row, dst)| {
+        renderer.stop = sh.alert.load(Ordering::Relaxed).then(|| sh.stop.clone());
+        renderer.view_kind(job.live, job.w, job.h);
+        renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
+        if renderer.stopped {
+            // given up for the job that waits: nothing to show
+            sh.dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        let frame = renderer.frame.as_ref().unwrap();
+        // to RGBA on every core (a single thread would leave the others idle
+        // between frames), straight into memory not yet written
+        let n = frame.w * frame.h;
+        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(n);
+        pixels.spare_capacity_mut()[..n].par_chunks_mut(frame.w).enumerate().for_each(|(row, dst)| {
             for (d, &p) in dst.iter_mut().zip(&frame.out[row * frame.pw..][..frame.w]) {
-                *d = egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8);
+                d.write(egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8));
             }
         });
+        // SAFETY: the rows above wrote all `n` pixels
+        unsafe { pixels.set_len(n) };
+        let traced = renderer.stats.traced;
         let out = Output {
             image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
             stats: renderer.stats,
@@ -179,19 +268,26 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             scene_id: job.scene_id,
             serial: job.serial,
             gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling())),
+            live: job.live,
+            pass_ms: started.elapsed().as_secs_f32() * 1000.0,
         };
-        idle = !renderer.stats.traced;
+        idle = !traced;
         *sh.out.lock().unwrap() = Some(out);
         ctx.request_repaint();
-        if renderer.stats.traced {
+        if traced {
             sample_ms = started.elapsed().as_secs_f32() * 1000.0 / s.spp.clamp(1, 64) as f32;
+            // (its first pass: left alone that long, it gathers samples)
+            if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) {
+                linger = Some(Instant::now() + LINGER);
+            }
         }
         // a share of the time: the GPU and the CPU idle for the rest (a long
-        // recording leaves the computer usable meanwhile)
-        if load < 1.0 && renderer.stats.traced {
+        // recording, or a still view gathering samples, leaves the computer
+        // usable meanwhile); a moving view's job ends the rest
+        if load < 1.0 && traced {
             let until = Instant::now() + started.elapsed().mul_f32((1.0 - load) / load);
             let mut g = sh.job.lock().unwrap();
-            while !sh.quit.load(Ordering::Relaxed) && Instant::now() < until {
+            while !sh.quit.load(Ordering::Relaxed) && Instant::now() < until && !g.as_ref().is_some_and(|j| j.live) {
                 g = sh.wake.wait_timeout(g, until - Instant::now()).unwrap().0;
             }
         }

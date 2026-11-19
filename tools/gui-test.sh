@@ -13,9 +13,18 @@
 #   HOLD=key:from-to,...  keys held (w a s d r f space shift; lmb rmb)
 #   SCREENSHOT=n      P at frame n;  RECORD=n,m  F10 at those frames (MIC=1:
 #                     with the microphone)
+#   WINDOW=WxH        the window's size (1700x1000; give MONITOR room for it)
+#   ALERT=1 | 0       a still view's passes always, or never, give way to a
+#                     view that starts to move (else: while there is input)
+# A frame is a 60 Hz display's (the viewer keeps to that pace under test).
+# RAY_PACE=from-to (src/ui/pace.rs) times the frames from..to: how evenly the
+# window's frames and the renderer's images came, how long a view waited to
+# be shown, how soon the first moving image came, and where the window's
+# time went. RAY_PRESENT=vsync has the window wait for the display.
 # and to this script: CONFIG=dir keeps that preferences folder (its own
 # config.json if it has one), MONITOR=WxH the screen (1600x900),
-# TIMEOUT=s how long the viewer may run (90).
+# TIMEOUT=s how long the viewer may run (90). RAY_BIN=path runs another
+# build of the viewer (to compare two).
 #   tools/gui-test.sh [scene.json] [out.png] [frames]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -46,7 +55,7 @@ dbus-run-session -- bash -c '
   shell=$!
   for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$3" ] && break; sleep 0.1; done
   status=0
-  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} ./target/release/ray "$0" 2>&1 | grep -E "^test|panicked|^ray:|error" || status=$?
+  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" "$0" 2>&1 | grep -E "^test|panicked|^ray:|error" || status=$?
   kill "$shell" 2>/dev/null || true
   wait "$shell" 2>/dev/null || true
   exit 0

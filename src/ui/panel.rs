@@ -2,7 +2,7 @@
 //! description of what it does on hover; and the heat map's legend.
 
 use super::{App, style};
-use crate::settings::{Device, Mode};
+use crate::settings::{Device, Mode, MotionRate};
 use eframe::egui;
 
 fn mode_tip(m: Mode) -> &'static str {
@@ -31,6 +31,11 @@ impl App {
                 stat(ui, "trace / post", format!("{:.1} / {:.1} ms", st.trace_ms, st.post_ms), "Tracing the rays, then bloom, anti-aliasing and tone mapping.");
                 stat(ui, "window", format!("{:.1} ms ({:.0} fps)", self.frame_ms, 1000.0 / self.frame_ms.max(0.01)), "Time between redraws of the window. The image updates when the render thread finishes a frame.");
                 stat(ui, "resolution", format!("{} x {}", self.render_size.0, self.render_size.1), "Pixels traced per frame (the view size times the resolution scale).");
+                if self.settings.fast_motion && self.motion_factor() < 0.999 {
+                    let (w, h) = self.motion_size_of(self.render_size);
+                    let tip = "Pixels traced per frame while the view or the scene changes (Render > fast while moving): with a frame rate to hold, as many as fit in a frame's time, found from the frames' own times.";
+                    stat(ui, "while moving", format!("{w} x {h} ({:.0}%)", self.motion_factor() * 100.0), tip);
+                }
                 stat(ui, "samples", format!("{} / {}", st.samples, self.settings.max_samples), "Samples per pixel averaged so far. Accumulation restarts whenever the view or the scene changes.");
                 stat(ui, "camera rays", format!("{:.1} M/s", st.mrays), "Primary rays traced per second (every bounce, shadow and AO ray comes on top).");
                 stat(ui, "search steps / ray", format!("{:.1}", st.steps), "Average search steps per camera ray (sphere tracing, terrain marching, NURBS Newton iterations): how hard the geometry is to find, not what it costs (the cost heat map, H, shows that).");
@@ -90,6 +95,7 @@ impl App {
         if no_gpu {
             self.settings.device = Device::Cpu;
         }
+        let display_hz = self.display_hz;
         let s = &mut self.settings;
         style::section(ui, "render", "Render", true, |ui| {
             style::props(ui, "render", |ui| {
@@ -118,8 +124,36 @@ impl App {
                 style::slider(ui, "samples / frame", "Samples per pixel traced each frame. More gives smoother results per frame (anti-aliasing, less noise) at proportional cost.", &mut s.spp, 1..=16, false);
                 style::check(ui, "accumulate", "Keep averaging new jittered samples while nothing changes: edges get anti-aliased and path-traced noise fades.", &mut s.accumulate);
                 style::slider_if(ui, s.accumulate, "max samples", "Stop accumulating after this many samples per pixel; the CPU then rests until something changes.", &mut s.max_samples, 1..=8192, true);
-                style::check(ui, "fast while moving", "While the camera or an object moves: one sample per frame (and the resolution below), so motion stays smooth; full quality returns as soon as everything stops.", &mut s.fast_motion);
-                style::slider_if(ui, s.fast_motion, "moving resolution", "Fraction of the resolution used while moving: 0.5 renders a quarter of the pixels.", &mut s.motion_scale, 0.25..=1.0, false);
+                style::check(ui, "fast while moving", "While the camera, an object or a setting changes: one sample per frame, at fewer pixels if the two settings below say so, so motion stays smooth; full quality returns as soon as everything stops.", &mut s.fast_motion);
+                let held = s.motion_fps != MotionRate::Off;
+                let display = match display_hz {
+                    Some(hz) if (crate::ui::display::frame_rate(hz) - hz).abs() > 0.5 => format!("display's ({:.0} of its {hz:.0})", crate::ui::display::frame_rate(hz)),
+                    Some(hz) => format!("display's ({hz:.0})"),
+                    None => "display's (not known: 60)".to_string(),
+                };
+                let name = |r: MotionRate| match r {
+                    MotionRate::Display => display.clone(),
+                    MotionRate::Fps(n) => format!("{n}"),
+                    MotionRate::Off => "off".to_string(),
+                };
+                let tip = "Frames a second to hold while moving: the view is drawn at as small a fraction of its resolution as that takes (down to a fifth each way), found from the frames' own times, and whole again when everything stops. The display's own rate shows every frame drawn; a lower one gives a sharper moving picture, a higher one only frames the display drops. Off: always the fixed fraction below.";
+                style::row(ui, "moving frame rate", tip, |ui| {
+                    ui.add_enabled_ui(s.fast_motion, |ui| {
+                        egui::ComboBox::from_id_salt("motion_fps")
+                            .selected_text(name(s.motion_fps))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut s.motion_fps, MotionRate::Display, name(MotionRate::Display)).on_hover_text("The refresh rate of the display the window is on (asked of the desktop; 60 where it does not say). Above 90, half or a third of it.");
+                                for n in MotionRate::RATES {
+                                    ui.selectable_value(&mut s.motion_fps, MotionRate::Fps(n), name(MotionRate::Fps(n)));
+                                }
+                                ui.selectable_value(&mut s.motion_fps, MotionRate::Off, "off").on_hover_text("No frame rate to hold: the moving view is drawn at the fixed fraction of its resolution below, however long that takes.");
+                            })
+                            .response
+                            .on_hover_text(tip);
+                    });
+                });
+                let tip = if held { "The largest fraction of the resolution used while moving (the frame rate above picks a smaller one when it has to): 0.5 renders a quarter of the pixels at most." } else { "Fraction of the resolution used while moving: 0.5 renders a quarter of the pixels." };
+                style::slider_if(ui, s.fast_motion, "moving resolution", tip, &mut s.motion_scale, 0.25..=1.0, false);
             });
         });
 

@@ -24,8 +24,8 @@ use crate::settings::{Device, Mode, Settings};
 use crate::simd::{F8, I8, M8, V8};
 use rayon::prelude::*;
 use shade::{Rng8, lowbias, unit};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 pub use vm::ObjCost;
 
@@ -33,6 +33,31 @@ pub const TILE: usize = 16;
 /// The object id of a pixel where the sky was seen through a cloud (-1:
 /// clear sky).
 pub const CLOUDED_SKY: i32 = -2;
+
+/// A pass that may be given up for a newer view (`Renderer::stop`) can stop
+/// part way: a view that starts to move while the still image gathers
+/// samples then waits for a chunk, not for a pass (at 4K a pass takes a
+/// tenth to a fifth of a second). The CPU's jobs each look whether to go on;
+/// the GPU cannot be stopped inside a dispatch, so its bands go in chunks of
+/// about this many milliseconds, each a comb of bands from the whole picture.
+///
+/// Chunks cost the GPU: each ends when its slowest pixels do, with the rest
+/// of the GPU idle by then (in one dispatch other pixels fill that time).
+/// Measured at 4K, ten chunks of 8 ms made its part a quarter slower. (And
+/// the CPU's part must not be cut up with them: slices of two or three bands
+/// took twice as long, a few tiles through glass or deep in a fractal
+/// holding each one up.) So only passes someone may be waiting on are
+/// chunked (the viewer: while there is input), not a long unattended
+/// accumulation.
+const SLICE_MS: f32 = 25.0;
+/// The fewest bands of a chunk.
+const SLICE_BANDS: usize = 8;
+
+/// How urgently a newer view waits (`Renderer::stop`): one that starts the
+/// image anew ends a pass that only adds samples to the old one; one of a
+/// view in motion ends a still view's first pass too.
+pub const STOP_SAMPLES: u8 = 1;
+pub const STOP_STILL: u8 = 2;
 
 /// Rows of a tile per CPU job: small, so that one costly tile (a fractal
 /// seen through glass, say) is shared by several threads instead of holding
@@ -345,6 +370,33 @@ impl Frame {
         }
     }
 
+    /// The frame at another size, in the memory it has where that is
+    /// enough (the moving view's frame: its size follows the frame rate
+    /// asked for, and a new frame each time cost a frame's time in page
+    /// faults). What it held is lost: the next pass starts the image anew.
+    pub fn resize(&mut self, w: usize, h: usize) {
+        let (w, h) = (w.max(8), h.max(8));
+        let pw = w.next_multiple_of(64);
+        let ph = h.next_multiple_of(TILE);
+        let n = pw * ph + 8;
+        fn fit<T: Copy>(v: &mut Vec<T>, n: usize, slack: usize, zero: T) {
+            if n > v.capacity() {
+                // (no copy of what is to be overwritten)
+                *v = vec![zero; n];
+            } else {
+                v.resize(n, zero);
+                v[n - slack..].fill(zero);
+            }
+        }
+        for plane in self.acc.iter_mut().chain(&mut self.hdr).chain([&mut self.cost]) {
+            fit(plane, n, 8, 0.0);
+        }
+        fit(&mut self.ids, n, 8, -1);
+        fit(&mut self.out, pw * ph, 0, 0);
+        self.bloom = post::Bloom::new(pw, ph);
+        (self.w, self.h, self.pw, self.ph) = (w, h, pw, ph);
+    }
+
     /// The visible pixels as RGBA bytes.
     pub fn rgba(&self) -> Vec<u8> {
         let mut v = Vec::with_capacity(self.w * self.h * 4);
@@ -398,8 +450,9 @@ pub struct FrameStats {
     /// time of this frame's trace pass and post pass
     pub trace_ms: f32,
     pub post_ms: f32,
-    /// samples per pixel accumulated so far
+    /// samples per pixel accumulated so far, and those of the last pass
     pub samples: u32,
+    pub spp: u32,
     /// march iterations per primary ray
     pub steps: f32,
     /// primary rays per second, millions
@@ -434,6 +487,26 @@ pub struct Renderer {
     pub frame: Option<Frame>,
     key: Option<Key>,
     samples: u32,
+    /// the frame of the other kind of view, and where its accumulation was:
+    /// the still view's while the view moves at fewer pixels, the moving
+    /// view's while it stands (going from one to the other allocates
+    /// nothing, and a still view come back to unchanged goes on gathering
+    /// samples); `apart`: the one in hand is the moving view's own
+    /// (`view_kind`), the spare the still view's
+    other: (Option<Frame>, Option<Key>, u32),
+    apart: bool,
+    /// the view in hand is one in motion: its first pass is never given up
+    live: bool,
+    /// how urgently a newer view waits (STOP_SAMPLES, STOP_STILL; 0: none
+    /// does), set from another thread while a pass runs: the pass is then
+    /// traced in slices and given up between two of them (`stopped`). None:
+    /// every pass is traced whole
+    pub stop: Option<Arc<AtomicU8>>,
+    /// the last pass was given up: the frame is not one to show, and the
+    /// next pass starts the image anew
+    pub stopped: bool,
+    /// the last whole pass's milliseconds a pixel (the slices' size)
+    pixel_ms: f32,
     pub stats: FrameStats,
     /// per object (scene order): what the last traced frame spent on it
     pub costs: Vec<ObjCost>,
@@ -453,6 +526,12 @@ impl Default for Renderer {
             frame: None,
             key: None,
             samples: 0,
+            other: (None, None, 0),
+            apart: false,
+            live: false,
+            stop: None,
+            stopped: false,
+            pixel_ms: 0.0,
             stats: FrameStats::default(),
             costs: Vec::new(),
             prices: Vec::new(),
@@ -470,6 +549,20 @@ fn split_bands(n: usize, g: usize) -> (Vec<u32>, Vec<u32>) {
         if (i + 1) * g / n > i * g / n { gv.push(i as u32) } else { cv.push(i as u32) }
     }
     (gv, cv)
+}
+
+/// Slice `k` of `n` of a device's bands: every `n`th from the `k`th, a comb
+/// across the whole picture (so that the slices cost about the same).
+fn comb(bands: &[u32], k: usize, n: usize) -> Vec<u32> {
+    bands.iter().skip(k).step_by(n.max(1)).copied().collect()
+}
+
+/// How many chunks the GPU's `bands` bands of a pass of `pixels` pixels go
+/// in, at `pixel_ms` milliseconds a pixel last time (0: not known yet, a
+/// few): about SLICE_MS each, of SLICE_BANDS bands at least.
+fn slice_count(pixels: usize, pixel_ms: f32, bands: usize) -> usize {
+    let n = if pixel_ms > 0.0 { (pixels as f32 * pixel_ms / SLICE_MS).round() as usize } else { 4 };
+    n.clamp(1, (bands / SLICE_BANDS).max(1))
 }
 
 /// The GPU frame's mode and flags (lib.wgsl's Frame `mode` and `flags`): what
@@ -500,7 +593,8 @@ fn gpu_spec(scene: &Scene, s: &Settings) -> gpu::Spec {
 }
 
 /// The uniform block of the GPU shader (lib.wgsl's Frame) for this frame.
-fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, spp: u32, width: usize, rows: usize) -> gpu::FrameParams {
+#[allow(clippy::too_many_arguments)]
+fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, spp: u32, width: usize, rows: usize, patch: bool) -> gpu::FrameParams {
     let c = ctx.cam;
     let e = ctx.env;
     let s = ctx.s;
@@ -546,13 +640,14 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), 0]);
     // each fractal object's detail this frame (lib.wgsl obj_lod), and its
     // anchor table: the header (whether it has one now) and the table
+    // (`patch`: a pass's later slices find them in the buffer already)
     let mut patches = Vec::new();
     // the cost view: each object's place on the ramp (word 11, the box's
     // spare: lib.wgsl M_COST)
-    for (i, t) in ctx.prices.iter().enumerate() {
+    for (i, t) in ctx.prices.iter().enumerate().filter(|_| patch) {
         patches.push((lay.off_objects + (i * gpu::codegen::OBJ) as u32 + 11, vec![t.to_bits()]));
     }
-    for (i, o) in ctx.scene.objects.iter().enumerate() {
+    for (i, o) in ctx.scene.objects.iter().enumerate().filter(|_| patch) {
         let crate::scene::Shape::Sdf(p) = &o.shape else { continue };
         if p.lod {
             let d = ctx.lod(i);
@@ -622,6 +717,31 @@ impl Renderer {
         Renderer::default()
     }
 
+    /// Before a pass of `w` x `h` pixels: whether it is of a view in motion
+    /// (`live`) or of one standing still. Each kind keeps its frame when
+    /// their sizes differ (a view moves at fewer pixels: the frame rate
+    /// asked for), so going back and forth allocates nothing, and the still
+    /// view's samples wait for it.
+    pub fn view_kind(&mut self, live: bool, w: usize, h: usize) {
+        let (w, h) = (w.max(8), h.max(8));
+        self.live = live;
+        if self.frame.as_ref().is_some_and(|f| f.w == w && f.h == h) {
+            // the frame in hand serves this view (a still view in the
+            // moving view's frame: the spare, of another size, is of no use)
+            if !live && self.apart {
+                self.other = (None, None, 0);
+                self.apart = false;
+            }
+            return;
+        }
+        if live != self.apart {
+            std::mem::swap(&mut self.frame, &mut self.other.0);
+            std::mem::swap(&mut self.key, &mut self.other.1);
+            std::mem::swap(&mut self.samples, &mut self.other.2);
+            self.apart = live;
+        }
+    }
+
     /// Renders `w` x `h` pixels of `scene` from `cam`. `scene_id` changes when
     /// the scene does (a reload, an edit); moving water (`waves`) restarts the
     /// accumulation every frame.
@@ -639,7 +759,12 @@ impl Renderer {
     ) -> &Frame {
         let (w, h) = (w.max(8), h.max(8));
         if self.frame.as_ref().is_none_or(|f| f.w != w || f.h != h) {
-            self.frame = Some(Frame::new(w, h));
+            match &mut self.frame {
+                // (the moving view's own frame changes size as the frame
+                // rate asks: in place)
+                Some(f) if self.apart => f.resize(w, h),
+                _ => self.frame = Some(Frame::new(w, h)),
+            }
             self.key = None;
         }
         let mut cam = *cam;
@@ -656,6 +781,7 @@ impl Renderer {
             self.samples = 0;
         }
         self.key = Some(key);
+        self.stopped = false;
         let frame = self.frame.as_mut().unwrap();
         let spp = s.spp.clamp(1, 64);
         let converged = done || (accumulate && self.samples >= s.max_samples.max(1));
@@ -688,8 +814,7 @@ impl Renderer {
                 (Some(g), Device::Gpu | Device::Both) => !view.heat && g.prepare(scene, scene_id, gpu_spec(scene, s)),
                 _ => false,
             };
-            let gpu = if gpu_ok { self.gpu.as_ref() } else { None };
-            let n_gpu = match (gpu.is_some(), s.device) {
+            let n_gpu = match (gpu_ok, s.device) {
                 (false, _) | (_, Device::Cpu) => 0,
                 (true, Device::Gpu) => n_bands,
                 // each keeps at least one band, so each keeps being measured
@@ -702,52 +827,88 @@ impl Renderer {
                 self.costs.clear();
             }
             self.costs.resize(scene.objects.len(), ObjCost::default());
-            let pending = match gpu {
-                Some(g) if !gpu_bands.is_empty() => {
-                    let params = gpu_params(&ctx, &g.layout_info, &g.tables, base, spp, frame.pw, gpu_bands.len() * TILE);
-                    g_dispatch(&mut self.gpu, &params, &gpu_bands)
-                }
-                _ => None,
+            // a pass that a newer view may end stops part way: one that only
+            // adds samples, for any view that starts the image anew; a still
+            // view's first pass, for a view in motion (never a moving view's
+            // own: then no image would come while the view keeps moving)
+            let need = if base > 0 {
+                STOP_SAMPLES
+            } else if self.live {
+                u8::MAX
+            } else {
+                STOP_STILL
             };
-            let gpu = self.gpu.as_ref();
+            let stop = self.stop.clone().filter(|_| need != u8::MAX);
+            let stopping = || stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed) >= need);
+            // the GPU's bands in chunks then (it cannot stop inside one)
+            let slices = if stop.is_some() { slice_count(frame.pw * frame.ph * spp as usize, self.pixel_ms, gpu_bands.len()) } else { 1 };
+            let chunks: Vec<Vec<u32>> = (0..slices).map(|k| comb(&gpu_bands, k, slices)).filter(|c| !c.is_empty()).collect();
+            let pw = frame.pw;
             // the CPU traces its bands while the GPU traces its own
-            let (st, cy, c_ms, g_done) = std::thread::scope(|sc| {
-                let waiter = match (&pending, gpu) {
-                    (Some(p), Some(g)) => Some(sc.spawn(move || g.wait(p))),
-                    _ => None,
-                };
+            let gpu = self.gpu.as_mut().filter(|_| !chunks.is_empty());
+            let (st, cy, c_ms, sent) = std::thread::scope(|sc| {
+                let (ctx, chunks, stopping) = (&ctx, &chunks, &stopping);
+                let gpu_side = gpu.map(|g| {
+                    sc.spawn(move || {
+                        let t = Instant::now();
+                        let mut sent = Vec::with_capacity(chunks.len());
+                        for (k, bands) in chunks.iter().enumerate() {
+                            if stopping() {
+                                break;
+                            }
+                            let params = gpu_params(ctx, &g.layout_info, &g.tables, base, spp, pw, bands.len() * TILE, k == 0);
+                            let Some(p) = g.dispatch(&params, bands, k) else { break };
+                            g.wait(&p);
+                            sent.push(p);
+                        }
+                        (sent, t.elapsed().as_secs_f32() * 1000.0)
+                    })
+                });
                 let tc = Instant::now();
                 let (st, cy) = if cpu_bands.is_empty() {
                     (0, 0)
                 } else {
-                    trace_pass(&ctx, frame, base, spp, fresh, inv_n, &mut self.costs, &cpu_bands)
+                    trace_pass(ctx, frame, base, spp, fresh, inv_n, &mut self.costs, &cpu_bands, stopping)
                 };
                 let c_ms = tc.elapsed().as_secs_f32() * 1000.0;
-                (st, cy, c_ms, waiter.map(|h| h.join().unwrap()))
+                (st, cy, c_ms, gpu_side.map(|h| h.join().unwrap()))
             });
-            if let (Some(p), Some(g), Some(done)) = (&pending, gpu, g_done) {
-                g.read(p, |words| merge(frame, words, &gpu_bands, fresh, inv_n));
-                gpu_ms = (done - p.submitted).as_secs_f32() * 1000.0;
-                // balance: both should finish together. Steer on finish times
-                // rather than rows per millisecond, because the GPU has a fixed
-                // cost per frame (submit, copy back) that rates would charge to
-                // its rows, starving it on small frames. The share moves in
-                // log-odds, a part of the gap each frame: the times swing when
-                // other programs are busy
-                if s.device == Device::Both && !cpu_bands.is_empty() && gpu_ms > 0.0 && c_ms > 0.0 {
-                    let gap = (c_ms - gpu_ms) / (c_ms + gpu_ms);
-                    let odds = self.split / (1.0 - self.split) * (0.6 * gap).exp();
-                    self.split = (odds / (1.0 + odds)).clamp(0.001, 0.999);
+            let mut g_ms = 0.0f32;
+            let mut whole = true;
+            if let (Some((sent, ms)), Some(g)) = (sent, self.gpu.as_ref()) {
+                g_ms = ms;
+                whole = sent.len() == chunks.len();
+                for (p, bands) in sent.iter().zip(&chunks) {
+                    whole &= g.read(p, |words| merge(frame, words, bands, fresh, inv_n)).is_some();
                 }
-            } else {
-                gpu_ms = 0.0;
             }
+            steps = st;
+            cycles = cy;
+            if stopping() || (stop.is_some() && !whole) {
+                // given up: some bands have the pass's samples, the others
+                // have not, so the next pass starts the image anew
+                self.stopped = true;
+                self.key = None;
+                self.samples = 0;
+                return frame;
+            }
+            // balance: both should finish together. Steer on finish times
+            // rather than rows per millisecond, because the GPU has a fixed
+            // cost per frame (submit, copy back) that rates would charge to
+            // its rows, starving it on small frames. The share moves in
+            // log-odds, a part of the gap each frame: the times swing when
+            // other programs are busy
+            if s.device == Device::Both && !gpu_bands.is_empty() && !cpu_bands.is_empty() && g_ms > 0.0 && c_ms > 0.0 {
+                let gap = (c_ms - g_ms) / (c_ms + g_ms);
+                let odds = self.split / (1.0 - self.split) * (0.6 * gap).exp();
+                self.split = (odds / (1.0 + odds)).clamp(0.001, 0.999);
+            }
+            gpu_ms = g_ms;
             gpu_share = gpu_bands.len() as f32 / n_bands.max(1) as f32;
             cpu_ms = c_ms;
             cpu_pixels = (cpu_bands.len() * TILE * frame.pw).max(1) as f32;
-            steps = st;
-            cycles = cy;
             self.samples = total;
+            self.pixel_ms = t0.elapsed().as_secs_f32() * 1000.0 / (frame.pw * frame.ph * spp as usize) as f32;
         }
         let trace_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let t1 = Instant::now();
@@ -770,6 +931,7 @@ impl Renderer {
             trace_ms,
             post_ms,
             samples: self.samples,
+            spp,
             steps: if converged { self.stats.steps } else { steps as f32 / cpu_pixels },
             mrays: if converged { 0.0 } else { pixels * spp as f32 / (trace_ms * 1000.0).max(1e-3) },
             traced: !converged,
@@ -781,10 +943,6 @@ impl Renderer {
         };
         frame
     }
-}
-
-fn g_dispatch(gpu: &mut Option<Gpu>, params: &gpu::FrameParams, bands: &[u32]) -> Option<gpu::Pending> {
-    gpu.as_mut()?.dispatch(params, bands)
 }
 
 thread_local! {
@@ -807,7 +965,7 @@ struct Planes<'a> {
 /// it), and the averages into the HDR planes. Returns the march iterations
 /// and the cycles spent; adds each object's cost to `costs`.
 #[allow(clippy::too_many_arguments)]
-fn trace_pass(ctx: &Ctx, frame: &mut Frame, base: u32, spp: u32, fresh: bool, inv_n: f32, costs: &mut [ObjCost], bands: &[u32]) -> (u64, u64) {
+fn trace_pass(ctx: &Ctx, frame: &mut Frame, base: u32, spp: u32, fresh: bool, inv_n: f32, costs: &mut [ObjCost], bands: &[u32], stop: &(dyn Fn() -> bool + Sync)) -> (u64, u64) {
     let tiles_x = frame.pw / TILE;
     let per_tile = TILE / JOB_ROWS;
     let jobs: Vec<usize> = bands.iter().flat_map(|&b| b as usize * tiles_x * per_tile..(b as usize + 1) * tiles_x * per_tile).collect();
@@ -824,6 +982,10 @@ fn trace_pass(ctx: &Ctx, frame: &mut Frame, base: u32, spp: u32, fresh: bool, in
     let cycles = AtomicU64::new(0);
     let sink = Mutex::new(costs);
     jobs.into_par_iter().for_each(|job| {
+        // (a pass given up: the jobs not yet begun are left)
+        if stop() {
+            return;
+        }
         REGS.with_borrow_mut(|regs| {
             let (n, c) = render_rows(ctx, regs, &planes, job, tiles_x, base, spp, fresh, inv_n);
             steps.fetch_add(n, Ordering::Relaxed);
@@ -1079,6 +1241,120 @@ mod tests {
         s.max_samples = 3;
         let n = (0..6).filter(|_| traced(&mut r, &s, &plain)).count();
         assert_eq!(n, 3, "accumulating, until max_samples");
+    }
+
+    fn small_scene() -> (Scene, Camera) {
+        let sc = scene(serde_json::json!({ "environment": { "preset": "golden" }, "objects": [
+            { "type": "plane", "material": { "color": [0.7, 0.7, 0.7], "color2": [0.3, 0.3, 0.3], "texture": "checker", "space": "world" } },
+            { "type": "sphere", "radius": 0.6, "position": [-1, 0.6, 0], "material": { "color": [0.8, 0.3, 0.2], "roughness": 0.3 } },
+            { "type": "union", "smooth": 0.3, "position": [1, 0.4, 0], "children": [{ "type": "box", "size": [0.8, 0.8, 0.8] }, { "type": "sphere", "radius": 0.35, "position": [0.4, 0.3, 0] }] }
+        ] }));
+        (sc, Camera::new(Vec3::new(0.0, 1.5, 4.0), 0.0, -0.25, 55.0))
+    }
+
+    /// A pass that may be given up is traced in chunks (the GPU's bands) and
+    /// by jobs that look whether to go on (the CPU's): left to finish, it
+    /// draws exactly what a whole pass does, on either device.
+    #[test]
+    fn a_pass_in_chunks_draws_the_same() {
+        let (sc, cam) = small_scene();
+        let still = Waves::default();
+        // (tall: 40 bands, so that the GPU's go in several chunks)
+        let (w, h) = (96, 640);
+        assert!(slice_count(w * h, 0.0, h / TILE) > 1, "the first pass is in chunks");
+        for device in [Device::Cpu, Device::Gpu] {
+            let mut images = Vec::new();
+            for chunks in [false, true] {
+                let mut r = Renderer::new();
+                if device == Device::Gpu {
+                    match Gpu::headless() {
+                        Ok(g) => r.gpu = Some(g),
+                        Err(_) => {
+                            eprintln!("no GPU: its chunks are not tested");
+                            return;
+                        }
+                    }
+                }
+                r.stop = chunks.then(Default::default);
+                let s = Settings { device, max_samples: 8, ..Settings::default() };
+                for _ in 0..3 {
+                    r.render(&sc, &cam, &s, w, h, 1, &View::default(), &still);
+                    assert!(!r.stopped && r.stats.traced);
+                }
+                assert_eq!(r.stats.samples, 3);
+                images.push(r.frame.as_ref().unwrap().rgba());
+            }
+            assert!(images[0] == images[1], "{device:?}: a pass in chunks differs from a whole one");
+        }
+    }
+
+    /// A newer view waiting ends a pass early: nothing is shown of it, and
+    /// the next pass starts the image anew. Which passes give way: one that
+    /// adds samples, to any view that starts the image anew; a still view's
+    /// first, only to a view in motion; a moving view's first, never.
+    #[test]
+    fn a_pass_gives_way_to_a_newer_view() {
+        let (sc, cam) = small_scene();
+        let still = Waves::default();
+        let s = Settings { device: Device::Cpu, ..Settings::default() };
+        let mut r = Renderer::new();
+        let flag: Arc<AtomicU8> = Default::default();
+        r.stop = Some(flag.clone());
+        let mut pass = |r: &mut Renderer, live: bool, level: u8| {
+            flag.store(level, Ordering::Relaxed);
+            r.view_kind(live, 96, 64);
+            r.render(&sc, &cam, &s, 96, 64, 1, &View::default(), &still);
+            flag.store(0, Ordering::Relaxed);
+            (r.stopped, r.stats.samples)
+        };
+        // a still view's first pass: on for a still view waiting, off for a moving one
+        assert_eq!(pass(&mut r, false, STOP_SAMPLES), (false, 1));
+        // its second: given up for either, and the image starts anew
+        let (stopped, _) = pass(&mut r, false, STOP_SAMPLES);
+        assert!(stopped, "a pass that adds samples gives way");
+        assert_eq!(pass(&mut r, false, 0), (false, 1), "then the image starts anew");
+        r.key = None;
+        let (stopped, _) = pass(&mut r, false, STOP_STILL);
+        assert!(stopped, "a still view's first pass gives way to a moving view");
+        // a moving view's first pass: never
+        assert_eq!(pass(&mut r, true, STOP_STILL), (false, 1), "a moving view's first pass is drawn whatever waits");
+    }
+
+    /// A view moves at fewer pixels than it stands at: each kind keeps its
+    /// frame, so the still view's samples are there when it comes back
+    /// unchanged, and the moving view's frame changes size in place.
+    #[test]
+    fn a_still_view_keeps_its_samples_while_the_view_moves() {
+        let (sc, cam) = small_scene();
+        let still = Waves::default();
+        let s = Settings { device: Device::Cpu, ..Settings::default() };
+        let mut r = Renderer::new();
+        let mut pass = |r: &mut Renderer, live: bool, w: usize, h: usize| {
+            r.view_kind(live, w, h);
+            r.render(&sc, &cam, &s, w, h, 1, &View::default(), &still);
+            let f = r.frame.as_ref().unwrap();
+            ((f.w, f.h), r.stats.samples)
+        };
+        assert_eq!(pass(&mut r, false, 192, 128), ((192, 128), 1));
+        assert_eq!(pass(&mut r, false, 192, 128), ((192, 128), 2));
+        // moving, at two sizes (the second in the first's memory)
+        assert_eq!(pass(&mut r, true, 96, 64), ((96, 64), 1));
+        assert_eq!(pass(&mut r, true, 72, 48), ((72, 48), 1));
+        assert_eq!(pass(&mut r, true, 96, 64), ((96, 64), 1));
+        // standing again, the view as it was: its third sample
+        assert_eq!(pass(&mut r, false, 192, 128), ((192, 128), 3));
+        // a moving view the size of the still one uses its frame
+        assert_eq!(pass(&mut r, true, 192, 128), ((192, 128), 4));
+        assert!(r.other.0.is_some(), "the moving view's frame is kept");
+        // what a resized frame draws is what a new one of that size does
+        let resized = {
+            pass(&mut r, true, 96, 64);
+            pass(&mut r, true, 80, 56);
+            r.frame.as_ref().unwrap().rgba()
+        };
+        let mut fresh = Renderer::new();
+        fresh.render(&sc, &cam, &s, 80, 56, 1, &View::default(), &still);
+        assert!(resized == fresh.frame.as_ref().unwrap().rgba(), "a frame resized in place draws differently");
     }
 
     /// The GPU draws what the CPU does: small scenes of every kind of thing
