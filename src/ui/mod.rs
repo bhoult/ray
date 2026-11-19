@@ -4493,6 +4493,11 @@ impl App {
         if (self.active() || restless) && s.motion_direct && s.mode == Mode::PathTrace && self.shots.is_empty() {
             s.mode = Mode::Direct;
         }
+        // and with `motion_bounces` at most (deep glass is most of a moving
+        // frame's time): the same views, the same exceptions
+        if (self.active() || restless) && self.shots.is_empty() {
+            s.bounces = s.moving_bounces();
+        }
         // the view starts to move: the fraction of the resolution it moves
         // at, from what the still view's passes took
         let live = self.active();
@@ -4868,7 +4873,8 @@ impl eframe::App for App {
                 if !out.live {
                     // (a path-traced view moves in direct light: its still
                     // passes say nothing of a moving frame's time)
-                    if self.settings.motion_direct && self.settings.mode == Mode::PathTrace {
+                    let fewer_bounces = self.settings.moving_bounces() < self.settings.bounces;
+                    if (self.settings.motion_direct && self.settings.mode == Mode::PathTrace) || fewer_bounces {
                         self.motion.still_unlike(out.pass_ms / out.stats.spp.max(1) as f32);
                     } else {
                         self.motion.still(out.pass_ms / out.stats.spp.max(1) as f32);

@@ -161,6 +161,14 @@ impl App {
                     "While the view or the scene changes, a path-traced view is drawn with direct light only: a single path-traced sample a pixel is all speckle, direct light is clean and quicker. It is path traced again as soon as everything stops (Z holds a scene still that never does). Off: path traced while moving too. (Path-traced mode only.)",
                     &mut s.motion_direct,
                 );
+                style::slider(
+                    ui,
+                    "moving: bounces",
+                    "While the view or the scene changes, a ray is followed through this many reflections and refractions at most (0: as many as bounces above). Deep glass is most of a moving frame's time, and little of what the later bounces add shows while the view moves: with fewer, it moves at more pixels. All of them again as soon as everything stops.",
+                    &mut s.motion_bounces,
+                    0..=16,
+                    false,
+                );
             });
         });
 

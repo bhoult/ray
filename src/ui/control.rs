@@ -337,6 +337,8 @@ impl App {
             "render_size": self.render_size,
             // (what a moving view is drawn at now: fewer pixels, to hold its frame rate)
             "moving_size": self.motion_size_of(self.render_size),
+            // (and with how many bounces: `motion_bounces` at most)
+            "moving_bounces": self.settings.moving_bounces(),
             "device": self.settings.device.label(),
             "falling_objects": self.world.bodies.len(),
             "moving": self.world.bodies.iter().map(|b| json!({

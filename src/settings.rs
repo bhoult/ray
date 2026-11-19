@@ -171,6 +171,12 @@ pub struct Settings {
     /// with direct light: one path-traced sample a pixel is all speckle,
     /// direct light is clean (and cheaper). Path traced again when it stops
     pub motion_direct: bool,
+    /// while the view or the scene changes, a ray is followed through this
+    /// many reflections and refractions at most (0: as many as `bounces`):
+    /// deep glass is most of a moving frame's time (the bonsai's 8 bounces:
+    /// 19.6 ms where 4 take 12.9), and little of what it adds shows while
+    /// the view moves. All of `bounces` again when it stops
+    pub motion_bounces: u32,
     /// water waves move (the picture never settles while there is water)
     pub animate_water: bool,
     // ---- post: no accumulation restart
@@ -246,6 +252,7 @@ impl Default for Settings {
             motion_scale: 1.0,
             motion_fps: MotionRate::Display,
             motion_direct: true,
+            motion_bounces: 4,
             animate_water: false,
             exposure: 1.0,
             bloom: true,
@@ -269,6 +276,12 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The bounces of a frame drawn while the view or the scene changes:
+    /// `bounces`, `motion_bounces` at most (0: no limit).
+    pub fn moving_bounces(&self) -> u32 {
+        if self.motion_bounces > 0 { self.bounces.min(self.motion_bounces) } else { self.bounces }
+    }
+
     /// The settings that change the traced image (a change restarts
     /// accumulation; samples per frame do not: the samples go on where they
     /// were, however many a frame).
@@ -291,6 +304,7 @@ impl Settings {
             motion_scale: 1.0,
             motion_fps: MotionRate::Display,
             motion_direct: true,
+            motion_bounces: 4,
             device: Device::Both,
             ..*self
         }
@@ -334,6 +348,14 @@ mod tests {
     #[test]
     fn moving_in_direct_light_is_a_setting_of_motion() {
         assert!(Settings::default().motion_direct);
+        // (and a moving view's bounces: four at most unless the file says)
+        assert_eq!(Settings::default().motion_bounces, 4);
+        let deep = Settings::from_json(&serde_json::json!({ "bounces": 8 })).unwrap();
+        assert_eq!((deep.bounces, deep.moving_bounces()), (8, 4));
+        let all = Settings::from_json(&serde_json::json!({ "bounces": 8, "motion_bounces": 0 })).unwrap();
+        assert_eq!((all.moving_bounces(), serde_json::to_value(all).unwrap()["motion_bounces"].clone()), (8, serde_json::json!(0)));
+        assert_eq!(Settings::from_json(&serde_json::json!({ "bounces": 2 })).unwrap().moving_bounces(), 2, "fewer than the limit: as set");
+        assert_eq!(all.trace_key(), deep.trace_key(), "not a setting of the still image");
         assert!(Settings::from_json(&serde_json::json!({ "mode": "path_trace" })).unwrap().motion_direct);
         let off = Settings::from_json(&serde_json::json!({ "motion_direct": false })).unwrap();
         assert!(!off.motion_direct);

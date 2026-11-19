@@ -174,6 +174,11 @@ reqs = [
     ("viewer_status", {}),
     ("update_object", {"object": "flame", "set": {"gamma": 4.0}}),
     ("viewer_status", {}),
+    # (a moving frame's bounces: four at most, unless the setting says none)
+    ("set_render_settings", {"set": {"bounces": 8}}),
+    ("viewer_status", {}),
+    ("set_render_settings", {"set": {"motion_bounces": 0}}),
+    ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -422,6 +427,8 @@ check(113, "changed once more: a draft", not err(112) and drafts(113) == 1)
 check(114, "the preference turned off", not err(114) and (data(114) or {}).get("draft_flames") is False)
 check(115, "drafts over: the flame is drawn in full by itself", drafts(115) == 0)
 check(117, "and a change of it is in full at once", not err(116) and drafts(117) == 0)
+check(119, "with 8 bounces set, a moving frame is traced with 4", not err(118) and (data(118) or {}).get("bounces") == 8 and (data(119) or {}).get("moving_bounces") == 4)
+check(121, "and with all 8 when motion_bounces is 0", not err(120) and (data(120) or {}).get("motion_bounces") == 0 and (data(121) or {}).get("moving_bounces") == 8)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
