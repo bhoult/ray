@@ -526,6 +526,15 @@ pub struct Renderer {
     pub gpu: Option<Gpu>,
     /// the share of the bands the GPU gets, balanced so both finish together
     split: f32,
+    /// what a pixel took each device the last time both were timed
+    /// (milliseconds a sample; the CPU's with all its threads on one band;
+    /// 0: not timed), and for how many more passes the CPU sits out when
+    /// its one band would outlast the GPU's doing them all (`cpu_sits_out`),
+    /// and how long that rest was
+    gpu_px: f32,
+    cpu_px: f32,
+    cpu_out: u32,
+    cpu_out_for: u32,
     /// what each band cost the CPU the last time it traced it (cycles a
     /// sample; 0: it has not): the CPU takes the costliest of its bands
     /// first
@@ -550,6 +559,10 @@ impl Default for Renderer {
             prices: Vec::new(),
             gpu: None,
             split: 0.9,
+            gpu_px: 0.0,
+            cpu_px: 0.0,
+            cpu_out: 0,
+            cpu_out_for: 0,
             band_cost: Vec::new(),
         }
     }
@@ -644,6 +657,23 @@ fn more_for_gpu(left: usize, gpu: f32, cpu: f32) -> usize {
     // (a quarter of a millisecond to spare: not for nothing)
     if ends(k) + 0.25 < left as f32 * cpu { k } else { 0 }
 }
+
+/// Whether the CPU had better sit a pass out: its one band (a band is the
+/// least it takes, `band` pixel samples, at `cpu` milliseconds each with all
+/// its threads) would be done later than the GPU with every band of the
+/// pass (`all` pixel samples at `gpu` each, and a chunk's own cost), by a
+/// tenth or more. So it is in a scene the CPU traces far slower than the
+/// GPU, drawn small: NURBS in booleans, a moving view at 642 x 391, where
+/// the CPU's one band of 25 took 50 ms and the GPU's 24 took 20.
+fn cpu_sits_out(cpu: f32, gpu: f32, band: usize, all: usize) -> bool {
+    cpu > 0.0 && gpu > 0.0 && cpu * band as f32 > (gpu * all as f32 + CHUNK_MS) * 1.1
+}
+
+/// How many passes the CPU sits out before it is timed again (its pace
+/// may have changed with the view), and the most: twice as long each time
+/// it is found as slow again.
+const CPU_OUT: u32 = 120;
+const CPU_OUT_MOST: u32 = 1920;
 
 /// How many chunks the GPU's `bands` bands of a pass of `pixels` pixels go
 /// in, at `pixel_ms` milliseconds a pixel last time (0: not known yet, a
@@ -917,9 +947,17 @@ impl Renderer {
             // out (a chunk cannot be taken back, and one more costs
             // CHUNK_MS); the CPU takes the others one by one, and the GPU
             // more if it is done first
+            // (the CPU sits out the passes in which its one band would
+            // keep the GPU's others waiting; now and then it is timed again)
+            let band_samples = TILE * frame.pw * spp as usize;
+            let sits_out = self.cpu_out > 0 && cpu_sits_out(self.cpu_px, self.gpu_px, band_samples, frame.pw * frame.ph * spp as usize);
+            if sits_out {
+                self.cpu_out -= 1;
+            }
             let planned = match (gpu_ok, s.device) {
                 (false, _) | (_, Device::Cpu) => 0,
                 (true, Device::Gpu) => n_bands,
+                (true, Device::Both) if sits_out => n_bands,
                 // each keeps at least one band, so each keeps being measured
                 (true, Device::Both) => ((self.split * n_bands as f32).round() as usize).clamp(1, n_bands.saturating_sub(1).max(1)),
             };
@@ -1060,6 +1098,20 @@ impl Renderer {
                 let gap = (rest_ms - share_ms) / (rest_ms + share_ms);
                 let odds = self.split / (1.0 - self.split) * (0.6 * gap).exp();
                 self.split = (odds / (1.0 + odds)).clamp(0.001, 0.999);
+                // what a pixel took each of them: would the CPU's one band
+                // outlast the GPU's doing them all? Then it sits out the
+                // next passes (longer each time it is found so again)
+                self.gpu_px = share_ms / (planned * band_samples).max(1) as f32;
+                self.cpu_px = c_ms / (c_bands * band_samples).max(1) as f32;
+                if cpu_sits_out(self.cpu_px, self.gpu_px, band_samples, frame.pw * frame.ph * spp as usize) {
+                    self.cpu_out_for = (self.cpu_out_for * 2).clamp(CPU_OUT, CPU_OUT_MOST);
+                    self.cpu_out = self.cpu_out_for;
+                } else {
+                    (self.cpu_out, self.cpu_out_for) = (0, 0);
+                }
+            } else if s.device == Device::Both && planned == n_bands && g_bands == n_bands && share_ms > 0.0 {
+                // (the GPU alone: its pace kept up to date)
+                self.gpu_px = share_ms / (planned * band_samples).max(1) as f32;
             }
             gpu_ms = g_ms;
             gpu_share = g_bands as f32 / n_bands.max(1) as f32;
@@ -1500,6 +1552,28 @@ mod tests {
             { "type": "union", "smooth": 0.3, "position": [1, 0.4, 0], "children": [{ "type": "box", "size": [0.8, 0.8, 0.8] }, { "type": "sphere", "radius": 0.35, "position": [0.4, 0.3, 0] }] }
         ] }));
         (sc, Camera::new(Vec3::new(0.0, 1.5, 4.0), 0.0, -0.25, 55.0))
+    }
+
+    /// The CPU sits a pass out when its one band (the least it takes)
+    /// would be done later than the GPU with every band: so in a small
+    /// frame of a scene it traces far slower than the GPU; not in a large
+    /// frame of the same scene, nor at the usual few times slower.
+    #[test]
+    fn the_cpu_sits_out_where_it_would_keep_the_gpu_waiting() {
+        // (milliseconds a pixel, as timed in nurbs-booleans: the CPU's 22
+        // threads 1.9 us, the GPU 43 ns)
+        let (cpu, gpu) = (1.9e-3, 43e-6);
+        let frame = |w: usize, h: usize| (TILE * w, w * h);
+        let (band, all) = frame(642, 391);
+        assert!(cpu_sits_out(cpu, gpu, band, all), "a band of 20 ms against the GPU's 11 ms for all 25");
+        let (band, all) = frame(3214, 1958);
+        assert!(!cpu_sits_out(cpu, gpu, band, all), "the view whole: its band of 98 ms is a fifth of the GPU's 271");
+        // the usual: the CPU a few times slower a pixel
+        let (band, all) = frame(642, 391);
+        assert!(!cpu_sits_out(120e-6, 43e-6, band, all));
+        // (a tenth to spare, and nothing timed yet says nothing)
+        assert!(!cpu_sits_out(1.0, 1.0, 100, 95) && cpu_sits_out(1.0, 1.0, 100, 80));
+        assert!(!cpu_sits_out(0.0, gpu, band, all) && !cpu_sits_out(cpu, 0.0, band, all));
     }
 
     /// The bands' order: all of them once, any run of it spread over the
