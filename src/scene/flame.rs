@@ -246,9 +246,11 @@ impl FlameSpec {
     /// A quick draft of this flame: half the resolution and an eighth of
     /// the points (so as many a voxel), in the same box. It is drawn in a
     /// fifth of the time or less, and looks like the flame a little out of
-    /// focus: for while the flame is being changed.
+    /// focus: for while the flame is being changed. No fewer than half a
+    /// million points (or the flame's own), and no more than four: a draft
+    /// of the largest flame is still quick.
     pub fn draft(&self) -> FlameSpec {
-        FlameSpec { points: (self.points / 8.0).max(self.points.min(0.5)), resolution: (self.resolution / 2).max(16), ..self.clone() }
+        FlameSpec { points: (self.points / 8.0).clamp(self.points.min(0.5), 4.0), resolution: (self.resolution / 2).max(16), ..self.clone() }
     }
 }
 
@@ -967,6 +969,25 @@ mod tests {
             resolution: 48,
             gamma: 2.0,
         }
+    }
+
+    /// What a draft asks for: an eighth of the points between half a
+    /// million (or all the flame has) and four million, half the
+    /// resolution and no less than 16, and all else as the flame.
+    #[test]
+    fn a_draft_is_small() {
+        let flame = |points: f32, resolution: u32| FlameSpec { preset: "seahorse".into(), seed: 7, transforms: None, final_xform: None, symmetry: 1, palette: "fire".into(), colors: None, points, resolution, gamma: 2.0 };
+        let d = |points: f32, resolution: u32| {
+            let d = flame(points, resolution).draft();
+            (d.points, d.resolution)
+        };
+        assert_eq!(d(16.0, 160), (2.0, 80));
+        assert_eq!(d(2.0, 64), (0.5, 32));
+        assert_eq!(d(0.3, 24), (0.3, 16));
+        assert_eq!(d(400.0, 256), (4.0, 128));
+        let f = flame(16.0, 160);
+        let q = f.draft();
+        assert!(q.preset == f.preset && q.seed == f.seed && q.symmetry == f.symmetry && q.palette == f.palette && q.gamma == f.gamma);
     }
 
     /// Every preset draws, into a grid with something in it and empty borders;
