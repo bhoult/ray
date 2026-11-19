@@ -712,7 +712,10 @@ pub fn build(
     // are in it or have room in it. (None now and none held is the same
     // too: the GPU's one-word buffer stays, and its bind group with it)
     let maps_len: usize = terrains.iter().map(|tr| tr.h.len() + tr.nrm.len() + tr.ao.len()).sum();
-    let placed = if room > 0 && same(&terrains, held) { place_grids(&grids, held_grids, maps_len, room) } else { None };
+    // (the flames gone from a buffer that had room for them: it is made
+    // anew, the size of what is left; flames.json's is 86 MB)
+    let roomy = grids.is_empty() && room > maps_len.max(4);
+    let placed = if room > 0 && !roomy && same(&terrains, held) { place_grids(&grids, held_grids, maps_len, room) } else { None };
     let terrain_same = placed.is_some();
     let mut t: Vec<u32> = Vec::new();
     let mut len = 0usize;
@@ -1038,7 +1041,15 @@ mod tests {
         // another ground: anew too
         let other = build(&scene(serde_json::json!([{ "type": "terrain", "size": 40, "resolution": 32, "height": 2, "base": 0 }, flame(2.0, 2.0, 40)])), &large.terrains, &large.grids, large.terrain_room, None);
         assert!(!other.terrain_same && other.terrain.len() > 1);
-        // no flames and no ground, with none held: the one-word buffer stays
+        // the flames gone: the buffer anew, the ground alone and no room
+        // kept for flames; and then it stays
+        let ground_only = build(&scene(serde_json::json!([ground])), &large.terrains, &large.grids, large.terrain_room, None);
+        assert!(!ground_only.terrain_same && ground_only.terrain.len() == maps && ground_only.terrain_room == maps, "{} words, room {}", ground_only.terrain.len(), ground_only.terrain_room);
+        let again = build(&scene(serde_json::json!([ground, { "type": "box" }])), &ground_only.terrains, &ground_only.grids, ground_only.terrain_room, None);
+        assert!(again.terrain_same && again.grid_writes.is_empty());
+        // nothing left at all: the one-word buffer, which then stays
+        let nothing = build(&scene(serde_json::json!([{ "type": "box" }])), &again.terrains, &again.grids, maps, None);
+        assert!(!nothing.terrain_same && nothing.terrain.len() == 1);
         let plain = build(&scene(serde_json::json!([{ "type": "box" }])), &[], &[], 4, None);
         assert!(plain.terrain_same && plain.grids.is_empty());
     }
