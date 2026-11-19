@@ -841,6 +841,30 @@ impl Scene {
             }
         }
 
+        // the NURBS surfaces not built yet: all at once, on every core.
+        // One after another, as the objects are compiled below, they were
+        // nearly all of the time a scene of many took to open (bonsai's
+        // 348: 209 of 211 ms). Each is the same surface either way; one
+        // that fails to build is left for the loop to say why
+        {
+            use rayon::prelude::*;
+            let mut seen = std::collections::HashSet::new();
+            let fresh: Vec<(String, &ShapeDef)> = members
+                .iter()
+                .filter(|(_, _, node)| matches!(node.shape, ShapeDef::Nurbs { .. } | ShapeDef::Revolve { .. }))
+                .map(|(_, _, node)| (serde_json::to_string(&node.shape).unwrap_or_default(), &node.shape))
+                .filter(|(key, _)| !cache.surfaces.contains_key(key) && seen.insert(key.clone()))
+                .collect();
+            if fresh.len() > 1 {
+                let built: Vec<Option<nurbs::Nurbs>> = fresh.par_iter().map(|(_, shape)| nurbs::Nurbs::from_shape(shape).ok().flatten()).collect();
+                for ((key, _), surf) in fresh.into_iter().zip(built) {
+                    if let Some(surf) = surf {
+                        cache.surfaces.insert(key, Arc::new(surf));
+                    }
+                }
+            }
+        }
+
         let mut objects = Vec::new();
         let mut volumes = Vec::new();
         let mut stats = Stats::default();
@@ -1496,6 +1520,38 @@ mod tests {
         assert!(Arc::ptr_eq(&leaf(&a), &leaf(&b)), "the leaf's surface was built again");
         assert!(leaf(&b).grid.get().is_some(), "its grid is built with it");
         assert!(Arc::ptr_eq(&alone(&a), &alone(&b)), "the surface alone was built again");
+    }
+
+    /// The NURBS surfaces a scene needs are built before its objects are
+    /// compiled (on every core): each definition once however many objects
+    /// have it, one that does not build said as before with the rest
+    /// compiled, and nothing built again by the next compile.
+    #[test]
+    fn nurbs_surfaces_are_built_once_each() {
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let ball = |r: f64, at: f64| serde_json::json!({ "type": "revolve", "position": [at, 0, 0], "profile": [[0, -r], [r, -r, h], [r, 0], [r, r, h], [0, r]], "degree": 2, "knots": [0, 0, 0, 0.5, 0.5, 1, 1, 1] });
+        let v = serde_json::json!({ "objects": [
+            ball(0.5, 0.0), ball(0.6, 2.0), ball(0.7, 4.0),
+            // (the first again, somewhere else: the same surface)
+            ball(0.5, 6.0),
+            // (too few knots for its points: no surface)
+            { "type": "revolve", "name": "bad", "profile": [[0, -1], [1, 0], [0, 1]], "degree": 2, "knots": [0, 1] },
+            { "type": "sphere", "position": [8, 0, 0] }
+        ]});
+        let mut cache = TerrainCache::default();
+        let s = Scene::from_value(&v, &mut cache).unwrap();
+        assert_eq!(cache.surfaces.len(), 3, "three definitions, one of them twice");
+        assert_eq!(s.objects.len(), 5, "the bad one left out: {:?}", s.problems);
+        assert!(s.problems.iter().any(|p| p.contains("bad")), "{:?}", s.problems);
+        let surf = |i: usize| match &s.objects[i].shape {
+            Shape::Nurbs { surf, .. } => surf.clone(),
+            other => panic!("object {i} is no surface: {}", std::mem::discriminant(other) == std::mem::discriminant(&s.objects[4].shape)),
+        };
+        assert!(Arc::ptr_eq(&surf(0), &surf(3)) && !Arc::ptr_eq(&surf(0), &surf(1)));
+        // the next compile: the same surfaces, none built again
+        let again = Scene::from_value(&v, &mut cache).unwrap();
+        assert!(matches!(&again.objects[1].shape, Shape::Nurbs { surf: b, .. } if Arc::ptr_eq(b, &surf(1))));
+        assert_eq!(cache.surfaces.len(), 3);
     }
 
     /// A scene's saved views: each a name (its number without one) and a
