@@ -1791,8 +1791,11 @@ impl App {
     /// by its number). It goes into the document, as any edit. Its number.
     pub(super) fn save_view(&mut self, slot: usize, name: Option<&str>) -> usize {
         let c = self.cam;
+        // (the way it looks in the world's terms: a walker on a floor of
+        // its own looks in that floor's)
+        let (yaw, pitch) = self.level_look();
         let at = slot.min(self.scene.views.len());
-        let mut view = serde_json::json!({ "position": c.exact(), "yaw": c.yaw.to_degrees() as f64, "pitch": c.pitch.to_degrees() as f64, "fov": c.fov as f64 });
+        let mut view = serde_json::json!({ "position": c.exact(), "yaw": yaw.to_degrees() as f64, "pitch": pitch.to_degrees() as f64, "fov": c.fov as f64 });
         self.doc.checkpoint(true);
         let views = self.doc.array_mut("views");
         let name = name.map(str::to_string).or_else(|| views.get(at).and_then(|v| v.get("name")).and_then(|n| n.as_str()).map(str::to_string));
@@ -1813,24 +1816,28 @@ impl App {
 
     /// Goes to the scene's saved view `slot` (from 0): gliding there, the
     /// short way round (at once while the scene is held still: glides are
-    /// on its clock).
+    /// on its clock). In game mode the walker turns the way the view looks
+    /// and stays where it stands, as with any glide.
     pub(super) fn go_to_view(&mut self, slot: usize) -> bool {
         let Some(v) = self.scene.views.get(slot).cloned() else {
             self.say(format!("no view {} saved (Ctrl+Shift+{} saves this one as it)", slot + 1, slot + 1));
             return false;
         };
+        let walking = self.game.is_some();
         self.stop_dolly();
         self.level_view();
         self.glides.clear();
         if self.paused.is_some() || self.steady.is_some() {
-            self.cam.set_exact(v.position);
+            if !walking {
+                self.cam.set_exact(v.position);
+            }
             (self.cam.yaw, self.cam.pitch, self.cam.fov) = (v.yaw, v.pitch, v.fov);
         } else {
             let (pi, tau) = (std::f32::consts::PI, std::f32::consts::TAU);
             let yaw = self.cam.yaw + (v.yaw - self.cam.yaw + pi).rem_euclid(tau) - pi;
             self.glides.push_back(Glide {
                 from_pos: self.cam.exact(),
-                to_pos: Some(v.position),
+                to_pos: (!walking).then_some(v.position),
                 from: [self.cam.yaw, self.cam.pitch, self.cam.fov],
                 to: [yaw, v.pitch, v.fov],
                 t0: self.now(),
@@ -1838,7 +1845,7 @@ impl App {
                 linear: false,
             });
         }
-        self.say(format!("view {}: {}", slot + 1, v.name));
+        self.say(if walking { format!("view {}: {} (the walker looks its way; Tab leaves game mode to go there)", slot + 1, v.name) } else { format!("view {}: {}", slot + 1, v.name) });
         true
     }
 
@@ -1904,9 +1911,16 @@ impl App {
     /// The camera upright again (out of a walker's frame), looking the way it
     /// did.
     fn level_view(&mut self) {
-        if let Some(m) = self.cam.frame.take() {
-            let to_f64 = |m: Mat3| m.m.map(|r| r.to_array().map(f64::from));
-            (self.cam.yaw, self.cam.pitch) = game::carry_look(Some(to_f64(m)), None, (self.cam.yaw, self.cam.pitch));
+        (self.cam.yaw, self.cam.pitch) = self.level_look();
+        self.cam.frame = None;
+    }
+
+    /// The camera's yaw and pitch in the world's terms (a walker on a floor
+    /// of its own looks in that floor's).
+    fn level_look(&self) -> (f32, f32) {
+        match self.cam.frame {
+            Some(m) => game::carry_look(Some(m.m.map(|r| r.to_array().map(f64::from))), None, (self.cam.yaw, self.cam.pitch)),
+            None => (self.cam.yaw, self.cam.pitch),
         }
     }
 

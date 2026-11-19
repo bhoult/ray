@@ -103,6 +103,16 @@ prefs "$tmp/views"
 run views saves/glass.json 110 RAY_TEST_CONFIG="$tmp/views" RAY_TEST_VIEWS=1
 if grep -q "at frame 100 the camera is 0.0000 m and 0.00 degrees from view 1 of 1" "$tmp/views.log" && grep "at frame 40 " "$tmp/views.log" | grep -qv "is 0.0000 m"; then pass "a saved view: the camera glides back to it"; else fail "a saved view: $(grep 'test: views' "$tmp/views.log" | cut -c1-110 | tr '\n' ' ')"; fi
 
+# and in game mode: the walker turns the way the view looks, and stays where
+# it has walked to (it is not carried off to the view's place)
+prefs "$tmp/walkview"
+run walkview "$tmp/crate.json" 110 RAY_TEST_CONFIG="$tmp/walkview" RAY_TEST_GAME=1 RAY_TEST_VIEWS=1 RAY_TEST_HOLD=w:21-29 RAY_TEST_TIMEOUT=120
+at=$(grep "at frame 100 " "$tmp/walkview.log" | grep -o "is [0-9.]* m and [0-9.]* degrees" | head -1)
+if python3 -c "
+import sys
+m, d = float(sys.argv[2]), float(sys.argv[5])
+sys.exit(0 if m > 0.3 and d < 0.05 else 1)" $at 2> /dev/null; then pass "a saved view in game mode: the walker looks its way and stays ($at from it)"; else fail "a saved view in game mode: ${at:-nothing logged}"; fi
+
 # orbit: the view turned 70 degrees about the point in its middle keeps
 # that point in the middle
 prefs "$tmp/orbit"
