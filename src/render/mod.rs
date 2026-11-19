@@ -963,6 +963,13 @@ impl Renderer {
             let cpu_done = AtomicUsize::new(0);
             let pw = frame.pw;
             let gpu = self.gpu.as_mut().filter(|_| planned > 0);
+            // the GPU's first chunk, taken here: its thread starts a moment
+            // after the CPU's, which would have helped themselves to its
+            // share meanwhile (all of a small frame's bands)
+            let mut first = if gpu.is_some() { pool.front(planned.min(chunk)).to_vec() } else { Vec::new() };
+            // (down the picture: the GPU took a fifth longer over the same
+            // bands in the order they are dealt)
+            first.sort_unstable();
             let (st, cy, c_ms, sent) = std::thread::scope(|sc| {
                 let (ctx, pool, cpu_done, band_cycles, stopping) = (&ctx, &pool, &cpu_done, &band_cycles, &stopping);
                 let gpu_side = gpu.map(|g| {
@@ -970,26 +977,20 @@ impl Renderer {
                         let t = Instant::now();
                         let mut sent: Vec<(gpu::Pending, Vec<u32>)> = Vec::new();
                         let (mut done, mut share_ms) = (0usize, 0.0f32);
-                        let mut k = planned.min(chunk);
-                        while k > 0 && !stopping() {
-                            // (down the picture: the GPU took a fifth longer
-                            // over the same bands in the order they are dealt)
-                            let mut bands = pool.front(k).to_vec();
-                            bands.sort_unstable();
-                            if bands.is_empty() {
-                                break;
-                            }
+                        let mut bands = first;
+                        while !bands.is_empty() {
                             let params = gpu_params(ctx, &g.layout_info, &g.tables, base, spp, pw, bands.len() * TILE, sent.is_empty());
-                            let Some(p) = g.dispatch(&params, &bands, sent.len()) else {
-                                // (not traced: the CPU's, then)
+                            let p = if stopping() { None } else { g.dispatch(&params, &bands, sent.len()) };
+                            let Some(p) = p else {
+                                // (not traced: the CPU's, then, unless the pass is given up)
                                 pool.put_back(bands.len());
                                 break;
                             };
                             g.wait(&p);
                             done += bands.len();
-                            sent.push((p, bands));
+                            sent.push((p, std::mem::take(&mut bands)));
                             let ms = t.elapsed().as_secs_f32() * 1000.0;
-                            k = if done < planned {
+                            let k = if done < planned {
                                 (planned - done).min(chunk)
                             } else {
                                 if share_ms == 0.0 {
@@ -1001,6 +1002,8 @@ impl Renderer {
                                 let cpu = if cpu_too { ms / (cpu_done.load(Ordering::Relaxed) as f32 - 0.5).max(0.5) } else { f32::INFINITY };
                                 more_for_gpu(pool.left(), ms / done as f32, cpu).min(chunk)
                             };
+                            bands = pool.front(k).to_vec();
+                            bands.sort_unstable();
                         }
                         let ms = t.elapsed().as_secs_f32() * 1000.0;
                         // (the CPU took some of its share: what all of it would have taken)

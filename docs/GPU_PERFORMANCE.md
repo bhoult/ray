@@ -140,7 +140,9 @@ Now (`Pool` in `src/render/mod.rs`):
 | landscape | 7.1 | 7.2 |
 | island | 12.1 | 12.3 |
 
-Medians of four runs of 32 frames each, the two builds interleaved; the machine was busy with other work throughout (other programs on the CPU, the desktop's compositor on the GPU), which is also why either device's time for the same rows varies by a third from pass to pass. The CPU alone: showcase 136 → 112 ms, island, landscape and glass within 2%. A video's frames at 16 samples: showcase 0.81 → 0.57 s, fractals 1.35 → 1.30, bonsai 2.19 → 2.09, glass the same. A moving view at 3800 x 2000 holds the same rate at the same resolution as before.
+Medians of four runs of 32 frames each, the two builds interleaved; the machine was busy with other work throughout (other programs on the CPU, the desktop's compositor on the GPU), which is also why either device's time for the same rows varies by a third from pass to pass. The CPU alone: showcase 136 → 112 ms, island, landscape and glass within 2%. A video's frames at 16 samples: showcase 0.81 → 0.57 s, fractals 1.35 → 1.30, bonsai 2.19 → 2.09, glass the same. A moving view at 3800 x 2000 holds the same rate at the same resolution as before. At 3840 x 2160: showcase 131.9 → 94.9 ms, fractals and island the same, glass 175 → 179; and with the GPU's part in chunks (a still view's pass while someone is at the controls), showcase 140.8 → 106.2 ms at that size and 37.6 → 23.3 at 1920 x 1080, fractals and island within 2%.
+
+The GPU's first chunk is taken from the pool before its thread starts: the thread starts a moment after the CPU's, which would otherwise help themselves to its share meanwhile (all of a small frame's bands).
 
 What is left: the band is the unit, and for the CPU one band can be 6% of a pass (island), so the two cannot end closer together than that; and nothing says which bands the GPU is slow at, since its time comes back as one number a chunk.
 
