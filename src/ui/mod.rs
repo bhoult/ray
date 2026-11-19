@@ -1665,7 +1665,9 @@ impl App {
         if let Some(st) = &self.steady {
             return (st.size[0], st.size[1]);
         }
-        if self.moving() { self.motion_size_of(self.render_size) } else { self.render_size }
+        // (a screenshot asked for over the control socket is of the view
+        // whole, moving or not: the picture is what the asker goes by)
+        if self.moving() && self.shots.is_empty() { self.motion_size_of(self.render_size) } else { self.render_size }
     }
 
     /// The camera set up as the render sees it (its pixels: the fractals'
@@ -3407,7 +3409,9 @@ impl App {
             if job.live && anew {
                 let (now, tick) = (Instant::now(), self.tick());
                 let due = self.last_post + tick;
-                if now + std::time::Duration::from_micros(500) < due {
+                // (not while a screenshot waits: it is of the job posted in
+                // the frame that asked for it, with what was asked before it)
+                if now + std::time::Duration::from_micros(500) < due && self.shots.is_empty() {
                     ctx.request_repaint_after(due - now);
                     return;
                 }

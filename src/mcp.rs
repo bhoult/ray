@@ -100,7 +100,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_render_settings",
-            "Change the viewer's render settings (the right panel): mode (direct, path_trace, normals, albedo, depth, steps, cost), bounces, spp, device (both, gpu, cpu), scale (resolution), shadows, ao, fog, fog_strength (times the environment's fog density), bloom, bloom_strength, bloom_threshold, exposure, headlight, animate_water, haze_strength (times the environment's haze density, 0 none), haze_detail (points lit along each ray a sample, 1 to 16), haze_contrast (1 as lit; more: sharper beams, darker shadowed haze)... get_scene shows them all.",
+            "Change the viewer's render settings (the right panel): mode (direct, path_trace, normals, albedo, depth, steps, cost), bounces, spp, device (both, gpu, cpu), scale (resolution), shadows, ao, fog, fog_strength (times the environment's fog density), bloom, bloom_strength, bloom_threshold, exposure, headlight, motion_fps (the frames a second a moving view holds by drawing fewer pixels: \"display\", a number, or \"off\"), animate_water, haze_strength (times the environment's haze density, 0 none), haze_detail (points lit along each ray a sample, 1 to 16), haze_contrast (1 as lit; more: sharper beams, darker shadowed haze)... get_scene shows them all.",
             json!({"type": "object", "properties": {"set": set("the settings")}, "required": ["set"]}),
             "settings",
         ),
@@ -124,7 +124,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "screenshot",
-            "The viewer's current image (the 3D view, without the panels) as a PNG. Waits until the image shows the latest changes and has gathered `samples` samples (or `timeout` seconds pass).",
+            "The viewer's current image (the 3D view, without the panels) as a PNG. Waits until the image shows the latest changes and has gathered `samples` samples (or `timeout` seconds pass). While something moves (objects falling, water) it is the picture as it is then, one sample, the view drawn whole for it (a moving view is otherwise drawn at fewer pixels).",
             json!({"type": "object", "properties": {"width": {"type": "integer", "description": "Scaled down to this width (default 800)."}, "samples": {"type": "integer", "description": "Wait for this many samples per pixel (default 16)."}, "timeout": {"type": "number", "description": "Seconds to wait at most (default 15)."}}}),
             "screenshot",
         ),
@@ -250,9 +250,11 @@ fn call(name: &str, args: Value) -> Value {
         Ok(v) if cmd == "screenshot" => {
             let data = v.get("png_base64").and_then(Value::as_str).unwrap_or("").to_string();
             let note = format!(
-                "{}x{}, {} samples per pixel{}",
+                "{}x{} (the view drawn at {}x{}), {} samples per pixel{}",
                 v["width"],
                 v["height"],
+                v["rendered"][0],
+                v["rendered"][1],
                 v["samples"],
                 if v["settled"] == json!(true) { "" } else { " (taken at the timeout: the image may not show the latest changes yet)" }
             );

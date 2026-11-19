@@ -7,8 +7,9 @@
 # commands by name, the quick save, a screenshot, screenshots reopened as their moment, saving (and failing to), get_out,
 # game mode walking on held keys, a steady recording (its frames as many
 # as the scene's clock moved on: 30 a second, at the preferences' size), and
-# render_video (a size of its own, ending by itself after its seconds), and
-# raycast's precision from far off.
+# render_video (a size of its own, ending by itself after its seconds),
+# raycast's precision from far off, and a screenshot while things fall (of
+# the view whole, though a moving view is drawn at fewer pixels).
 # Exit 1 when an answer is wrong.
 #   tools/mcp-check.sh
 set -euo pipefail
@@ -97,6 +98,16 @@ reqs = [
     ("run_command", {"name": "get_out"}),
     ("get_scene", {}),
     ("run_command", {"name": "get_out"}),
+    # (a screenshot while things fall: the view drawn whole for it, though a
+    # moving view is drawn at fewer pixels, here far fewer: a frame rate no
+    # frame of this size holds)
+    ("open_scene", {"path": f"{t}/first.json"}),
+    ("set_render_settings", {"set": {"motion_fps": 240}}),
+    ("drop_all", {}),
+    ("screenshot", {"width": 128, "samples": 4, "timeout": 5}),
+    ("viewer_status", {}),
+    ("screenshot", {"width": 128, "samples": 4, "timeout": 5}),
+    ("set_render_settings", {"set": {"motion_fps": "display"}}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -267,6 +278,16 @@ p62 = ((data(62) or {}).get("camera") or {}).get("position") or [0, 40, 0]
 check(60, "the camera inside the bulb (a ray from it hits at once)", (data(58) or {}).get("game") is None and r60.get("hit") and r60.get("distance", 1) < 1e-3)
 check(61, f"get_out: the camera out of the bulb, {math.dist(p62, [0, 40, 0]):.3f} m ({s61.get('said')})", s61.get("said", "").startswith("got out: the camera moved") and 0.3 < math.dist(p62, [0, 40, 0]) < 3)
 check(63, "get_out again: room already", "room around it already" in (data(63) or {}).get("said", ""))
+import re
+s68 = data(68) or {}
+whole, moving = s68.get("render_size") or [0, 0], s68.get("moving_size") or [0, 0]
+check(65, "set_render_settings takes a frame rate for the moving view", not err(65) and (data(65) or {}).get("motion_fps") == 240)
+check(68, f"things fall ({s68.get('falling_objects')}), and the moving view is drawn at fewer pixels ({moving[0]} x {moving[1]} of {whole[0]} x {whole[1]})", (s68.get("falling_objects") or 0) > 0 and 0 < moving[0] * moving[1] < whole[0] * whole[1] * 0.8)
+for i in (67, 69):
+    m = re.search(r"drawn at (\d+)x(\d+)", text(i))
+    drawn = [int(m.group(1)), int(m.group(2))] if m else None
+    check(i, f"a screenshot while things fall is of the view whole ({text(i)})", not err(i) and drawn == whole and whole[0] > 0)
+check(70, "set_render_settings takes \"display\" back", not err(70) and (data(70) or {}).get("motion_fps") == "display")
 if fails:
     print(f"mcp-check: {len(fails)} failed (the viewer's log: {t}/viewer.log)")
     sys.exit(1)

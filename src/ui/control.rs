@@ -95,6 +95,8 @@ impl App {
                         "png_base64": base64(&png),
                         "width": w,
                         "height": h,
+                        // (the pixels the view was drawn at, before scaling)
+                        "rendered": img.size,
                         "samples": self.stats.samples,
                         "settled": current && settled,
                     })
@@ -267,6 +269,8 @@ impl App {
             "error": self.error,
             "samples": self.stats.samples,
             "render_size": self.render_size,
+            // (what a moving view is drawn at now: fewer pixels, to hold its frame rate)
+            "moving_size": self.motion_size_of(self.render_size),
             "device": self.settings.device.label(),
             "falling_objects": self.world.bodies.len(),
             "moving": self.world.bodies.iter().map(|b| json!({
