@@ -10,8 +10,21 @@
 
 /// The smallest fraction of the resolution, each way (a 25th of the pixels):
 /// below it the picture is too coarse to steer by, and the frame rate falls
-/// instead.
+/// instead. In a large view a fifth is still many pixels (642 x 391 of a
+/// 4K view), more than it takes to steer by, and a scene far too slow for
+/// them was left at a few frames a second (nurbs-booleans: 250 ms a frame,
+/// four a second). There, where frames at a fifth would take over twice
+/// the time allowed (under half the frame rate), the fraction goes on down
+/// to the one that makes MIN_PIXELS, a tenth each way at the least (321 x
+/// 196 of a 4K view). A scene that nearly holds the rate at a fifth stays
+/// at a fifth: tried, going lower took a third of the bonsai's pixels for
+/// no more pictures a second.
 pub const MIN_SCALE: f32 = 0.2;
+pub const MIN_SCALE_LARGE: f32 = 0.1;
+pub const MIN_PIXELS: f32 = 48_000.0;
+/// (frames take twice the time at a fifth when they fit it at this share
+/// of a fifth)
+const HALF_RATE: f32 = 0.67;
 
 /// One step of the fraction: the eighth root of two (eight steps halve it).
 const STEP: f32 = 1.090_507_7;
@@ -101,24 +114,33 @@ pub struct Motion {
     /// is the one that makes FIRST_PIXELS of the view (`first_fits`), and
     /// the first frame timed at it says where to go on
     first: bool,
+    /// the smallest fraction for the view there is (MIN_SCALE; less in a
+    /// large one: MIN_PIXELS)
+    floor: f32,
 }
 
 impl Default for Motion {
     fn default() -> Motion {
-        Motion { scale: 1.0, ms: 0.0, n: 0, fresh: false, still_ms: 0.0, timed: false, ceiling: f32::INFINITY, hold: 0, held: 0, retry: false, good: 0.0, up_for: u32::MAX, first: false }
+        Motion { scale: 1.0, ms: 0.0, n: 0, fresh: false, still_ms: 0.0, timed: false, ceiling: f32::INFINITY, hold: 0, held: 0, retry: false, good: 0.0, up_for: u32::MAX, first: false, floor: MIN_SCALE }
     }
 }
 
-/// The largest step of the fraction at or under `scale`, within `MIN_SCALE`
-/// and `most`.
-fn step_under(scale: f32, most: f32) -> f32 {
-    let most = most.clamp(MIN_SCALE, 1.0);
+/// The largest step of the fraction at or under `scale`, within `floor`
+/// (the smallest there is for the view: `Motion::floor`) and `most`.
+fn step_floor(scale: f32, floor: f32, most: f32) -> f32 {
+    let most = most.clamp(floor, 1.0);
     if scale >= most {
         return most;
     }
     // (steps count down from the whole resolution)
     let k = (-(scale.max(1e-3)).ln() / STEP.ln()).ceil();
-    STEP.powf(-k).clamp(MIN_SCALE, most)
+    STEP.powf(-k).clamp(floor, most)
+}
+
+/// `step_floor` in a small view.
+#[cfg(test)]
+fn step_under(scale: f32, most: f32) -> f32 {
+    step_floor(scale, MIN_SCALE, most)
 }
 
 impl Motion {
@@ -145,7 +167,7 @@ impl Motion {
         }
         self.first = false;
         self.timed = true;
-        self.set(step_under((budget * 0.9 * pixels / ms).sqrt(), most));
+        self.set(self.fit((budget * 0.9 * pixels / ms).sqrt(), most));
     }
 
     /// While nothing is known of the scene's frames: the fraction for a
@@ -153,9 +175,29 @@ impl Motion {
     /// (FIRST at the least, `most` at the most). Asked before every frame,
     /// as the view's size settles; nothing once a frame has been timed.
     pub fn first_fits(&mut self, pixels: usize, most: f32) {
+        // (and the smallest fraction there is for a view of this size)
+        self.floor = (MIN_PIXELS / pixels.max(1) as f32).sqrt().clamp(MIN_SCALE_LARGE, MIN_SCALE);
         if self.first {
             let k = (FIRST_PIXELS / pixels.max(1) as f32).sqrt();
-            self.scale = step_under(if k >= 0.9 { 1.0 } else { k.max(FIRST) }, most);
+            self.scale = step_floor(if k >= 0.9 { 1.0 } else { k.max(FIRST) }, self.floor, most);
+        }
+    }
+
+    /// The smallest fraction a moving view of the size last asked about
+    /// (`first_fits`) is drawn at.
+    pub fn floor(&self) -> f32 {
+        self.floor
+    }
+
+    /// The step for frames that would fit their time at the fraction `k`:
+    /// the largest at or under it, down to a fifth; under a fifth only
+    /// where a fifth would run at under half the rate (MIN_SCALE), then
+    /// down to the view's floor.
+    fn fit(&self, k: f32, most: f32) -> f32 {
+        if k >= MIN_SCALE * HALF_RATE || self.floor >= MIN_SCALE {
+            step_floor(k, MIN_SCALE, most)
+        } else {
+            step_floor(k, self.floor, most)
         }
     }
 
@@ -180,7 +222,7 @@ impl Motion {
         }
         self.ms = if self.n == 0 { ms } else { self.ms + (ms - self.ms) * 0.35 };
         self.n += 1;
-        let most = most.clamp(MIN_SCALE, 1.0);
+        let most = most.clamp(self.floor, 1.0);
         // in time for a while where frames ran late before: they no longer do
         if self.scale >= self.ceiling * 0.999 && self.n >= 2 * UP_AFTER && self.ms <= budget * LATE && ms <= budget * 1.6 {
             (self.ceiling, self.held, self.retry) = (f32::INFINITY, 0, false);
@@ -190,7 +232,7 @@ impl Motion {
         // fraction for a while
         let late = if ms > budget * 1.6 { ms } else { self.ms };
         if late > budget * LATE {
-            let mut to = step_under(self.scale * (budget * 0.92 / late).sqrt(), most);
+            let mut to = self.fit(self.scale * (budget * 0.92 / late).sqrt(), most);
             // (just come up from a fraction that was in time: back to that
             // one, not lower)
             if self.up_for <= 2 * UP_AFTER && self.good < self.scale {
@@ -213,11 +255,11 @@ impl Motion {
             // (short of where frames ran late while that holds; then up to
             // there and no further until frames are in time there)
             let below = match self.ceiling.is_finite() {
-                true if self.hold > 0 => step_under(self.ceiling * 0.999, most),
+                true if self.hold > 0 => step_floor(self.ceiling * 0.999, self.floor, most),
                 true => self.ceiling.min(most),
                 false => most,
             };
-            let to = step_under(self.scale * (budget * 0.9 / self.ms).sqrt(), most).min(below);
+            let to = self.fit(self.scale * (budget * 0.9 / self.ms).sqrt(), most).min(below);
             if to > self.scale {
                 self.retry = to >= self.ceiling * 0.999;
                 (self.good, self.up_for) = (self.scale, 0);
@@ -258,7 +300,7 @@ impl Motion {
         self.first = false;
         let expect = self.still_ms * self.scale * self.scale;
         if expect > budget * 1.3 || expect < budget * 0.5 {
-            let to = step_under((budget * 0.9 / self.still_ms).sqrt(), most);
+            let to = self.fit((budget * 0.9 / self.still_ms).sqrt(), most);
             if to != self.scale {
                 self.set(to);
             }
@@ -284,9 +326,9 @@ mod tests {
     fn a_little_over_is_late() {
         let budget = 16.0 * SHARE;
         let mut m = Motion::default();
-        let ms = run(&mut m, 40, 0.0, budget * 1.05, budget, 1.0);
+        run(&mut m, 40, 0.0, budget * 1.05, budget, 1.0);
         assert!(m.scale < 1.0 && m.scale > 0.9, "one step down: {}", m.scale);
-        assert!(*ms.last().unwrap() <= budget, "{ms:?}");
+        assert!(budget * 1.05 * m.scale * m.scale <= budget, "its frames are in time there");
         let at = m.scale;
         run(&mut m, 400, 0.0, budget * 1.05, budget, 1.0);
         assert_eq!(m.scale, at, "no room to spare there: it stays");
@@ -294,6 +336,52 @@ mod tests {
         let mut m = Motion::default();
         run(&mut m, 400, 0.0, budget * 0.97, budget, 1.0);
         assert_eq!(m.scale, 1.0);
+    }
+
+    /// The smallest fraction there is: a fifth each way in a small view,
+    /// less in a large one, where a fifth is still many pixels (the one
+    /// that makes 48,000, a tenth at the least). A scene too slow for any
+    /// of them goes down to it and no further.
+    #[test]
+    fn a_large_view_goes_lower() {
+        let budget = 16.0 * SHARE;
+        let floor = |pixels: usize| {
+            let mut m = Motion::default();
+            m.first_fits(pixels, 1.0);
+            m.floor()
+        };
+        assert_eq!(floor(914 * 658), MIN_SCALE);
+        assert_eq!(floor(1280 * 720), MIN_SCALE);
+        assert!((floor(1914 * 1258) - 0.1412).abs() < 1e-3, "{}", floor(1914 * 1258));
+        assert_eq!(floor(3214 * 1958), MIN_SCALE_LARGE);
+        // a scene of 4 s a frame whole: down to the floor of its view
+        for (pixels, least) in [(914 * 658, MIN_SCALE), (3214 * 1958, MIN_SCALE_LARGE)] {
+            let mut m = Motion::default();
+            m.first_fits(pixels, 1.0);
+            run(&mut m, 60, 0.0, 4000.0, budget, 1.0);
+            assert!((m.scale - least).abs() < 1e-6, "{} in a view of {pixels}", m.scale);
+        }
+        // one that nearly holds the rate at a fifth (frames 1.3 times the
+        // time allowed there) stays at a fifth in the large view too; one
+        // that takes 2.5 times goes under it, to where its frames fit
+        let at_fifth = |times: f32| {
+            let mut m = Motion::default();
+            m.first_fits(3214 * 1958, 1.0);
+            let whole = budget * times / (MIN_SCALE * MIN_SCALE);
+            run(&mut m, 200, 0.0, whole, budget, 1.0);
+            (m.scale, whole * m.scale * m.scale / budget)
+        };
+        let (k, _) = at_fifth(1.3);
+        assert!((k - MIN_SCALE).abs() < 1e-6, "{k}");
+        let (k, share) = at_fifth(2.5);
+        assert!(k < MIN_SCALE && k > MIN_SCALE_LARGE && share <= 1.0, "{k}: frames {share} of the time");
+        // one of 250 ms a frame at a fifth of a 4K view (6.2 s whole): a
+        // quarter of that at a tenth
+        let mut m = Motion::default();
+        m.first_fits(3214 * 1958, 1.0);
+        let whole = 250.0 / (MIN_SCALE * MIN_SCALE);
+        run(&mut m, 60, 0.0, whole, budget, 1.0);
+        assert!((whole * m.scale * m.scale - 62.5).abs() < 0.1, "{} ms a frame at {}", whole * m.scale * m.scale, m.scale);
     }
 
     /// The beat of a moving view's jobs: one a tick, on the beat while they
@@ -371,14 +459,15 @@ mod tests {
         let mut m = Motion::unknown();
         m.first_fits(uhd, 1.0);
         m.frame(700.0 * k * k, budget, 1.0);
-        assert_eq!(m.scale, MIN_SCALE);
+        assert!(m.scale < MIN_SCALE && m.scale >= MIN_SCALE_LARGE && 700.0 * m.scale * m.scale <= budget, "{}", m.scale);
         let mut m = Motion::unknown();
         m.first_fits(uhd, 1.0);
         m.frame(50.0 * k * k, budget, 1.0);
         let fits = m.scale;
         assert!(fits > k && fits < 1.0 && 50.0 * fits * fits <= budget, "{fits}");
+        // (and it stays there: its frames are in time)
         let after = run(&mut m, 40, 0.0, 50.0, budget, 1.0);
-        assert!(after.iter().skip(1).all(|ms| *ms <= budget * 1.1) && m.scale == fits, "{after:?} at {}", m.scale);
+        assert!(after.iter().all(|k| *k == fits), "{after:?}");
         // a still pass timed first (the scene opened and left alone, then
         // moved): the fraction comes from that, as for any view
         let mut m = Motion::unknown();

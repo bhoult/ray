@@ -2058,7 +2058,7 @@ impl App {
     /// (never more than the fixed one).
     fn motion_factor(&self) -> f32 {
         let most = self.settings.motion_scale.clamp(0.1, 1.0);
-        if self.motion_budget().is_some() { self.motion.scale.clamp(motion::MIN_SCALE.min(most), most) } else { most }
+        if self.motion_budget().is_some() { self.motion.scale.clamp(self.motion.floor().min(most), most) } else { most }
     }
 
     /// The size a moving view is drawn at, for a view of `w` x `h` pixels.

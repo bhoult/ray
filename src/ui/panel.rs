@@ -136,7 +136,7 @@ impl App {
                     MotionRate::Fps(n) => format!("{n}"),
                     MotionRate::Off => "off".to_string(),
                 };
-                let tip = "Frames a second to hold while moving: the view is drawn at as small a fraction of its resolution as that takes (down to a fifth each way), found from the frames' own times, and whole again when everything stops. The display's own rate shows every frame drawn; a lower one gives a sharper moving picture, a higher one only frames the display drops. Off: always the fixed fraction below.";
+                let tip = "Frames a second to hold while moving: the view is drawn at as small a fraction of its resolution as that takes (down to a fifth each way; in a large view down to a tenth, where a fifth would run at under half the rate), found from the frames' own times, and whole again when everything stops. The display's own rate shows every frame drawn; a lower one gives a sharper moving picture, a higher one only frames the display drops. Off: always the fixed fraction below.";
                 style::row(ui, "moving frame rate", tip, |ui| {
                     ui.add_enabled_ui(s.fast_motion, |ui| {
                         egui::ComboBox::from_id_salt("motion_fps")
