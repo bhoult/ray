@@ -1270,9 +1270,10 @@ impl App {
     /// fractal flame: drawn in full it takes a tenth of a second, at every
     /// step of a slider): while the pointer is at work on something, and no
     /// frame is rendered whole (a screenshot, a video: those are of the
-    /// scene in full, and `compile` draws it so before they begin).
+    /// scene in full, and `compile` draws it so before they begin). Not
+    /// with Preferences > Performance > draft flames while dragging off.
     pub(super) fn drafting(&self) -> bool {
-        self.pointer_at_work && self.steady.is_none() && self.shots.is_empty()
+        self.config.draft_flames && self.pointer_at_work && self.steady.is_none() && self.shots.is_empty()
     }
 
     /// How a scene is compiled now: with drafts while `drafting`, else in

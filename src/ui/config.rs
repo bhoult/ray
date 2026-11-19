@@ -62,6 +62,9 @@ pub struct Config {
     /// the share of the time a still view's passes may keep the GPU and the
     /// CPU busy (after each pass the renderer rests for the remainder)
     pub still_share: f32,
+    /// a fractal flame changed by a drag shows as a quick draft until the
+    /// drag is let go (off: drawn in full at every step)
+    pub draft_flames: bool,
     /// the scenes last opened or saved, the latest first (File > Open
     /// recent): their files, whole paths
     pub recent: Vec<String>,
@@ -94,6 +97,7 @@ impl Default for Config {
             keep_edits: true,
             cpu_share: 0.9,
             still_share: 0.9,
+            draft_flames: true,
             recent: Vec::new(),
         }
     }
@@ -301,6 +305,7 @@ impl App {
                 if style::slider(ui, "busy while still (%)", tip, &mut pct, 25.0..=100.0, false) {
                     c.still_share = (pct / 100.0).clamp(0.25, 1.0);
                 }
+                style::check(ui, "draft flames while dragging", "While a slider or a number of a fractal flame is dragged, the flame is drawn as a quick draft at every step (half its resolution, an eighth of its points: a fifth of the time, and a little out of focus), and in full when the drag is let go. Off: in full at every step, a tenth of a second or more each. Screenshots and videos are of the flame in full either way.", &mut c.draft_flames);
             });
         });
         ui.add_space(8.0);
