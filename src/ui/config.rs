@@ -216,7 +216,9 @@ impl App {
         egui::Window::new("⚙ Preferences")
             .open(&mut open)
             .default_width(460.0)
-            .default_height(720.0)
+            // (tall enough for every row and the button under them, where
+            // the window has the room; else they scroll)
+            .default_height(860.0)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.preferences(ui));
             });
