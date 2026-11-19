@@ -10,7 +10,7 @@
 #   MENU=file | edit | view  that menu open
 #   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
 #                     object that can move, as Drop all)
-#   DRAG=tool,axis,dx,dy[,shift]  a handle drag;  CHARGE=1  a throw charging
+#   DRAG=tool,axis,dx,dy[,keys]  a handle drag (keys: 1 Shift, 2 Ctrl, 3 both);  CHARGE=1  a throw charging
 #   GAME=1            game mode;  TAB=n,m  Tab at those frames
 #   HOLD=key:from-to,...  keys held (w a s d r f space shift; lmb rmb)
 #   PAUSE=n           Z (the scene held still) at frame n

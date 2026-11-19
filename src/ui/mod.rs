@@ -209,8 +209,10 @@ enum Gesture {
     /// position when grabbed, and where along the axis it was grabbed
     Axis { top: usize, axis: usize, start: Vec3, grab: f32 },
     /// turns `objects[top]` (the rotate rings): its rotation so far, and the
-    /// pointer's angle about its centre on the screen last frame
-    Turn { top: usize, axis: usize, rot: Mat3, angle: f32 },
+    /// pointer's angle about its centre on the screen last frame; while it
+    /// is turned about the ring's axis (Shift, Ctrl), its rotation as that
+    /// began and the angle turned since
+    Turn { top: usize, axis: usize, rot: Mat3, angle: f32, about: Option<(Mat3, f32)> },
     /// resizes `objects[top]` along its own axis `axis` (the scale handles):
     /// where along the axis it was grabbed, from `origin` along `dir`. The
     /// node as grabbed is in `App::size_start`
@@ -235,15 +237,16 @@ impl Gesture {
     }
 }
 
-/// A handle drag driven by RAY_TEST_DRAG=tool,axis,dx,dy[,shift] (tests):
+/// A handle drag driven by RAY_TEST_DRAG=tool,axis,dx,dy[,keys] (tests):
 /// the pointer is grabbed at the handle at frame 30, moved by (dx, dy)
-/// points over 20 frames and let go.
+/// points over 20 frames and let go (keys: 1 Shift held, 2 Ctrl, 3 both).
 #[derive(Clone, Copy)]
 struct TestDrag {
     tool: Tool,
     axis: usize,
     delta: egui::Vec2,
     shift: bool,
+    ctrl: bool,
     /// the pointer now, and whether its button is down
     pos: egui::Pos2,
     down: bool,
@@ -485,7 +488,7 @@ impl Tool {
     fn tip(self) -> &'static str {
         match self {
             Tool::Move => "Drag an x / y / z arrow to slide the object along that axis (Ctrl: on a 10 cm grid). T cycles the tools.",
-            Tool::Rotate => "Drag a ring to turn the object freely, like a trackball; hold Shift to turn it only about that ring's axis. T cycles the tools.",
+            Tool::Rotate => "Drag a ring to turn the object freely, like a trackball; hold Shift to turn it only about that ring's axis, Ctrl to turn it about that axis in steps of 15 degrees. T cycles the tools.",
             Tool::Scale => "Drag a handle to resize the object evenly; hold Shift to stretch it only along that axis (its own axes: boxes, ellipsoids, clouds, cylinders, cones; a sphere becomes an ellipsoid; other shapes scale evenly). T cycles the tools.",
         }
     }
@@ -1095,7 +1098,8 @@ impl App {
             };
             app.tool = tool;
             let p = egui::Pos2::ZERO;
-            app.test_drag = Some(TestDrag { tool, axis: num(1) as usize, delta: egui::vec2(num(2), num(3)), shift: num(4) != 0.0, pos: p, down: false, start: p, prev: p });
+            let keys = num(4) as u32;
+            app.test_drag = Some(TestDrag { tool, axis: num(1) as usize, delta: egui::vec2(num(2), num(3)), shift: keys & 1 != 0, ctrl: keys & 2 != 0, pos: p, down: false, start: p, prev: p });
         }
         // RAY_TEST_LIBRARY=1 opens the material library (tests)
         app.show_library = std::env::var_os("RAY_TEST_LIBRARY").is_some();
@@ -2852,14 +2856,14 @@ impl App {
         }
         let (mut primary, secondary, any_down) =
             ctx.input(|i| (i.pointer.button_down(B::Primary), i.pointer.button_down(B::Secondary), i.pointer.any_down()));
-        let mut shift = ctx.input(|i| i.modifiers.shift);
+        let (mut shift, mut ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.command));
         let (mut latest, mut motion) = (latest, motion);
         if let Some(t) = &mut self.test_drag
             && self.gesture.is_some_and(|g| g.handle_target().is_some())
         {
             motion = t.pos - t.prev;
             t.prev = t.pos;
-            (latest, primary, shift) = (Some(t.pos), t.down, t.shift);
+            (latest, primary, shift, ctrl) = (Some(t.pos), t.down, t.shift, t.ctrl);
         }
         match self.gesture {
             Some(Gesture::Look) => {
@@ -2911,7 +2915,7 @@ impl App {
                 if let Some(s) = closest_on_axis(start, AXES[axis], c.pos, d) {
                     let mut p = start + AXES[axis] * (s - grab);
                     // Ctrl: on a 10 cm grid
-                    if ctx.input(|i| i.modifiers.command) {
+                    if ctrl {
                         p = Vec3::new((p.x * 10.0).round() / 10.0, (p.y * 10.0).round() / 10.0, (p.z * 10.0).round() / 10.0);
                     }
                     if let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) {
@@ -2920,26 +2924,33 @@ impl App {
                     self.doc.touch();
                 }
             }
-            Some(Gesture::Turn { top, axis, mut rot, angle }) => {
+            Some(Gesture::Turn { top, axis, mut rot, angle, mut about }) => {
                 let pos = latest.unwrap_or(self.view_rect.center());
                 let (c, _) = self.view_ray(pos);
                 let centre = self.to_screen(self.position_of(top));
                 let now = centre.map_or(angle, |o| screen_angle(o, pos));
-                if shift {
-                    // Shift: about the grabbed ring's axis, as the pointer goes round the centre
+                if shift || ctrl {
+                    // Shift: about the grabbed ring's axis, as the pointer
+                    // goes round the centre; Ctrl: so, in steps of 15
+                    // degrees from where it was as that began
                     let da = (now - angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
                     let toward = AXES[axis].dot(c.f) < 0.0;
-                    rot = turn(AXES[axis], if toward { da } else { -da }).mul(rot);
+                    let (start, turned) = about.unwrap_or((rot, 0.0));
+                    let turned = turned + if toward { da } else { -da };
+                    let step = 15f32.to_radians();
+                    rot = turn(AXES[axis], if ctrl { (turned / step).round() * step } else { turned }).mul(start);
+                    about = Some((start, turned));
                 } else {
                     // a trackball: across turns it about the view's up, up and down about its right
                     let k = 0.01;
                     rot = turn(c.u, motion.x * k).mul(turn(c.r, motion.y * k)).mul(rot);
+                    about = None;
                 }
                 if let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) {
                     n.insert("rotation".into(), doc::vec3(physics::euler_deg(rot).map(|v| (v as f64 * 100.0).round() / 100.0)));
                 }
                 self.doc.touch();
-                self.gesture = Some(Gesture::Turn { top, axis, rot, angle: now });
+                self.gesture = Some(Gesture::Turn { top, axis, rot, angle: now, about });
             }
             Some(Gesture::Size { top, axis, grab, origin, dir }) => {
                 let pos = latest.unwrap_or(self.view_rect.center());
@@ -3106,7 +3117,7 @@ impl App {
         let top = h.top;
         let gesture = match self.tool {
             Tool::Move => closest_on_axis(h.origin, AXES[axis], c.pos, d).map(|grab| Gesture::Axis { top, axis, start: h.origin, grab }),
-            Tool::Rotate => Some(Gesture::Turn { top, axis, rot: self.rotation_of(top), angle: screen_angle(h.arrows[0].0, o) }),
+            Tool::Rotate => Some(Gesture::Turn { top, axis, rot: self.rotation_of(top), angle: screen_angle(h.arrows[0].0, o), about: None }),
             Tool::Scale => closest_on_axis(h.origin, h.dirs[axis], c.pos, d)
                 .filter(|&g| g > 1e-3)
                 .map(|grab| Gesture::Size { top, axis, grab, origin: h.origin, dir: h.dirs[axis] }),

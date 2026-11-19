@@ -132,6 +132,19 @@ prefs "$tmp/nopaste"
 run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
 if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
 
+# a rotate ring dragged with Ctrl: about its axis in steps of 15 degrees (the
+# same drag with Shift leaves it in between)
+printf '{ "camera": { "position": [0, 1.656, 5], "look_at": [0, 0.4, 0] }, "objects": [{ "type": "plane", "locked": true }, { "type": "box", "size": [0.8, 0.8, 0.8], "position": [0, 0.4, 0], "gravity": false }] }\n' > "$tmp/turn-box.json"
+prefs "$tmp/ring"
+run ring "$tmp/turn-box.json" 70 RAY_TEST_CONFIG="$tmp/ring" RAY_TEST_SELECT=1 RAY_TEST_DRAG=rotate,1,160,260,2
+prefs "$tmp/ring-free"
+run ring-free "$tmp/turn-box.json" 70 RAY_TEST_CONFIG="$tmp/ring-free" RAY_TEST_SELECT=1 RAY_TEST_DRAG=rotate,1,160,260,1
+turned() { grep "test: drag frame 55" "$tmp/$1.log" | grep -o '"rotation":\[[^]]*' | cut -d, -f2; }
+if python3 -c "
+import sys
+step, free = float(sys.argv[1]), float(sys.argv[2])
+sys.exit(0 if abs(step) >= 15 and abs(step / 15 - round(step / 15)) < 1e-6 and abs(free / 15 - round(free / 15)) > 0.05 and abs(step - free) <= 7.5 else 1)" "$(turned ring)" "$(turned ring-free)" 2> /dev/null; then pass "a ring dragged with Ctrl turns in steps of 15 degrees ($(turned ring); with Shift $(turned ring-free))"; else fail "a ring with Ctrl: $(turned ring) degrees, with Shift $(turned ring-free)"; fi
+
 # the axes in the view's corner: a click on an end looks from that side, the
 # camera gone round the point in the middle of the view, as far from it
 prefs "$tmp/axes"
