@@ -965,12 +965,18 @@ impl App {
             app.charge = Instant::now().checked_sub(std::time::Duration::from_millis(700));
         }
         app.heat = std::env::var_os("RAY_TEST_HEAT").is_some();
-        // RAY_TEST_DROP=n: object n falls from where it is (physics tests)
-        if let Ok(i) = std::env::var("RAY_TEST_DROP")
-            && let Ok(top) = i.parse::<usize>()
-            && let Some(b) = physics::body_of(&app.doc.v, top)
-        {
-            app.world.bodies.push(b);
+        // RAY_TEST_DROP=n: object n falls from where it is; =all: every
+        // object that can move does, as Drop all (physics tests)
+        match std::env::var("RAY_TEST_DROP").ok().as_deref() {
+            Some("all") => app.drop_all(),
+            Some(i) => {
+                if let Ok(top) = i.parse::<usize>()
+                    && let Some(b) = physics::body_of(&app.doc.v, top)
+                {
+                    app.world.bodies.push(b);
+                }
+            }
+            None => {}
         }
         app
     }

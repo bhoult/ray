@@ -7,7 +7,8 @@
 #                     the environment
 #   HELP=1 | controls | materials, PREFS=1, OPEN=1, LIBRARY=1, MODIFIERS=1
 #                     open that window
-#   HEAT=1            the cost heat map;  DROP=n  object n falls
+#   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
+#                     object that can move, as Drop all)
 #   DRAG=tool,axis,dx,dy[,shift]  a handle drag;  CHARGE=1  a throw charging
 #   GAME=1            game mode;  TAB=n,m  Tab at those frames
 #   HOLD=key:from-to,...  keys held (w a s d r f space shift; lmb rmb)
