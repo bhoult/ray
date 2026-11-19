@@ -322,17 +322,17 @@ pub fn nvenc() -> bool {
     })
 }
 
-/// Finds out in the background whether NVIDIA's encoder works (nvenc): a
-/// moment after the viewer starts, not as it does. (An ffmpeg starting the
-/// encoder on the GPU while the window and the render device were being
-/// made there cost the first frame 50 ms: 769 ms after start, the median
-/// of five, where it is 721 without. A recording begun before the moment
-/// is over asks by itself, as it would without this.)
+/// Finds out in the background whether NVIDIA's encoder works (nvenc), so
+/// that the first recording does not wait for the answer. The viewer asks
+/// once it has been up a moment with the view still, not as it starts nor
+/// while the view moves: an ffmpeg starting the encoder on the GPU cost
+/// the first frame 50 ms when it ran beside the window and the render
+/// device being made (769 ms after start, the median of five, against
+/// 721), and a moving view a frame or two when it ran two seconds in (the
+/// 99th percentile of the time between images 33 ms, not 17). A recording
+/// begun before it has been asked asks by itself.
 pub fn probe() {
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        nvenc();
-    });
+    std::thread::spawn(nvenc);
 }
 
 /// Now, local time, for a file name: 2026-10-29-0931-07.

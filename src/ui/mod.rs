@@ -74,7 +74,6 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     std::thread::spawn(crate::render::ticks_per_us);
     // (the render device, made while the window is)
     render_thread::warm();
-    record::probe();
     display::ask(None);
     // (unsaved edits kept long ago and never asked for: gone)
     std::thread::spawn(|| recover::prune(&recover::dir(), recover::KEEP));
@@ -102,7 +101,10 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
     let settings = crate::initial_settings(&scene, None).map_err(|e| format!("ray: {e}"))?;
     // (the render device takes the scene up as soon as it is made, while
     // the window is: FIRST_SCENE is the number the app gives it)
-    render_thread::first_scene(scene.clone(), FIRST_SCENE, settings);
+    // (not one set to the CPU alone: nothing of it is to go to the GPU)
+    if settings.device != crate::settings::Device::Cpu {
+        render_thread::first_scene(scene.clone(), FIRST_SCENE, settings);
+    }
     // (the app id names the window to the desktop, which finds ray.desktop by
     // it: tools/install-desktop.sh; without one GNOME calls it "Unknown")
     // RAY_TEST_WINDOW=WxH: the window's size (tests: a 4K monitor's worth)
@@ -908,6 +910,8 @@ pub struct App {
     /// work all the time
     pointer_at_work: bool,
     test_draft: bool,
+    /// the encoder has been asked about (record::probe)
+    probed: bool,
     /// tests (RAY_TEST_SLIDE=key,points): the inspector's number for `key`
     /// dragged that many points to the right with the pointer: pressed at
     /// frame 30, moved over frames 31 to 50, let go at frame 60
@@ -1137,6 +1141,7 @@ impl App {
             config_error: None,
             test_mic: None,
             pointer_at_work: false,
+            probed: false,
             test_draft: std::env::var_os("RAY_TEST_DRAFT").is_some(),
             test_slide: std::env::var("RAY_TEST_SLIDE").ok().and_then(|v| v.split_once(',').and_then(|(k, dx)| Some((k.to_string(), dx.trim().parse().ok()?)))),
             in_full_failed: None,
@@ -5032,6 +5037,12 @@ impl eframe::App for App {
             None => self.last_input.elapsed() < ALERT,
         };
         self.render.alert(alert);
+        // (whether NVIDIA's encoder works, asked once the viewer has been
+        // up a moment with the view still: record::probe)
+        if !self.probed && since_start() > 2000 && self.last_change.elapsed().as_secs_f32() > 1.0 && self.steady.is_none() {
+            self.probed = true;
+            record::probe();
+        }
         self.post_job(ctx);
         self.keep_edits(false);
         self.lap(5);
