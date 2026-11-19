@@ -61,10 +61,14 @@ impl App {
         let mut tab: Tab = ctx.data(|d| d.get_temp(tab_id)).unwrap_or_default();
         let mut close = false;
         // a dialog over the view (Esc or a click beside it closes it); a fixed
-        // width and a most height are what keep a modal its own size
-        let r = egui::Modal::new(egui::Id::new("help")).backdrop_color(egui::Color32::from_black_alpha(90)).show(ctx, |ui| {
+        // width and a most height are what keep a modal its own size. (Its
+        // area is given that height to begin with: an area's own default is
+        // 400 points, and the dialog was that tall, nine rows of the
+        // controls at a time, whatever was asked for inside it)
+        let id = egui::Id::new("help");
+        let h = (ctx.content_rect().height() * 0.72).min(740.0);
+        let r = egui::Modal::new(id).area(egui::Modal::default_area(id).default_height(h + 80.0)).backdrop_color(egui::Color32::from_black_alpha(90)).show(ctx, |ui| {
             ui.set_width(820.0);
-            let h = (ui.ctx().content_rect().height() * 0.72).min(740.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("Help").heading().strong());
                 ui.add_space(12.0);
