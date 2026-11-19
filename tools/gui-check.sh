@@ -6,7 +6,8 @@
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
-#   eased step; a saved view gone back to; orbit; copy and paste.
+#   eased step; a saved view gone back to; orbit; copy and paste; unsaved
+#   edits kept as the window closes and recovered.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -128,6 +129,27 @@ if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" 
 prefs "$tmp/nopaste"
 run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
 if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
+
+# unsaved edits are kept: an object pasted and the window closed without
+# saving; the next time the scene is opened they are offered, and Recover
+# puts the scene back with them, unsaved, the scene's file the one edited
+# and as it was on disk; after a save nothing is offered any more
+prefs "$tmp/keep"
+cp saves/glass.json "$tmp/kept-scene.json"
+before=$(md5sum < "$tmp/kept-scene.json")
+run keep1 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_PASTE='{"type": "sphere", "name": "kept ball", "position": [0, 3, 0]}'
+n=$(grep -o "pasted .*; [0-9]* objects" "$tmp/keep1.log" | grep -o "[0-9]* objects" | grep -o "[0-9]*" | head -1)
+run keep2 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
+if [ -n "$n" ] && ls "$tmp/keep/ray/recover/"kept-scene-*.kept.json > /dev/null 2>&1 && grep -q "test: recover: $((n - 1)) objects, edits were kept" "$tmp/keep2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true, the file edited is $tmp/kept-scene.json" "$tmp/keep2.log" && [ "$before" = "$(md5sum < "$tmp/kept-scene.json")" ]; then pass "unsaved edits are kept as the window closes, and recovered ($n objects)"; else fail "unsaved edits kept: $(grep 'test: recover' "$tmp/keep2.log" | cut -c1-150 | tr '\n' ' ')"; fi
+# (and while the scene is open: once the edits have gone long enough without)
+prefs "$tmp/keeptimer"
+run keep5 "$tmp/kept-scene.json" 60 RAY_TEST_CONFIG="$tmp/keeptimer" RAY_TEST_KEEP_EVERY=0.3 RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}'
+if grep -q "test: recover: edits kept [0-9.]* s after the last time" "$tmp/keep5.log" && ls "$tmp/keeptimer/ray/recover/"kept-scene-*.json > /dev/null 2>&1; then pass "unsaved edits are kept while the scene is open"; else fail "unsaved edits were not kept while the scene was open"; fi
+# (the second run closed with the recovered edits unsaved: kept again; a
+# run that saves leaves nothing to offer)
+run keep3 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_SAVE=10
+run keep4 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
+if grep -q "test: recover: .* objects, nothing was kept" "$tmp/keep4.log" && [ -z "$(ls "$tmp/keep/ray/recover/" 2> /dev/null)" ]; then pass "a saved scene has nothing kept"; else fail "after a save: $(grep 'test: recover' "$tmp/keep4.log" | cut -c1-120 | tr '\n' ' ') left: $(ls "$tmp/keep/ray/recover/" 2> /dev/null | tr '\n' ' ')"; fi
 
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"

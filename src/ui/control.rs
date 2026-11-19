@@ -265,6 +265,9 @@ impl App {
         json!({
             "file": self.path.display().to_string(),
             "unsaved_edits": self.doc.dirty,
+            // unsaved edits an earlier run kept of this scene (File >
+            // Recover unsaved edits; run_command recover): the file
+            "kept_edits": self.recovery.as_ref().map(|(p, _)| p.display().to_string()),
             "objects": self.doc.objects().len(),
             "error": self.error,
             "samples": self.stats.samples,

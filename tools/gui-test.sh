@@ -18,6 +18,8 @@
 #   WHEEL=notches     the wheel turned over the middle of the view
 #   VIEWS=1           the view saved, the camera moved, the view gone back to
 #   FILTER=text       the object list filtered by that text
+#   RECOVER=1         what was kept of the scene's unsaved edits recovered
+#   SAVE=n            the scene saved at frame n
 #   PASTE=json | selection  that text pasted (Ctrl+V), or the selected
 #                     object's JSON (Ctrl+C, Ctrl+V), at frame 20
 #   SCREENSHOT=n      P at frame n;  RECORD=n,m  F10 at those frames (MIC=1:

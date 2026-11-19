@@ -50,6 +50,10 @@ pub struct Config {
     pub ui_scale: f32,
     /// a scene changed on disk without unsaved edits is loaded again
     pub auto_reload: bool,
+    /// unsaved edits are kept beside the preferences once a minute and as
+    /// the window closes, and offered when the scene is opened again
+    /// (ui/recover.rs)
+    pub keep_edits: bool,
     /// the share of the CPU's cores the renderer uses (from the next start)
     pub cpu_share: f32,
     /// the share of the time a still view's passes may keep the GPU and the
@@ -83,6 +87,7 @@ impl Default for Config {
             smooth_wheel: true,
             ui_scale: 1.0,
             auto_reload: true,
+            keep_edits: true,
             cpu_share: 0.9,
             still_share: 0.9,
             recent: Vec::new(),
@@ -265,6 +270,7 @@ impl App {
                     });
                 });
                 style::check(ui, "reload on change", "Load a scene again when its file changes on disk (while it has no unsaved edits).", &mut c.auto_reload);
+                style::check(ui, "keep unsaved edits", "A scene with edits not yet saved is written once a minute, and as the window closes, to a file of its own beside these preferences (the scene's file is not touched). The next time the scene is opened, File > Recover unsaved edits brings them back; saving the scene removes the copy.", &mut c.keep_edits);
             });
         });
         style::section(ui, "prefs mouse", "Mouse", true, |ui| {

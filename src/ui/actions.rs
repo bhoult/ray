@@ -12,6 +12,7 @@ pub enum Act {
     QuickSave,
     QuickLoad,
     Revert,
+    Recover,
     Screenshot,
     Undo,
     Redo,
@@ -77,6 +78,12 @@ pub const ACTIONS: &[Action] = &[
         tip: "Back to the quick save (F5): its scene, camera and render settings. Saving then writes the quick save, not the file it came from. With unsaved edits it asks a second time.",
     },
     Action { act: Act::Revert, name: "Revert", keys: &[cmd(Key::R)], tip: "Load the file again from disk. With unsaved edits it asks a second time, since they would be lost." },
+    Action {
+        act: Act::Recover,
+        name: "Recover unsaved edits",
+        keys: &[],
+        tip: "This scene had edits that were not saved when it was last closed (or the program stopped). They were kept: this puts the scene back as it was then, with them, still unsaved. With unsaved edits of now it asks a second time. Saving the scene as it is gives the kept ones up.",
+    },
     Action { act: Act::Screenshot, name: "Screenshot", keys: &[key(Key::P), key(Key::F12)], tip: "Save a PNG in the screenshots folder (Preferences; ray in your Pictures folder by default): the 3D view, rendered whole first at full quality (the scene holds still a moment while every pixel gathers the samples set in Preferences; 256 by default), or the whole window as it is with File > Screenshots include the interface. The picture carries the moment: the scene with your unsaved edits, the camera exactly, every setting and the walker. Open it (File > Open) to come back to it." },
     Action {
         act: Act::Record,
