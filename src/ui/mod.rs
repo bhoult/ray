@@ -683,9 +683,12 @@ pub struct App {
     recovery: Option<(PathBuf, SystemTime)>,
     /// Recover was asked for once over this run's unsaved edits
     recover_armed: Option<Instant>,
-    /// the document's version whose edits were last kept, and when
+    /// the document's version that this run's copy of the unsaved edits
+    /// holds (0: none does), when it was written, and whether a write
+    /// failed since (then no version is held)
     kept_version: u64,
     last_keep: Instant,
+    keep_failed: Arc<std::sync::atomic::AtomicBool>,
     gesture: Option<Gesture>,
     /// what the selected object's handles do
     pub(super) tool: Tool,
@@ -978,6 +981,7 @@ impl App {
             recover_armed: None,
             kept_version: 0,
             last_keep: Instant::now(),
+            keep_failed: Default::default(),
             gesture: None,
             tool: Tool::default(),
             size_start: None,
@@ -1180,10 +1184,13 @@ impl App {
     fn reload(&mut self, reset_camera: bool) {
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
-        // (the file as it is: this run's edits are given up)
-        recover::forget(&recover::dir(), &self.path);
         match crate::scene::read_doc(&self.path).map(|(v, _)| v) {
             Ok(mut v) => {
+                // (the file as it is, loaded: this run's edits are given
+                // up, by Revert asked for twice or a file changed on disk
+                // with none here)
+                recover::forget(&recover::dir(), &self.path);
+                self.kept_version = 0;
                 crate::scene::json::migrate(&mut v);
                 self.original = v.clone();
                 self.original_on_disk = true;
@@ -1351,9 +1358,12 @@ impl App {
         crate::scene::json::migrate(&mut v);
         let scene = Scene::from_value(&v, &mut self.cache).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut s = crate::initial_settings(&scene, None)?;
-        // (the scene in hand is left: its edits were given up, by whoever
-        // asked twice, so this run's copy of them goes)
-        recover::forget(&recover::dir(), &self.path);
+        // (the scene in hand is left with edits not saved: they are kept
+        // as they are now, whoever asked for this and however often. The
+        // control socket's open and quick load ask no one)
+        if self.doc.dirty {
+            self.keep_edits(true);
+        }
         let set = |k: &str| scene.render.as_ref().is_some_and(|r| r.get(k).is_some());
         if !set("device") {
             s.device = self.settings.device;
@@ -1417,6 +1427,10 @@ impl App {
     /// recover::EVERY seconds without, on a thread; `now`: at once, here
     /// (the window is closing).
     fn keep_edits(&mut self, now: bool) {
+        // (a write that failed: that version is not held after all)
+        if self.keep_failed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.kept_version = 0;
+        }
         if !self.config.keep_edits || !self.doc.dirty || self.doc.version == self.kept_version {
             return;
         }
@@ -1436,11 +1450,12 @@ impl App {
         self.last_keep = Instant::now();
         let mut v = self.doc.v.clone();
         self.view_into(&mut v);
-        let (dir, scene) = (recover::dir(), self.path.clone());
+        let (dir, scene, failed) = (recover::dir(), self.path.clone(), self.keep_failed.clone());
         let write = move || {
             let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| recover::write(&dir, &scene, &(t + "\n")).map_err(|e| e.to_string()));
             if let Err(e) = r {
                 eprintln!("ray: unsaved edits could not be kept in {}: {e}", dir.display());
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
         if now {
@@ -1448,6 +1463,17 @@ impl App {
         } else {
             std::thread::spawn(write);
         }
+    }
+
+    /// File > Discard the kept edits: what an earlier run left of this
+    /// scene's unsaved edits is removed. The scene stays as it is: if the
+    /// edits were recovered they are the document's now, with no copy, so
+    /// the next write (or the window closing) makes one.
+    fn discard_kept(&mut self) {
+        recover::discard(&recover::dir(), &self.path);
+        self.recovery = None;
+        self.kept_version = 0;
+        self.say("the kept edits are discarded");
     }
 
     /// File > Recover unsaved edits: the scene as an earlier run left it,
@@ -1487,6 +1513,9 @@ impl App {
         self.original_on_disk = !unsaved;
         self.doc.dirty = unsaved;
         self.recovery = Some((kept, when));
+        // (this run has no copy of its own of what it recovered: the next
+        // write, or the window closing, makes one)
+        self.kept_version = 0;
         self.say(format!("recovered the edits kept {} ({}): save to keep them", recover::ago(when), if unsaved { "not saved yet" } else { "the same as the file" }));
         Ok(())
     }
@@ -3332,7 +3361,9 @@ impl App {
         });
         // the camera taken in hand ends a glide (not keys held over the
         // control socket: those go with its glides)
-        if (mv != Vec3::ZERO || look != (0.0, 0.0) || matches!(self.gesture, Some(Gesture::Look | Gesture::Pan(_) | Gesture::Orbit(_)))) && self.held.is_empty() && self.game.is_none() && !self.glides.is_empty() {
+        // (nor while a frame is rendered whole: a key touched during a
+        // long recording would leave the rest of it a still camera)
+        if (mv != Vec3::ZERO || look != (0.0, 0.0) || matches!(self.gesture, Some(Gesture::Look | Gesture::Pan(_) | Gesture::Orbit(_)))) && self.held.is_empty() && self.game.is_none() && self.steady.is_none() && !self.glides.is_empty() {
             self.glides.clear();
         }
         let speed = self.speed * if fast { 4.0 } else { 1.0 } * if slow { 0.25 } else { 1.0 };
@@ -3823,9 +3854,7 @@ impl App {
                 if self.recovery.is_some() {
                     self.item(ui, Act::Recover);
                     if ui.button("Discard the kept edits").on_hover_text("The unsaved edits kept from an earlier time are not wanted: remove them, and this scene is no longer said to have any. (The scene and its file stay as they are.)").clicked() {
-                        recover::discard(&recover::dir(), &self.path);
-                        self.recovery = None;
-                        self.say("the kept edits are discarded");
+                        self.discard_kept();
                         ui.close();
                     }
                 }
@@ -4681,15 +4710,27 @@ impl eframe::App for App {
         }
         // RAY_TEST_RECOVER=1: what was kept of this scene's unsaved edits
         // (if anything) is said at frame 8 and recovered at frame 10 (tests)
-        if std::env::var_os("RAY_TEST_RECOVER").is_some() {
+        // (=discard: and what was kept discarded at frame 14, the recovered
+        // edits staying in the document)
+        if let Ok(how) = std::env::var("RAY_TEST_RECOVER") {
             match self.frames {
                 8 => eprintln!("test: recover: {} objects, {}", self.doc.objects().len(), if self.recovery.is_some() { "edits were kept" } else { "nothing was kept" }),
                 10 => {
                     let r = self.recover_edits();
                     eprintln!("test: recover: {}: {} objects, unsaved edits {}, the file edited is {}", r.map_or_else(|e| e, |_| "recovered".to_string()), self.doc.objects().len(), self.doc.dirty, self.path.display());
                 }
+                14 if how == "discard" => self.discard_kept(),
                 _ => {}
             }
+        }
+        // RAY_TEST_OPEN_AT=frame:path: that scene opened at that frame, over
+        // whatever is in hand, as the control socket's open does (tests)
+        if let Ok(v) = std::env::var("RAY_TEST_OPEN_AT")
+            && let Some((frame, path)) = v.split_once(':')
+            && frame.trim().parse() == Ok(self.frames)
+        {
+            let r = self.open(PathBuf::from(path));
+            eprintln!("test: open: {}", r.map_or_else(|e| e, |_| format!("opened {}", self.path.display())));
         }
         // RAY_TEST_VIEWS=1: the view saved at frame 20 (Ctrl+Shift+1), the
         // camera moved and turned at 25, back to the view at 30 (Ctrl+1);

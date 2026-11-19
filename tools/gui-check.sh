@@ -194,6 +194,22 @@ if [ -n "$n" ] && ls "$tmp/keep/ray/recover/"kept-scene-*.kept.json > /dev/null 
 prefs "$tmp/keeptimer"
 run keep5 "$tmp/kept-scene.json" 60 RAY_TEST_CONFIG="$tmp/keeptimer" RAY_TEST_KEEP_EVERY=0.3 RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}'
 if grep -q "test: recover: edits kept [0-9.]* s after the last time" "$tmp/keep5.log" && ls "$tmp/keeptimer/ray/recover/"kept-scene-*.json > /dev/null 2>&1; then pass "unsaved edits are kept while the scene is open"; else fail "unsaved edits were not kept while the scene was open"; fi
+# recovered, then what was kept discarded, and the window closed: the edits
+# were the document's and are kept again, not lost with the copy
+prefs "$tmp/keep-discard"
+cp saves/glass.json "$tmp/kept-two.json"
+run kd1 "$tmp/kept-two.json" 30 RAY_TEST_CONFIG="$tmp/keep-discard" RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}'
+run kd2 "$tmp/kept-two.json" 30 RAY_TEST_CONFIG="$tmp/keep-discard" RAY_TEST_RECOVER=discard
+run kd3 "$tmp/kept-two.json" 20 RAY_TEST_CONFIG="$tmp/keep-discard" RAY_TEST_RECOVER=1
+if grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/kd2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/kd3.log"; then pass "recovered edits outlast their copy being discarded"; else fail "recovered then discarded: $(grep 'test: recover' "$tmp/kd2.log" "$tmp/kd3.log" | cut -c1-140 | tr '\n' ' ')"; fi
+# another scene opened over unsaved edits (as the control socket's open
+# does, asking no one): they are kept, and offered when the scene is opened
+# again
+prefs "$tmp/keep-open"
+cp saves/glass.json "$tmp/kept-three.json"
+run ko1 "$tmp/kept-three.json" 40 RAY_TEST_CONFIG="$tmp/keep-open" RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}' RAY_TEST_OPEN_AT="26:$PWD/saves/cornell.json"
+run ko2 "$tmp/kept-three.json" 20 RAY_TEST_CONFIG="$tmp/keep-open" RAY_TEST_RECOVER=1
+if grep -q "test: open: opened .*cornell.json" "$tmp/ko1.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/ko2.log"; then pass "another scene opened over unsaved edits keeps them"; else fail "opened over unsaved edits: $(grep 'test: open' "$tmp/ko1.log" | cut -c1-100) $(grep 'test: recover' "$tmp/ko2.log" | cut -c1-140 | tr '\n' ' ')"; fi
 # (the second run closed with the recovered edits unsaved: kept again; a
 # run that saves leaves nothing to offer)
 run keep3 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_SAVE=10

@@ -25,6 +25,8 @@
 #   SECTIONS=a,b      the panels' sections of those names open from the
 #                     start, the others closed
 #   RECOVER=1         what was kept of the scene's unsaved edits recovered
+#                     (=discard: and then the copy discarded)
+#   OPEN_AT=n:path    that scene opened at frame n
 #   SAVE=n            the scene saved at frame n
 #   PASTE=json | selection  that text pasted (Ctrl+V), or the selected
 #                     object's JSON (Ctrl+C, Ctrl+V), at frame 20
