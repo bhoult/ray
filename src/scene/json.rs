@@ -71,6 +71,24 @@ impl Default for CameraDef {
     }
 }
 
+impl ShapeDef {
+    /// The members of a group or the parts of a boolean (the shapes with a
+    /// `children` list); none for any other.
+    pub fn children(&self) -> Option<&Vec<NodeDef>> {
+        match self {
+            ShapeDef::Union { children, .. } | ShapeDef::Intersection { children, .. } | ShapeDef::Difference { children, .. } | ShapeDef::Group { children } => Some(children),
+            _ => None,
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Option<&mut Vec<NodeDef>> {
+        match self {
+            ShapeDef::Union { children, .. } | ShapeDef::Intersection { children, .. } | ShapeDef::Difference { children, .. } | ShapeDef::Group { children } => Some(children),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, Default)]
 #[serde(deny_unknown_fields, default)]
 pub struct EnvDef {
