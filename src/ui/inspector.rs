@@ -873,7 +873,7 @@ impl App {
             ui.label(egui::RichText::new(&ty).color(ui.visuals().weak_text_color()));
         });
         if let Some(i) = info {
-            style::description(ui, i.desc);
+            style::description(ui, i.desc, &mut self.config.whole_descriptions);
         }
         // actions
         let mut action = None;

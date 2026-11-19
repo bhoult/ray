@@ -53,6 +53,9 @@ pub struct Config {
     /// the axes in the view's corner (which way x, y and z point; a click
     /// on one looks from that side)
     pub show_axes: bool,
+    /// the inspector shows a long description whole (off: its first
+    /// sentence, with "more…" for the rest; that link and "less" set this)
+    pub whole_descriptions: bool,
     /// unsaved edits are kept beside the preferences once a minute and as
     /// the window closes, and offered when the scene is opened again
     /// (ui/recover.rs)
@@ -94,6 +97,7 @@ impl Default for Config {
             ui_scale: 1.0,
             auto_reload: true,
             show_axes: true,
+            whole_descriptions: false,
             keep_edits: true,
             cpu_share: 0.9,
             still_share: 0.9,
@@ -291,6 +295,7 @@ impl App {
         style::section(ui, "prefs interface", "Interface", true, |ui| {
             style::props_wide(ui, PREFS_LABEL_W, "prefs interface", |ui| {
                 style::slider(ui, "size", "How big the menus, panels and text are (1: as the desktop has it).", &mut c.ui_scale, 0.6..=2.5, false);
+                style::check(ui, "whole descriptions", "Under a selected object's name, what it is: a long description whole. Off: its first sentence, with \"more…\" for the rest (which sets this too).", &mut c.whole_descriptions);
             });
         });
         style::section(ui, "prefs performance", "Performance", true, |ui| {

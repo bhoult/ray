@@ -152,21 +152,18 @@ pub fn first_sentence(text: &str) -> Option<&str> {
 
 /// A shape's description under its name: whole when short. Of a long one
 /// (the flame's took ten lines of the panel, above what is edited) the
-/// first sentence, with "more" beside it for the rest: the rest shows on
-/// hover, and a click opens it, for every description, until "less" (as
-/// long as the viewer runs).
-pub fn description(ui: &mut egui::Ui, text: &str) {
+/// first sentence, with "more" under it for the rest: the rest shows on
+/// hover, and a click opens it, for every description, until "less"
+/// (`whole`: a preference, kept).
+pub fn description(ui: &mut egui::Ui, text: &str, whole: &mut bool) {
     let Some(first) = first_sentence(text) else {
         note(ui, text);
         return;
     };
-    let id = egui::Id::new("descriptions whole");
-    // (RAY_TEST_DESCRIPTIONS=1: whole from the start, for tests' pictures)
-    let whole = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or_else(|| std::env::var_os("RAY_TEST_DESCRIPTIONS").is_some());
-    note(ui, if whole { text } else { first });
-    let (label, tip) = if whole { ("less", "Only the first sentence of long descriptions.") } else { ("more…", text) };
+    note(ui, if *whole { text } else { first });
+    let (label, tip) = if *whole { ("less", "Only the first sentence of long descriptions.") } else { ("more…", text) };
     if ui.add(egui::Link::new(egui::RichText::new(label).small())).on_hover_text(tip).clicked() {
-        ui.ctx().data_mut(|d| d.insert_temp(id, !whole));
+        *whole = !*whole;
     }
 }
 
