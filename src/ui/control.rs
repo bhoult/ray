@@ -347,6 +347,9 @@ impl App {
             })).collect::<Vec<_>>(),
             "ui_frame_ms": self.frame_ms,
             "ui_frames": self.frames,
+            // (the views sent to the renderer so far: it goes up while
+            // anything moves or changes)
+            "jobs": self.posted,
             // the last traced frame: its time (trace and post), and how the
             // GPU and the CPU shared it
             "render_ms": self.stats.trace_ms + self.stats.post_ms,

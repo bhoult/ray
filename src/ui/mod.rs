@@ -4525,15 +4525,15 @@ impl App {
             // would only be dropped, and the motion shown would be uneven
             if job.live && anew {
                 let (now, tick) = (Instant::now(), self.tick());
-                let due = self.last_post + tick;
-                // (not while a screenshot waits: it is of the job posted in
-                // the frame that asked for it, with what was asked before it)
-                if now + std::time::Duration::from_micros(500) < due && self.shots.is_empty() {
-                    ctx.request_repaint_after(due - now);
-                    return;
+                // (at once while a screenshot waits: it is of the job posted
+                // in the frame that asked for it, with what was asked before it)
+                match motion::beat(self.last_post, now, tick, !self.shots.is_empty()) {
+                    Some(beat) => self.last_post = beat,
+                    None => {
+                        ctx.request_repaint_after((self.last_post + tick).saturating_duration_since(now));
+                        return;
+                    }
                 }
-                // (on the beat when it is not far behind: no drift)
-                self.last_post = if now < due + tick / 2 { due } else { now };
                 self.motion_size = (w, h);
             }
             self.posted += 1;

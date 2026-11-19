@@ -34,6 +34,24 @@ pub const SHARE: f32 = 0.85;
 const HOLD_FIRST: u32 = 30;
 const HOLD_MOST: u32 = 240;
 
+/// The beat a moving view's jobs go out on: with the last one out at
+/// `last`, whether the next may go now, and the time it then counts as
+/// gone at. None: not yet (its beat, `last + tick`, is still to come);
+/// `at_once`: it does not wait for its beat (a screenshot waits for it).
+/// On its beat when it is not far behind, so the beat does not drift; a
+/// job gone before its beat or long after it starts the beat anew from
+/// now. (One gone before its beat used to count as gone on it: a
+/// screenshot taken while the view moved, a job every window frame for
+/// seconds, put the next beat seconds ahead, and the moving view stood
+/// still for as long afterwards.)
+pub fn beat(last: std::time::Instant, now: std::time::Instant, tick: std::time::Duration, at_once: bool) -> Option<std::time::Instant> {
+    let due = last + tick;
+    if now + std::time::Duration::from_micros(500) < due {
+        return at_once.then_some(now);
+    }
+    Some(if now < due + tick / 2 { due } else { now })
+}
+
 pub struct Motion {
     /// the fraction of the still view's resolution, each way, a moving view
     /// is drawn at
@@ -191,6 +209,44 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The beat of a moving view's jobs: one a tick, on the beat while they
+    /// keep up, and never ahead of the clock. Jobs that go out at once, a
+    /// window frame apart for seconds (a screenshot waiting while the view
+    /// moves), leave the next beat a tick away at most, not seconds.
+    #[test]
+    fn the_beat_does_not_run_ahead() {
+        use std::time::{Duration, Instant};
+        let (tick, t0) = (Duration::from_micros(16_667), Instant::now());
+        let at = |us: u64| t0 + Duration::from_micros(us);
+        // not before its beat; on it (the beat, not the moment asked); far behind: from now
+        assert_eq!(beat(t0, at(6_000), tick, false), None);
+        assert_eq!(beat(t0, at(16_400), tick, false), Some(t0 + tick), "half a millisecond early is on the beat");
+        assert_eq!(beat(t0, at(20_000), tick, false), Some(t0 + tick));
+        assert_eq!(beat(t0, at(40_000), tick, false), Some(at(40_000)));
+        // at once: now, and the beat goes on from there
+        assert_eq!(beat(t0, at(6_000), tick, true), Some(at(6_000)));
+        // a window frame every 6 ms for four seconds, each job at once
+        let mut last = t0;
+        for frame in 1..=666u64 {
+            let now = at(frame * 6_000);
+            last = beat(last, now, tick, true).unwrap();
+            assert!(last <= now, "frame {frame}: the beat is ahead of the clock");
+        }
+        // then the next moving job, not at once: within a tick
+        let end = at(666 * 6_000);
+        assert!((1..=4u64).any(|k| beat(last, end + Duration::from_micros(k * 6_000), tick, false).is_some()), "the next job goes within a tick");
+        // jobs asked every frame of a 60 Hz window go out on every beat
+        let mut last = t0;
+        let mut out = 0;
+        for frame in 1..=600u64 {
+            if let Some(t) = beat(last, at(frame * 6_000), tick, false) {
+                last = t;
+                out += 1;
+            }
+        }
+        assert!((205..=216).contains(&out), "{out} jobs in 3.6 s at 60 a second");
+    }
 
     /// A renderer whose frame takes `fixed` ms plus `per` ms for the whole
     /// resolution's pixels.

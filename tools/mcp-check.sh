@@ -106,10 +106,12 @@ reqs = [
     # (a screenshot while things fall: the view drawn whole for it, though a
     # moving view is drawn at fewer pixels, here far fewer: a frame rate no
     # frame of this size holds)
+    # (a scene just opened: its first moving frames say what a frame takes,
+    # so a moment for them before the moving view's size is asked for)
     ("open_scene", {"path": f"{t}/first.json"}),
     ("set_render_settings", {"set": {"motion_fps": 240}}),
     ("drop_all", {}),
-    ("screenshot", {"width": 128, "samples": 4, "timeout": 5}),
+    ("wait", {"seconds": 0.6}),
     ("viewer_status", {}),
     ("screenshot", {"width": 128, "samples": 4, "timeout": 5}),
     ("set_render_settings", {"set": {"motion_fps": "display"}}),
@@ -358,7 +360,13 @@ s68 = data(68) or {}
 whole, moving = s68.get("render_size") or [0, 0], s68.get("moving_size") or [0, 0]
 check(65, "set_render_settings takes a frame rate for the moving view", not err(65) and (data(65) or {}).get("motion_fps") == 240)
 check(68, f"things fall ({s68.get('falling_objects')}), and the moving view is drawn at fewer pixels ({moving[0]} x {moving[1]} of {whole[0]} x {whole[1]})", (s68.get("falling_objects") or 0) > 0 and 0 < moving[0] * moving[1] < whole[0] * whole[1] * 0.8)
-for i in (67, 69):
+check(67, "a moment while things fall", not err(67) and (data(67) or {}).get("timed_out") is False)
+# (the views sent to the renderer between the scene's opening and now: one a
+# frame while things fall. After the screenshots taken earlier while the view
+# moved, the next was once due seconds later, and the view stood still)
+drawn = (s68.get("jobs") or 0) - ((data(64) or {}).get("jobs") or 0)
+check(66, f"while things fall the view is drawn anew, frame after frame ({drawn} views in 0.6 s)", not err(66) and drawn >= 15)
+for i in (69,):
     m = re.search(r"drawn at (\d+)x(\d+)", text(i))
     drawn = [int(m.group(1)), int(m.group(2))] if m else None
     check(i, f"a screenshot while things fall is of the view whole ({text(i)})", not err(i) and drawn == whole and whole[0] > 0)
