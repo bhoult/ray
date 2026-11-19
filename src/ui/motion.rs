@@ -192,9 +192,12 @@ impl Motion {
     /// The step for frames that would fit their time at the fraction `k`:
     /// the largest at or under it, down to a fifth; under a fifth only
     /// where a fifth would run at under half the rate (MIN_SCALE), then
-    /// down to the view's floor.
+    /// down to the view's floor. Once under a fifth it comes up only as
+    /// far as frames fit: back at a fifth they would be late again, at
+    /// most twice over, and stay so.
     fn fit(&self, k: f32, most: f32) -> f32 {
-        if k >= MIN_SCALE * HALF_RATE || self.floor >= MIN_SCALE {
+        let under = self.scale < MIN_SCALE * 0.999;
+        if self.floor >= MIN_SCALE || k >= MIN_SCALE || (!under && k >= MIN_SCALE * HALF_RATE) {
             step_floor(k, MIN_SCALE, most)
         } else {
             step_floor(k, self.floor, most)
@@ -375,6 +378,20 @@ mod tests {
         assert!((k - MIN_SCALE).abs() < 1e-6, "{k}");
         let (k, share) = at_fifth(2.5);
         assert!(k < MIN_SCALE && k > MIN_SCALE_LARGE && share <= 1.0, "{k}: frames {share} of the time");
+        // under a fifth, then the scene gets lighter (1.7 times over at a
+        // fifth, where it would stay had it come from above): up only as
+        // far as its frames fit, not back to a fifth to run late there
+        let mut m = Motion::default();
+        m.first_fits(3214 * 1958, 1.0);
+        let whole = |times: f32| budget * times / (MIN_SCALE * MIN_SCALE);
+        run(&mut m, 200, 0.0, whole(2.5), budget, 1.0);
+        let low = m.scale;
+        run(&mut m, 400, 0.0, whole(1.7), budget, 1.0);
+        let share = whole(1.7) * m.scale * m.scale / budget;
+        assert!(m.scale > low && m.scale < MIN_SCALE && share <= 1.0, "{} from {low}: frames {share} of the time", m.scale);
+        // lighter still (it fits at a fifth and more): above a fifth again
+        run(&mut m, 400, 0.0, whole(0.5), budget, 1.0);
+        assert!(m.scale > MIN_SCALE, "{}", m.scale);
         // one of 250 ms a frame at a fifth of a 4K view (6.2 s whole): a
         // quarter of that at a tenth
         let mut m = Motion::default();
