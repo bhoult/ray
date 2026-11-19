@@ -38,6 +38,7 @@ pub enum Act {
     Headlight,
     Game,
     Record,
+    RecordAround,
     Preferences,
 }
 
@@ -91,6 +92,12 @@ pub const ACTIONS: &[Action] = &[
         name: "Record video",
         keys: &[key(Key::F10)],
         tip: "Start or stop recording the window as a video in the videos folder (~/Videos; Preferences change it): the interface, the pointer, game mode, whatever shows; with the microphone too when that is on (Preferences > Recording, or the File menu). The title bar shows the time while it records.",
+    },
+    Action {
+        act: Act::RecordAround,
+        name: "Record once around",
+        keys: &[],
+        tip: "A turntable video, in one go: the camera goes once round the selection (or what is in the middle of the view) while every frame of the turn is rendered whole (a steady recording, at the preferences' size and samples a frame), eight seconds of video that ends by itself and loops without a seam. F10 stops it early.",
     },
     Action { act: Act::Undo, name: "Undo", keys: &[cmd(Key::Z)], tip: "Take back the last edit (also what the physics moved)." },
     Action { act: Act::Redo, name: "Redo", keys: &[cmd_shift(Key::Z), cmd(Key::Y)], tip: "Do again what Undo took back." },

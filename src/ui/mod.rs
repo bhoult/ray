@@ -135,6 +135,7 @@ fn why_not(act: Act) -> &'static str {
         Act::Duplicate | Act::Delete | Act::Frame | Act::Copy | Act::Cut => "Select an object first.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
         Act::Recover => "No unsaved edits were kept for this scene.",
+        Act::RecordAround => "Not while recording, nor in game mode.",
         _ => "",
     }
 }
@@ -2158,6 +2159,27 @@ impl App {
         true
     }
 
+    /// File > Record once around: a steady recording of the camera going
+    /// once round (go_around), every frame a step of the turn: as many
+    /// frames as the turn's seconds at the video's rate, so the video ends
+    /// by itself where it began and loops without a seam. At the
+    /// preferences' size and samples a frame, nine tenths busy.
+    fn record_around(&mut self) {
+        let fps = self.config.video_fps.clamp(5, 120);
+        let [w, h] = self.config.video_size;
+        let size = if w > 0 && h > 0 { video_size(w as f32, h as f32) } else { video_size(self.view_px.0, self.view_px.1) };
+        let frames = (AROUND_SECS * fps as f32).round() as u64;
+        let mut steady = record::Steady::new(fps, self.config.video_steady_samples, size, Some(frames), self.now());
+        steady.load = 0.9;
+        match self.start_recording(Some(steady), self.config.video_quality) {
+            Ok(path) => {
+                self.go_around();
+                self.say(format!("recording once around: {frames} frames to {} (it ends by itself; F10 stops it early)", path.display()));
+            }
+            Err(e) => self.say(format!("cannot record: {e}")),
+        }
+    }
+
     /// View > Go once around: the camera goes once round the selection (the
     /// middle of it), or with none what is in the middle of the view, at an
     /// even pace, the view turned to it throughout: a turntable. In game
@@ -3638,6 +3660,7 @@ impl App {
                     }
                 }
             }
+            Act::RecordAround => self.record_around(),
             Act::Device => {
                 self.settings.device = self.settings.device.next();
                 self.say(format!("rendering on: {}", self.settings.device.label()));
@@ -3704,6 +3727,7 @@ impl App {
             Act::Duplicate | Act::Delete | Act::Frame | Act::Copy | Act::Cut => node,
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
+            Act::RecordAround => self.recorder.is_none() && self.game.is_none(),
             _ => true,
         }
     }
@@ -3982,6 +4006,7 @@ impl App {
                     ui.close();
                 }
                 self.item(ui, Act::Record);
+                self.item(ui, Act::RecordAround);
                 ui.checkbox(&mut self.config.microphone, "Record the microphone")
                     .on_hover_text("Recordings take in the system's default microphone (Settings > Sound > Input), for narrating. Takes effect at the next recording.");
                 let last = self.last_video.as_ref().map(|v| v.0.clone());
