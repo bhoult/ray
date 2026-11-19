@@ -535,6 +535,10 @@ pub struct Renderer {
     cpu_px: f32,
     cpu_out: u32,
     cpu_out_for: u32,
+    /// the GPU's pace and the scene's size (objects, volumes) when that
+    /// rest began: it ends when either is far from it (`rest_over`)
+    rest_gpu_px: f32,
+    rest_scene: (usize, usize),
     /// what each band cost the CPU the last time it traced it (cycles a
     /// sample; 0: it has not): the CPU takes the costliest of its bands
     /// first
@@ -563,6 +567,8 @@ impl Default for Renderer {
             cpu_px: 0.0,
             cpu_out: 0,
             cpu_out_for: 0,
+            rest_gpu_px: 0.0,
+            rest_scene: (0, 0),
             band_cost: Vec::new(),
         }
     }
@@ -674,6 +680,16 @@ fn cpu_sits_out(cpu: f32, gpu: f32, band: usize, all: usize) -> bool {
 /// it is found as slow again.
 const CPU_OUT: u32 = 120;
 const CPU_OUT_MOST: u32 = 1920;
+
+/// Whether the CPU's rest is over before its passes are: what it was
+/// decided on is no longer there. Another scene (as many objects and
+/// volumes as when the rest began is the same one, or near enough), or the
+/// GPU's pace at half or double what it was then (the view has turned to
+/// something else): the CPU's pace, not timed while it sits out, may be
+/// another too.
+fn rest_over(gpu: f32, gpu_then: f32, scene: (usize, usize), scene_then: (usize, usize)) -> bool {
+    scene != scene_then || !(gpu > gpu_then * 0.5 && gpu < gpu_then * 2.0)
+}
 
 /// How many chunks the GPU's `bands` bands of a pass of `pixels` pixels go
 /// in, at `pixel_ms` milliseconds a pixel last time (0: not known yet, a
@@ -950,6 +966,9 @@ impl Renderer {
             // (the CPU sits out the passes in which its one band would
             // keep the GPU's others waiting; now and then it is timed again)
             let band_samples = TILE * frame.pw * spp as usize;
+            if self.cpu_out > 0 && rest_over(self.gpu_px, self.rest_gpu_px, (scene.objects.len(), scene.volumes.len()), self.rest_scene) {
+                (self.cpu_out, self.cpu_out_for) = (0, 0);
+            }
             let sits_out = self.cpu_out > 0 && cpu_sits_out(self.cpu_px, self.gpu_px, band_samples, frame.pw * frame.ph * spp as usize);
             if sits_out {
                 self.cpu_out -= 1;
@@ -1106,6 +1125,7 @@ impl Renderer {
                 if cpu_sits_out(self.cpu_px, self.gpu_px, band_samples, frame.pw * frame.ph * spp as usize) {
                     self.cpu_out_for = (self.cpu_out_for * 2).clamp(CPU_OUT, CPU_OUT_MOST);
                     self.cpu_out = self.cpu_out_for;
+                    (self.rest_gpu_px, self.rest_scene) = (self.gpu_px, (scene.objects.len(), scene.volumes.len()));
                 } else {
                     (self.cpu_out, self.cpu_out_for) = (0, 0);
                 }
@@ -1574,6 +1594,11 @@ mod tests {
         // (a tenth to spare, and nothing timed yet says nothing)
         assert!(!cpu_sits_out(1.0, 1.0, 100, 95) && cpu_sits_out(1.0, 1.0, 100, 80));
         assert!(!cpu_sits_out(0.0, gpu, band, all) && !cpu_sits_out(cpu, 0.0, band, all));
+        // its rest ends early when another scene is open or the GPU's pace
+        // has moved to half or double (the view turned to something else)
+        assert!(!rest_over(gpu, gpu, (5, 0), (5, 0)) && !rest_over(gpu * 1.6, gpu, (5, 0), (5, 0)) && !rest_over(gpu * 0.6, gpu, (5, 0), (5, 0)));
+        assert!(rest_over(gpu, gpu, (12, 0), (5, 0)) && rest_over(gpu, gpu, (5, 1), (5, 0)));
+        assert!(rest_over(gpu * 2.5, gpu, (5, 0), (5, 0)) && rest_over(gpu * 0.4, gpu, (5, 0), (5, 0)));
     }
 
     /// The bands' order: all of them once, any run of it spread over the

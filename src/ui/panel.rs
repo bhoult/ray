@@ -164,7 +164,7 @@ impl App {
                 style::slider(
                     ui,
                     "moving: bounces",
-                    "While the view or the scene changes, a ray is followed through this many reflections and refractions at most (0: as many as bounces above). Deep glass is most of a moving frame's time, and little of what the later bounces add shows while the view moves: with fewer, it moves at more pixels. All of them again as soon as everything stops.",
+                    "While the view or the scene changes, a ray is followed through this many reflections and refractions at most (0: as many as bounces above). Deep glass is most of a moving frame's time, and little of what the later bounces add shows while the view moves: with fewer, it moves at more pixels. All of them again as soon as everything stops (a scene that never stops, with an emitter or bodies that never rest, is drawn with these for good: set 0 there to have them all). A recording of the window shows what the window shows.",
                     &mut s.motion_bounces,
                     0..=16,
                     false,

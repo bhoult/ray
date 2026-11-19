@@ -312,12 +312,13 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             let st = renderer.stats;
             let since = last_end.map_or(0.0, |t| (started - t).as_secs_f32() * 1000.0);
             eprintln!(
-                "pass: job {} {}x{} {}{} samples {} (+{}) trace {:.1} ms (GPU {:.0}% of rows in {:.1}, {} chunks, CPU {:.1}) post {:.1}, the pass {:.1} ms, {since:.1} ms after the last",
+                "pass: job {} {}x{} {}{} {} bounces, samples {} (+{}) trace {:.1} ms (GPU {:.0}% of rows in {:.1}, {} chunks, CPU {:.1}) post {:.1}, the pass {:.1} ms, {since:.1} ms after the last",
                 job.serial,
                 job.w,
                 job.h,
                 s.mode.label(),
                 if job.live { ", moving," } else { "" },
+                s.bounces,
                 st.samples,
                 s.spp,
                 st.trace_ms,

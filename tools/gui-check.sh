@@ -11,7 +11,8 @@
 #   once around; a path-traced view moving in direct light; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered;
 #   a flame's seed dragged with the pointer (a draft, then the flame in full);
-#   a scene opened in a large view (its first frame coarse).
+#   a scene opened in a large view (its first frame coarse); a moving view's
+#   bounces.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -237,7 +238,7 @@ v = json.load(open('saves/showcase.json')); v.setdefault('render', {})['mode'] =
 json.dump(v, open(sys.argv[1], 'w'))" "$tmp/fountain.json"
 prefs "$tmp/fountain"
 run fountain "$tmp/fountain.json" 130 RAY_TEST_CONFIG="$tmp/fountain" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
-if [ "$(still fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(still fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
+if [ "$(still fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(still fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
 
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
@@ -295,6 +296,20 @@ run first-frame saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/first" RAY_PASS_LOG
 px=$(awk '/test: open: opened/ { o = 1 } o && /^pass:/ && /moving/ { split($4, a, "x"); print a[1] * a[2]; exit }' "$tmp/first-frame.log")
 whole=$(awk '/test: open: opened/ { o = 1 } o && /^pass:/ && !/moving/ { split($4, a, "x"); w = a[1] * a[2] } END { print w + 0 }' "$tmp/first-frame.log")
 if [ -n "$px" ] && [ "$px" -le 600000 ] && [ "$px" -ge 150000 ] && [ "$whole" -ge 1500000 ]; then pass "a scene opened in a large view: its first frame has $px pixels, the view whole $whole"; else fail "a scene opened: its first frame has ${px:-no} pixels (the view whole $whole): $(grep -m1 'test: open' "$tmp/first-frame.log")"; fi
+
+# a moving view's bounces: a scene set to 8 (cornell) is traced with 4 while
+# a key is held and with all 8 once it is still; with motion_bounces 0, with
+# all 8 while it moves too (what each pass was traced with: the pass log)
+bounces() { awk -v want="$2" '/^pass:/ && (want == "moving") == ($0 ~ /moving/) { match($0, /[0-9]+ bounces/); c[substr($0, RSTART, RLENGTH)]++ } END { for (b in c) printf "%s%s", (n++ ? " " : ""), b; }' "$1"; }
+prefs "$tmp/bounces"
+run bounces saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/bounces" RAY_PASS_LOG=1 RAY_TEST_HOLD=d:20-60
+python3 -c "
+import json
+v = json.load(open('saves/cornell.json')); v['render']['motion_bounces'] = 0
+json.dump(v, open('$tmp/all-bounces.json', 'w'))"
+prefs "$tmp/bounces-all"
+run bounces-all "$tmp/all-bounces.json" 130 RAY_TEST_CONFIG="$tmp/bounces-all" RAY_PASS_LOG=1 RAY_TEST_HOLD=d:20-60
+if [ "$(bounces "$tmp/bounces.log" moving)" = "4 bounces" ] && [ "$(bounces "$tmp/bounces.log" still)" = "8 bounces" ] && [ "$(bounces "$tmp/bounces-all.log" moving)" = "8 bounces" ]; then pass "a moving view is traced with 4 of the 8 bounces set, a still one with all (and a moving one too with motion_bounces 0)"; else fail "a moving view's bounces: moving '$(bounces "$tmp/bounces.log" moving)', still '$(bounces "$tmp/bounces.log" still)', with motion_bounces 0 '$(bounces "$tmp/bounces-all.log" moving)'"; fi
 
 # a fractal flame's seed dragged with the pointer (its own events, as egui
 # sees a drag): a quick draft of the flame while the button is down, the
