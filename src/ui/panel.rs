@@ -204,6 +204,9 @@ impl App {
             style::props(ui, "post", |ui| {
                 style::slider(ui, "exposure", "Overall brightness, like a camera's exposure.", &mut s.exposure, 0.05..=16.0, true);
                 style::check(ui, "tone map (ACES)", "Film-like compression of bright light into the screen's range; off clips it.", &mut s.tonemap);
+                style::slider(ui, "saturation", "How strong the colours are: 1 as traced, 0 a grey picture, above 1 more vivid.", &mut s.saturation, 0.0..=2.0, false);
+                style::slider(ui, "contrast", "How far light and dark are apart, about the middle grey: 1 as traced, below 1 flatter, above 1 harder.", &mut s.contrast, 0.5..=2.0, false);
+                style::slider(ui, "warmth", "The picture's colour temperature: above 0 warmer (redder, less blue, as a low sun or a lamp), below 0 cooler. 0 as traced.", &mut s.warmth, -1.0..=1.0, false);
                 style::check(ui, "bloom", "Glow around very bright light (the sun, glints, emissive surfaces).", &mut s.bloom);
                 style::slider_if(ui, s.bloom, "bloom strength", "How strongly bright light glows: 1 as made, 0 none.", &mut s.bloom_strength, 0.0..=8.0, false);
                 style::slider_if(ui, s.bloom, "bloom threshold", "How bright light must be to glow (its brightness before exposure and tone mapping). Lower: more of the picture glows.", &mut s.bloom_threshold, 0.25..=32.0, true);

@@ -180,6 +180,14 @@ pub struct Settings {
     pub vignette: bool,
     /// ACES filmic tone map (off: clamp)
     pub tonemap: bool,
+    /// the picture's colour, after the tone map: how strong (1 as traced, 0
+    /// grey), and how far light and dark are apart about the middle grey (1
+    /// as traced)
+    pub saturation: f32,
+    pub contrast: f32,
+    /// its warmth, before the tone map: above 0 the light redder and less
+    /// blue (a lower colour temperature), below 0 the other way (-1 .. 1)
+    pub warmth: f32,
     /// the stars twinkle (in the post pass: the image keeps accumulating)
     pub twinkle: bool,
     /// a light at the camera (0 = off): it lights what the camera sees, so
@@ -241,6 +249,9 @@ impl Default for Settings {
             edge_aa: true,
             vignette: true,
             tonemap: true,
+            saturation: 1.0,
+            contrast: 1.0,
+            warmth: 0.0,
             twinkle: true,
             headlight: 0.0,
             headlight_reach: 25.0,
@@ -266,6 +277,9 @@ impl Settings {
             edge_aa: true,
             vignette: true,
             tonemap: true,
+            saturation: 1.0,
+            contrast: 1.0,
+            warmth: 0.0,
             twinkle: true,
             scale: 1.0,
             fast_motion: true,

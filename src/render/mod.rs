@@ -1389,6 +1389,60 @@ mod tests {
         assert!(draw(&Settings { aperture: 0.05, ..normals }, 2).0 == draw(&normals, 2).0);
     }
 
+    /// The picture's colour settings (saturation, contrast, warmth) act on
+    /// the traced image, so changing one goes on gathering samples; each
+    /// does what it says, and left alone they leave the picture to the bit.
+    #[test]
+    fn colour_settings_grade_the_picture() {
+        let (sc, cam) = small_scene();
+        let still = Waves::default();
+        let base = Settings { device: Device::Cpu, ..Settings::default() };
+        let mut r = Renderer::new();
+        let mut draw = |s: &Settings| {
+            r.render(&sc, &cam, s, 96, 64, 1, &View::default(), &still);
+            (r.frame.as_ref().unwrap().rgba(), r.stats.samples)
+        };
+        // (the same sample count for every picture compared: the fourth and
+        // on, which the edge smoothing no longer touches)
+        for _ in 0..4 {
+            draw(&base);
+        }
+        let px = |img: &[u8]| -> Vec<[f32; 3]> { img.chunks(4).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]).collect() };
+        let mean = |img: &[u8], c: usize| px(img).iter().map(|p| p[c]).sum::<f32>() / (img.len() / 4) as f32;
+        let spread = |img: &[u8]| {
+            let l: Vec<f32> = px(img).iter().map(|p| 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]).collect();
+            let m = l.iter().sum::<f32>() / l.len() as f32;
+            (l.iter().map(|v| (v - m) * (v - m)).sum::<f32>() / l.len() as f32).sqrt()
+        };
+        // every setting is tried on one more sample of the same image: the
+        // samples go on, the picture is the same but for the setting
+        let (plain, n) = draw(&base);
+        assert_eq!(n, 5);
+        let (grey, n) = draw(&Settings { saturation: 0.0, ..base });
+        assert_eq!(n, 6, "a colour setting does not start the image anew");
+        assert!(grey.chunks(4).all(|p| p[0] == p[1] && p[1] == p[2]), "saturation 0 is a grey picture");
+        assert!(plain.chunks(4).any(|p| p[0].abs_diff(p[2]) > 30), "(the scene has colour)");
+        let (vivid, _) = draw(&Settings { saturation: 1.8, ..base });
+        let colour = |img: &[u8]| px(img).iter().map(|p| (p[0] - p[2]).abs()).sum::<f32>();
+        assert!(colour(&vivid) > colour(&plain) * 1.2, "saturation above 1 is more vivid");
+        let (hard, _) = draw(&Settings { contrast: 1.6, ..base });
+        let (flat, _) = draw(&Settings { contrast: 0.6, ..base });
+        assert!(spread(&hard) > spread(&plain) * 1.15 && spread(&flat) < spread(&plain) * 0.85, "contrast: {} / {} / {}", spread(&flat), spread(&plain), spread(&hard));
+        let (warm, _) = draw(&Settings { warmth: 0.8, ..base });
+        let (cool, _) = draw(&Settings { warmth: -0.8, ..base });
+        assert!(mean(&warm, 0) > mean(&plain, 0) + 3.0 && mean(&warm, 2) < mean(&plain, 2) - 3.0, "warmer: more red, less blue");
+        assert!(mean(&cool, 0) < mean(&plain, 0) - 3.0 && mean(&cool, 2) > mean(&plain, 2) + 3.0, "cooler: the other way");
+        // left alone: the picture as it was (a fresh renderer, the same samples)
+        let mut again = Renderer::new();
+        let neutral = Settings { saturation: 1.0, contrast: 1.0, warmth: 0.0, ..base };
+        let mut last = Vec::new();
+        for _ in 0..5 {
+            again.render(&sc, &cam, &neutral, 96, 64, 1, &View::default(), &still);
+            last = again.frame.as_ref().unwrap().rgba();
+        }
+        assert!(last == plain);
+    }
+
     /// A pass that may be given up is traced in chunks (the GPU's bands) and
     /// by jobs that look whether to go on (the CPU's): left to finish, it
     /// draws exactly what a whole pass does, on either device.

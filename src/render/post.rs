@@ -20,6 +20,9 @@ const G: [f32; 5] = [0.2270, 0.1945, 0.1216, 0.0540, 0.0162];
 /// bloom_strength).
 const BLOOM_WEIGHT: [f32; 2] = [0.10, 0.16];
 const VIGNETTE: f32 = 0.55;
+/// How far `warmth` 1 moves the red and the blue, in stops (the red up by
+/// this, the blue down by it).
+const WARMTH: f32 = 0.4;
 const AA_THRESHOLD: f32 = 0.18;
 /// fraktal256's base exposure.
 const EXPOSURE: f32 = 0.5;
@@ -235,6 +238,13 @@ fn composite(s: &Settings, hdr: &[&[f32]; 3], bloom: &Bloom, w: usize, h: usize,
     let expo = EXPOSURE * s.exposure;
     let vignette = if s.vignette { VIGNETTE } else { 0.0 };
     let strength = s.bloom_strength.max(0.0);
+    // the picture's colour (left alone, the arithmetic is left out: the
+    // picture is to the bit what it was)
+    let warm = s.warmth != 0.0;
+    let k = s.warmth.clamp(-1.0, 1.0) * WARMTH;
+    let (gain_r, gain_b) = (F8::splat(k.exp2()), F8::splat((-k).exp2()));
+    let graded = s.saturation != 1.0 || s.contrast != 1.0;
+    let (saturation, contrast) = (F8::splat(s.saturation.clamp(0.0, 4.0)), F8::splat(s.contrast.clamp(0.0, 4.0)));
     // the bloom rows of an output row, in buffers each job keeps for its rows
     // (eight rows at least: rayon would otherwise split down to single rows)
     let bufs = || (vec![0.0f32; 3 * l0.stride], vec![0.0f32; 3 * l1.stride]);
@@ -308,13 +318,23 @@ fn composite(s: &Settings, hdr: &[&[f32]; 3], bloom: &Bloom, w: usize, h: usize,
             let dx = (lanes + x as f32) * inv_w - 0.5;
             let vig = (F8::one() - dx.mul_add(dx, dy2) * vignette) * expo;
             let [r, g, b] = col.map(|c| c * vig);
+            // ---- warmth: the red up and the blue down, or the other way
+            let (r, b) = if warm { (r * gain_r, b * gain_b) } else { (r, b) };
             // ---- ACES fit (or clamp), gamma 1/2, dither
             let hash = (I8::splat(ix as i32) + I8::iota()).mul_lo(I8::splat(0x9E37_79B1u32 as i32));
             let row_h = I8::splat(row as i32).mul_lo(I8::splat(0x85EB_CA77u32 as i32));
             let hash = (hash ^ row_h).mul_lo(I8::splat(0x9E37_79B1u32 as i32));
             let noise = (hash.shr::<9>() | 0x3f80_0000).cast_f8() - 1.5;
             let tone = |c: F8| if s.tonemap { aces(c) } else { c.max(F8::zero()).min(F8::one()).sqrt() };
-            let pack = |c: F8| tone(c).mul_add(F8::splat(255.0), noise).clamp(0.0, 255.0).round_i8();
+            let (mut r, mut g, mut b) = (tone(r), tone(g), tone(b));
+            // ---- saturation and contrast, on the picture as the screen has
+            // it: each colour from its grey, then all from the middle grey
+            if graded {
+                let grey = r * 0.2126 + g * 0.7152 + b * 0.0722;
+                let grade = |c: F8| ((c - grey).mul_add(saturation, grey) - 0.5).mul_add(contrast, F8::splat(0.5));
+                (r, g, b) = (grade(r), grade(g), grade(b));
+            }
+            let pack = |c: F8| c.mul_add(F8::splat(255.0), noise).clamp(0.0, 255.0).round_i8();
             let (ri, gi, bi) = (pack(r), pack(g), pack(b));
             let px = ri.shl::<16>() | gi.shl::<8>() | bi | 0xff00_0000u32 as i32;
             for (d, v) in dst[x..x + 8].iter_mut().zip(px.to_array()) {
