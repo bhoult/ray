@@ -145,6 +145,15 @@ import sys
 step, free = float(sys.argv[1]), float(sys.argv[2])
 sys.exit(0 if abs(step) >= 15 and abs(step / 15 - round(step / 15)) < 1e-6 and abs(free / 15 - round(free / 15)) > 0.05 and abs(step - free) <= 7.5 else 1)" "$(turned ring)" "$(turned ring-free)" 2> /dev/null; then pass "a ring dragged with Ctrl turns in steps of 15 degrees ($(turned ring); with Shift $(turned ring-free))"; else fail "a ring with Ctrl: $(turned ring) degrees, with Shift $(turned ring-free)"; fi
 
+# Ctrl + arrows nudge the selection: two presses right, three away and one
+# up are 20 cm in x, 30 cm away (-z from here) and 10 cm up; with Shift, a
+# centimetre a press
+prefs "$tmp/nudge"
+run nudge "$tmp/turn-box.json" 30 RAY_TEST_CONFIG="$tmp/nudge" RAY_TEST_SELECT=1 RAY_TEST_NUDGE=2,3,1
+prefs "$tmp/nudge-fine"
+run nudge-fine "$tmp/turn-box.json" 30 RAY_TEST_CONFIG="$tmp/nudge-fine" RAY_TEST_SELECT=1 RAY_TEST_NUDGE=-1,0,-2,1
+if grep -q "test: nudge: the object is at \[0.2, 0.5, -0.3\], unsaved edits true" "$tmp/nudge.log" && grep -q "test: nudge: the object is at \[-0.01, 0.38, 0.0\], unsaved edits true" "$tmp/nudge-fine.log"; then pass "Ctrl + arrows nudge the selection (10 cm; with Shift 1 cm)"; else fail "nudging: $(grep 'test: nudge' "$tmp/nudge.log" "$tmp/nudge-fine.log" | cut -c1-140 | tr '\n' ' ')"; fi
+
 # the axes in the view's corner: a click on an end looks from that side, the
 # camera gone round the point in the middle of the view, as far from it
 prefs "$tmp/axes"

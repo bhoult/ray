@@ -29,6 +29,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("mouse wheel", "Move toward or away from the point under the cursor: each notch takes 15% off the distance (or puts it back), so it gets finer the nearer you are and never goes through. The step is eased over a fifth of a second (Preferences > Mouse > smooth wheel)."),
     ("Shift + mouse wheel", "A plain step forward or back (0.3 x the fly speed a notch, [ and ] change it), through walls and all."),
     ("drag a handle", "The selected object's handles. Move (arrows): slide it along x, y or z (Ctrl: on a 10 cm grid). Rotate (rings): turn it freely; Shift: only about that ring's axis; Ctrl: about it in steps of 15 degrees. Scale (cube ends, its own axes): resize it evenly; Shift: stretch it along that axis only. It then stays where it is put until dropped."),
+    ("Ctrl + arrows, Ctrl + Page Up / Down", "Nudge the selected object 10 cm: left / right and away / toward along the world's axis nearest that way in the view, Page Up / Down up and down. With Shift, a centimetre."),
     ("W A S D", "Fly forward, left, back, right. Flying slows down toward whatever is ahead and stops short of it (a fractal's crevices too)."),
     ("R / F (Space / C)", "Fly up / down."),
     ("Q / E, arrows", "Turn left / right; ↑ / ↓ look up / down. While carrying, the arrows move and tip what you carry instead."),

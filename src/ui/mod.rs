@@ -3502,6 +3502,25 @@ impl App {
             }
             return;
         }
+        // Ctrl + arrows nudge the selected object: left / right and away /
+        // toward along the world's axis nearest that way in the view, Page
+        // Up / Down up and down; 10 cm a press, with Shift a centimetre.
+        // (Without Ctrl the arrows look around; Ctrl + Alt + arrows are
+        // the desktop's, for its workspaces.)
+        // (with Shift first: a press with it would pass for one without,
+        // as egui matches keys)
+        for (extra, step) in [(egui::Modifiers::SHIFT, 0.01f32), (egui::Modifiers::NONE, 0.1)] {
+            let m = egui::Modifiers::COMMAND | extra;
+            let count = |key: egui::Key| ctx.input_mut(|i| i.count_and_consume_key(m, key)) as i32;
+            let (right, away, up) = (
+                count(egui::Key::ArrowRight) - count(egui::Key::ArrowLeft),
+                count(egui::Key::ArrowUp) - count(egui::Key::ArrowDown),
+                count(egui::Key::PageUp) - count(egui::Key::PageDown),
+            );
+            if (right, away, up) != (0, 0, 0) {
+                self.nudge(right, away, up, step);
+            }
+        }
         // the clipboard (egui hands Ctrl+C, Ctrl+X and Ctrl+V on as events of
         // their own, the last with the clipboard's text)
         let clips: Vec<egui::Event> = ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))).cloned().collect());
@@ -3859,6 +3878,35 @@ impl App {
             self.sel = next;
             self.lost_bodies();
         }
+    }
+
+    /// Moves the selected object `step` metres a count: `right` along the
+    /// world's horizontal axis nearest the view's right, `away` along the
+    /// one nearest the way the view looks, `up` straight up (Ctrl + arrows,
+    /// Page Up / Down; with Shift a centimetre). It stays where it is put,
+    /// as after a handle's drag.
+    fn nudge(&mut self, right: i32, away: i32, up: i32, step: f32) {
+        let Selection::Node { top, .. } = self.sel else { return };
+        if self.doc.node(top, &[]).and_then(|n| n.get("locked")).and_then(serde_json::Value::as_bool) == Some(true) {
+            self.say("this object is locked (its inspector unlocks it)");
+            return;
+        }
+        let [f, r, _] = self.cam.basis();
+        // (the world's x or z, whichever the direction is nearer)
+        let axis = |v: Vec3| if v.x.abs() >= v.z.abs() { Vec3::new(v.x.signum(), 0.0, 0.0) } else { Vec3::new(0.0, 0.0, v.z.signum()) };
+        let d = (axis(r) * right as f32 + axis(f) * away as f32 + Vec3::Y * up as f32) * step;
+        let p = self.position_of(top) + d;
+        self.doc.checkpoint(false);
+        let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) else { return };
+        n.insert("position".into(), doc::vec3([p.x, p.y, p.z].map(|v| (v as f64 * 1000.0).round() / 1000.0)));
+        self.doc.touch();
+        // (left where it is put, not falling from there)
+        if let Some(i) = self.world.find(top) {
+            self.world.bodies.swap_remove(i);
+        }
+        self.placed.0.insert(top);
+        let along: Vec<String> = [("x", d.x), ("y", d.y), ("z", d.z)].iter().filter(|a| a.1 != 0.0).map(|(n, v)| format!("{v:+.2} m in {n}")).collect();
+        self.say(format!("moved {} (Ctrl + arrows, Page Up / Down; with Shift a centimetre)", along.join(", ")));
     }
 
     fn duplicate(&mut self) {
@@ -4510,6 +4558,20 @@ impl eframe::App for App {
             raw.events.push(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         }
         self.inject_held(raw);
+        // RAY_TEST_NUDGE (see test_hook): its key presses at frame 20
+        if self.frames == 20
+            && let Ok(v) = std::env::var("RAY_TEST_NUDGE")
+        {
+            let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            let get = |i: usize| n.get(i).copied().unwrap_or(0);
+            let modifiers = egui::Modifiers::COMMAND | if get(3) == 1 { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            raw.modifiers = modifiers;
+            for (count, plus, minus) in [(get(0), egui::Key::ArrowRight, egui::Key::ArrowLeft), (get(1), egui::Key::ArrowUp, egui::Key::ArrowDown), (get(2), egui::Key::PageUp, egui::Key::PageDown)] {
+                for _ in 0..count.abs() {
+                    raw.events.push(egui::Event::Key { key: if count > 0 { plus } else { minus }, physical_key: None, pressed: true, repeat: false, modifiers });
+                }
+            }
+        }
         // RAY_TEST_WHEEL=notches: the pointer over the middle of the view at
         // frame 19, the wheel turned that many notches at frame 20 (tests)
         if let Ok(n) = std::env::var("RAY_TEST_WHEEL")
@@ -4886,6 +4948,19 @@ impl eframe::App for App {
                 let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
                 eprintln!("test: look from {}: the camera is {:.3} m from the point, toward ({:.3}, {:.3}, {:.3}); yaw {:.1}, pitch {:.1} degrees; gliding {}", v.trim(), far, d[0] / far, d[1] / far, d[2] / far, self.cam.yaw.to_degrees(), self.cam.pitch.to_degrees(), !self.glides.is_empty());
             }
+        }
+        // RAY_TEST_NUDGE=right,away,up[,keys]: at frame 20 those key presses
+        // (Ctrl + arrows right / up, Page Up; negative: the other way; keys:
+        // 1 with Shift), through the input; the selected object's position
+        // at frame 24 (tests)
+        if let Ok(v) = std::env::var("RAY_TEST_NUDGE") {
+            let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if self.frames == 24
+                && let Selection::Node { top, .. } = self.sel
+            {
+                eprintln!("test: nudge: the object is at {:?}, unsaved edits {}", self.position_of(top).to_array(), self.doc.dirty);
+            }
+            let _ = n;
         }
         // RAY_TEST_AROUND=1: View > Go once around at frame 20; a second
         // later, how far the camera is from the point it goes round and how
