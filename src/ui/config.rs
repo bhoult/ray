@@ -43,6 +43,9 @@ pub struct Config {
     /// mouse look, times the usual speed; and up and down the other way
     pub look_speed: f32,
     pub invert_look: bool,
+    /// the wheel's steps toward a point are eased over a fraction of a
+    /// second (off: each notch moves the camera at once)
+    pub smooth_wheel: bool,
     /// the interface's size (1: as the desktop has it)
     pub ui_scale: f32,
     /// a scene changed on disk without unsaved edits is loaded again
@@ -77,6 +80,7 @@ impl Default for Config {
             quick_save: "saves/quicksave.json".into(),
             look_speed: 1.0,
             invert_look: false,
+            smooth_wheel: true,
             ui_scale: 1.0,
             auto_reload: true,
             cpu_share: 0.9,
@@ -267,6 +271,7 @@ impl App {
             style::props_wide(ui, PREFS_LABEL_W, "prefs mouse", |ui| {
                 style::slider(ui, "look speed", "How fast the view turns with the mouse (looking around and in game mode), times the usual.", &mut c.look_speed, 0.2..=4.0, true);
                 style::check(ui, "invert up / down", "Moving the mouse up looks down, as in a flight simulator.", &mut c.invert_look);
+                style::check(ui, "smooth wheel", "The mouse wheel's steps toward (or away from) a point are eased over a fifth of a second, a short glide instead of a jump. Off: each notch moves the camera at once.", &mut c.smooth_wheel);
             });
         });
         style::section(ui, "prefs interface", "Interface", true, |ui| {

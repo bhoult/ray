@@ -519,6 +519,8 @@ impl App {
         self.level_view();
         if let Some(p) = a.get("position").and_then(doc::as_vec3) {
             self.cam.set_exact(p);
+            // (put there: a wheel's glide in hand would carry it on)
+            self.stop_dolly();
         }
         if let Some(t) = v3("look_at") {
             let d = (t - self.cam.pos).normalize();

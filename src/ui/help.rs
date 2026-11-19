@@ -24,7 +24,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("left drag elsewhere", "Look around (also middle drag)."),
     ("Alt + left drag", "Orbit: turn the view about the point under the cursor as the drag began (marked while it turns), which stays where it is in the view; with nothing there, about a point ahead."),
     ("right drag", "Pan: slide the camera sideways and up or down; the point you grabbed follows the cursor."),
-    ("mouse wheel", "Move toward or away from the point under the cursor: each notch takes 15% off the distance (or puts it back), so it gets finer the nearer you are and never goes through."),
+    ("mouse wheel", "Move toward or away from the point under the cursor: each notch takes 15% off the distance (or puts it back), so it gets finer the nearer you are and never goes through. The step is eased over a fifth of a second (Preferences > Mouse > smooth wheel)."),
     ("Shift + mouse wheel", "A plain step forward or back (0.3 x the fly speed a notch, [ and ] change it), through walls and all."),
     ("drag a handle", "The selected object's handles. Move (arrows): slide it along x, y or z (Ctrl: on a 10 cm grid). Rotate (rings): turn it freely; Shift: only about that ring's axis. Scale (cube ends, its own axes): resize it evenly; Shift: stretch it along that axis only. It then stays where it is put until dropped."),
     ("W A S D", "Fly forward, left, back, right. Flying slows down toward whatever is ahead and stops short of it (a fractal's crevices too)."),

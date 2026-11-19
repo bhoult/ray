@@ -617,6 +617,8 @@ pub struct App {
     test_drag: Option<TestDrag>,
     /// RAY_TEST_ORBIT: the point the view is turning about
     test_orbit: Option<[f64; 3]>,
+    /// RAY_TEST_WHEEL: where the camera was as the wheel turned
+    test_wheel: Option<[f64; 3]>,
     file_dialog: Option<FileDialog>,
     /// the control socket (the MCP server's way in), and screenshots it
     /// asked for that wait for the image to settle
@@ -654,6 +656,10 @@ pub struct App {
     defaults_cache: Option<inspector::DefaultsCache>,
     /// when the right button started charging a throw
     charge: Option<Instant>,
+    /// what is left of the wheel's steps for the camera to move (it eases
+    /// there: Config::smooth_wheel), and when the rest is taken at once
+    dolly: [f64; 3],
+    dolly_until: Instant,
     /// when the view or the scene last changed (fast-while-moving), and what
     /// they were then: the camera, the document, the settings that change
     /// the traced image
@@ -771,6 +777,24 @@ const TEST_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667)
 /// How long after the last input someone is taken to be at the controls.
 const ALERT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The wheel's eased step: how long it takes to cover 63% of what is left
+/// (95% after three times this, all of it after six).
+const DOLLY_SECS: f32 = 0.06;
+
+/// The share of what is left that an eased move covers in `dt` seconds, when
+/// it covers 63% every `tau`.
+fn ease_share(dt: f32, tau: f32) -> f32 {
+    1.0 - (-dt.max(0.0) / tau.max(1e-6)).exp()
+}
+
+/// The wheel's step toward a point `t` metres off for `notches` notches,
+/// `going` metres of earlier steps still to be moved: each notch takes 15%
+/// off the distance that will be left (back: puts it on again), so however
+/// fast the notches come the camera stops short of the point.
+fn wheel_step(t: f32, going: f32, notches: f32) -> f32 {
+    (t - going).max(0.0) * (1.0 - 0.85f32.powf(notches))
+}
+
 /// The most pixels a frame may have (about 12 MP, e.g. 4620 x 2600; memory
 /// and the texture stay reasonable) and the longest side (the GPU's texture limit).
 const MAX_PIXELS: f32 = 12.0e6;
@@ -868,6 +892,7 @@ impl App {
             placed: Default::default(),
             test_drag: None,
             test_orbit: None,
+            test_wheel: None,
             file_dialog: None,
             remote: if std::env::var_os("RAY_NO_SOCKET").is_some() { None } else { remote::Remote::start(ctx.clone()) },
             shots: Vec::new(),
@@ -879,6 +904,8 @@ impl App {
             shown_serial: 0,
             world: physics::World::default(),
             charge: None,
+            dolly: [0.0; 3],
+            dolly_until: Instant::now(),
             last_change: Instant::now(),
             last_pose: [0.0; 18],
             last_version: 0,
@@ -1254,6 +1281,7 @@ impl App {
         self.compiled = self.doc.version;
         self.compiled_emit = self.emitters.version;
         self.cam = crate::start_camera(&self.scene);
+        self.stop_dolly();
         self.speed = self.scene.camera.speed;
         self.say(format!("opened {}", self.path.display()));
         if let Some(m) = &moment {
@@ -1775,6 +1803,7 @@ impl App {
 
     /// Into game mode: a walker whose eye is where the camera is.
     fn enter_game(&mut self) {
+        self.stop_dolly();
         self.level_view();
         let cam = self.view_cam();
         let eye = cam.exact();
@@ -2495,12 +2524,43 @@ impl App {
             // With Shift (or nothing under the cursor) a step by the fly
             // speed, through whatever is there
             let hit = if through { None } else { pick_ray(&self.scene, &c, &self.settings, c.pos, d) };
+            // (what an eased step still has to move counts as moved: the
+            // distance is from where the camera is going, so that notches
+            // in quick succession stop short of the point as slow ones do)
+            let going = (self.dolly[0] * d.x as f64 + self.dolly[1] * d.y as f64 + self.dolly[2] * d.z as f64) as f32;
             let step = match hit {
-                Some(p) => p.t * (1.0 - 0.85f32.powf(notches)),
+                Some(p) => wheel_step(p.t, going, notches),
                 None => self.speed * 0.3 * notches,
             };
-            self.cam.translate(d * step);
+            if self.config.smooth_wheel {
+                for (left, v) in self.dolly.iter_mut().zip((d * step).to_array()) {
+                    *left += v as f64;
+                }
+                self.dolly_until = Instant::now() + std::time::Duration::from_secs_f32(DOLLY_SECS * 6.0);
+            } else {
+                self.cam.translate(d * step);
+            }
         }
+        self.dolly_step(dt);
+    }
+
+    /// Moves the camera a share of what the wheel's eased steps have left:
+    /// the same share every moment (63% every DOLLY_SECS), the last of it at
+    /// once when the glide's time is up.
+    fn dolly_step(&mut self, dt: f32) {
+        if self.dolly == [0.0; 3] {
+            return;
+        }
+        let k = if Instant::now() >= self.dolly_until { 1.0 } else { ease_share(dt, DOLLY_SECS) as f64 };
+        let step = self.dolly.map(|v| v * k);
+        self.cam.translate(Vec3::new(step[0] as f32, step[1] as f32, step[2] as f32));
+        self.dolly = if k >= 1.0 { [0.0; 3] } else { std::array::from_fn(|i| self.dolly[i] - step[i]) };
+    }
+
+    /// The camera was put somewhere (another scene, a start view, a command):
+    /// what the wheel's glide had left is dropped.
+    pub(super) fn stop_dolly(&mut self) {
+        self.dolly = [0.0; 3];
     }
 
     /// Where world point `p` is on the screen (None behind the camera).
@@ -2933,7 +2993,10 @@ impl App {
             Act::Reset => self.reset_scene(),
             Act::Pause => self.pause(self.paused.is_none()),
             Act::Frame => self.frame_selected(),
-            Act::StartView => self.cam = crate::start_camera(&self.scene),
+            Act::StartView => {
+                self.cam = crate::start_camera(&self.scene);
+                self.stop_dolly();
+            }
             Act::GetOut => self.get_out(),
             Act::Panels => {
                 let on = !(self.show_scene || self.show_render || self.show_perf);
@@ -3156,6 +3219,7 @@ impl App {
         let (sp, cp) = self.cam.pitch.sin_cos();
         let f = Vec3::new(-sy * cp, sp, -cy * cp);
         self.cam.place(c - f * dist.max(0.5));
+        self.stop_dolly();
     }
 
     /// Out of whatever the camera is inside, or in game mode the walker is
@@ -3739,6 +3803,18 @@ impl eframe::App for App {
             raw.events.push(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         }
         self.inject_held(raw);
+        // RAY_TEST_WHEEL=notches: the pointer over the middle of the view at
+        // frame 19, the wheel turned that many notches at frame 20 (tests)
+        if let Ok(n) = std::env::var("RAY_TEST_WHEEL")
+            && let Ok(notches) = n.trim().parse::<f32>()
+        {
+            if self.frames == 19 {
+                raw.events.push(egui::Event::PointerMoved(self.view_rect.center()));
+            } else if self.frames == 20 {
+                raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 50.0 * notches), modifiers: egui::Modifiers::NONE });
+                self.test_wheel = Some(self.cam.exact());
+            }
+        }
         // RAY_TEST_HOLD=key:from-to,...: keys held over those frames (w, a,
         // s, d, r, f, space, shift; lmb, rmb: the mouse buttons), through
         // this same path (tests)
@@ -4032,6 +4108,15 @@ impl eframe::App for App {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
         }
+        // (RAY_TEST_WHEEL: how far the camera has come, a frame after the
+        // wheel turned and a second after)
+        if let Some(from) = self.test_wheel
+            && matches!(self.frames, 21 | 80)
+        {
+            let e = self.cam.exact();
+            let moved = ((e[0] - from[0]).powi(2) + (e[1] - from[1]).powi(2) + (e[2] - from[2]).powi(2)).sqrt();
+            eprintln!("test: wheel: at frame {} the camera has moved {moved:.4} m", self.frames);
+        }
         // RAY_TEST_ORBIT=degrees: from frame 20 the view turns about the
         // point in its middle, by that much over twenty frames, as an Alt +
         // drag begun there (tests: the point stays in the middle)
@@ -4101,7 +4186,7 @@ impl eframe::App for App {
         // render thread asks for a frame with each image), so it is not
         // redrawn for nothing meanwhile
         let water_moves = self.waves_moving() || (self.scene.water.is_some() && !self.world.ripples.is_empty());
-        if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves {
+        if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves || self.dolly != [0.0; 3] {
             ctx.request_repaint_after(self.tick().saturating_sub(self.last.elapsed()));
         } else if self.active() {
             // (the view stood still a moment ago: a frame as that moment
@@ -4357,6 +4442,35 @@ mod tests {
         assert_eq!(super::first_sentence("No full stop here", 110), "No full stop here");
         let cut = super::first_sentence(&"word ".repeat(40), 20);
         assert!(cut.ends_with('…') && cut.chars().count() <= 21, "{cut}");
+    }
+
+    /// The wheel's eased step: an even share of what is left each moment,
+    /// whatever the frames' length, all of it in the end; and notches in
+    /// quick succession, each counted from where the camera is going, stop
+    /// as short of the point as the same notches taken one by one.
+    #[test]
+    fn the_wheel_eases_and_stops_short() {
+        use super::{DOLLY_SECS, ease_share, wheel_step};
+        // 63% in one time constant, in one frame or in ten
+        let one = ease_share(DOLLY_SECS, DOLLY_SECS);
+        assert!((one - 0.632).abs() < 1e-3);
+        let mut left = 1.0f32;
+        for _ in 0..10 {
+            left -= left * ease_share(DOLLY_SECS / 10.0, DOLLY_SECS);
+        }
+        assert!((1.0 - left - one).abs() < 1e-4, "the share does not depend on the frames: {}", 1.0 - left);
+        assert!(ease_share(1.0, DOLLY_SECS) > 0.9999 && ease_share(0.0, DOLLY_SECS) == 0.0);
+        // one notch: 15% of the distance; back: what puts it on again
+        assert!((wheel_step(10.0, 0.0, 1.0) - 1.5).abs() < 1e-5);
+        assert!((8.5 - wheel_step(8.5, 0.0, -1.0) - 10.0).abs() < 1e-4, "a notch back from 8.5 m is 10 m off again");
+        // forty notches before the camera has moved at all: the steps add
+        // up to less than the distance, the same as forty taken in turn
+        let (mut going, mut taken) = (0.0f32, 10.0f32);
+        for _ in 0..40 {
+            going += wheel_step(10.0, going, 1.0);
+            taken -= wheel_step(taken, 0.0, 1.0);
+        }
+        assert!(going < 10.0 && (10.0 - going - taken).abs() < 1e-3, "{going} of 10 m, {taken} left taken in turn");
     }
 
     #[test]

@@ -5,8 +5,8 @@
 #   screenshots of the view, and of the whole window when the preference says
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
-#   sending a crate off; the scene held still gathering samples; orbit;
-#   copy and paste.
+#   sending a crate off; the scene held still gathering samples; the wheel's
+#   eased step; orbit; copy and paste.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -82,6 +82,19 @@ prefs "$tmp/going"
 run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=120
 going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
 if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples ($held; $going with its fountain running)"; else fail "held still: ${held:-?} samples, ${going:-?} with the fountain running"; fi
+
+# the wheel: a notch toward the point in the middle of the view is eased (a
+# part of the step after one frame, all of it a second later), and with the
+# preference off it is taken at once; both come as far
+prefs "$tmp/wheel"
+run wheel saves/fractals.json 90 RAY_TEST_CONFIG="$tmp/wheel" RAY_TEST_WHEEL=1
+prefs "$tmp/jump" ', "smooth_wheel": false'
+run jump saves/fractals.json 90 RAY_TEST_CONFIG="$tmp/jump" RAY_TEST_WHEEL=1
+moved() { grep -o "at frame $2 the camera has moved [0-9.]*" "$tmp/$1.log" | grep -o "[0-9.]*$"; }
+if python3 -c "
+import sys
+first, eased, at_once, jumped = (float(v) for v in sys.argv[1:5])
+sys.exit(0 if 0.1 * eased < first < 0.6 * eased and abs(eased - jumped) < 1e-3 * jumped and abs(at_once - jumped) < 1e-3 * jumped and jumped > 0.1 else 1)" "$(moved wheel 21)" "$(moved wheel 80)" "$(moved jump 21)" "$(moved jump 80)" 2> /dev/null; then pass "the wheel's step is eased ($(moved wheel 21) m after a frame, $(moved wheel 80) m in the end), or at once with the preference off"; else fail "the wheel: eased $(moved wheel 21) then $(moved wheel 80), at once $(moved jump 21) then $(moved jump 80)"; fi
 
 # orbit: the view turned 70 degrees about the point in its middle keeps
 # that point in the middle
