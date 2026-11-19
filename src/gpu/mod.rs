@@ -21,7 +21,16 @@ pub struct FrameParams {
     pub patches: Vec<(u32, Vec<u32>)>,
     /// the frame's mode and flags (the kernel built for them draws it)
     pub spec: Spec,
+    /// the samples a pixel gets in this pass, and where in `words` the two
+    /// words are that say which of them a dispatch draws (lib.wgsl's Frame
+    /// `part` and `sample`; `sample` holds the pass's first)
+    pub spp: u32,
+    pub sample_at: usize,
 }
+
+/// lib.wgsl's PART_ADD and PART_MORE.
+const PART_ADD: u32 = 1;
+const PART_MORE: u32 = 2;
 
 /// A mode and lighting flags (lib.wgsl's Frame `mode` and `flags`) that a
 /// kernel is built for: lib.wgsl's SPEC_MODE and SPEC_FLAGS, so that the
@@ -93,6 +102,10 @@ pub struct Gpu {
     terrain_buf: Option<wgpu::Buffer>,
     bands_buf: Option<wgpu::Buffer>,
     out_buf: Option<wgpu::Buffer>,
+    /// the samples' sum so far within a pass of several samples (lib.wgsl's
+    /// A): as large as the output's pixels need once such a pass is drawn,
+    /// a few bytes until then
+    sum_buf: Option<wgpu::Buffer>,
     /// the readback buffers: one for a frame traced whole, one for each
     /// chunk of a frame traced in chunks (the next chunk is traced while
     /// the last waits to be read)
@@ -150,6 +163,7 @@ impl Gpu {
                 storage(3, true),
                 storage(4, false),
                 storage(5, true),
+                storage(6, false),
             ],
         });
         let pipeline_layout =
@@ -178,6 +192,7 @@ impl Gpu {
             terrain_buf: None,
             bands_buf: None,
             out_buf: None,
+            sum_buf: None,
             staging: Vec::new(),
             uniform,
             bind: None,
@@ -435,9 +450,12 @@ impl Gpu {
     }
 
     /// Makes sure the band and output buffers and readback buffer `slot`
-    /// hold `bands` bands of `width` pixels.
-    fn reserve(&mut self, bands: usize, width: u32, slot: usize) {
+    /// hold `bands` bands of `width` pixels, and (`sums`: the pass has
+    /// several samples) the buffer of the samples' sums.
+    fn reserve(&mut self, bands: usize, width: u32, slot: usize, sums: bool) {
         let out_bytes = (bands * 16 * width as usize * 8).max(64) as u64;
+        // (16 bytes a pixel; without such a pass, something to bind)
+        let sum_bytes = if sums { out_bytes * 2 } else { 64 };
         let grow = |b: &Option<wgpu::Buffer>, size: u64| b.as_ref().is_none_or(|b| b.size() < size);
         if grow(&self.bands_buf, (bands * 4).max(16) as u64) {
             self.bands_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -453,6 +471,15 @@ impl Gpu {
                 label: Some("ray out"),
                 size: out_bytes,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+            self.bind = None;
+        }
+        if grow(&self.sum_buf, sum_bytes) {
+            self.sum_buf = Some(self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ray sums"),
+                size: sum_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
                 mapped_at_creation: false,
             }));
             self.bind = None;
@@ -485,6 +512,7 @@ impl Gpu {
                     entry(3, self.bands_buf.as_ref().unwrap()),
                     entry(4, self.out_buf.as_ref().unwrap()),
                     entry(5, self.scene_buf.as_ref().unwrap()),
+                    entry(6, self.sum_buf.as_ref().unwrap()),
                 ],
             }));
         }
@@ -494,29 +522,49 @@ impl Gpu {
     /// into readback buffer `slot` (0 for a frame traced whole; a frame
     /// traced in chunks gives each chunk its own, so that one chunk can be
     /// traced while another waits to be read).
+    ///
+    /// A pass of several samples is a dispatch a sample, each adding to the
+    /// sums the one before left on the GPU (lib.wgsl's A) and the last
+    /// writing the output, so there is still one readback. The kernel
+    /// looping over the samples instead drew the same picture several times
+    /// slower: a showcase sample at 1920 x 1080 took 27 ms in a dispatch of
+    /// its own and 119 ms as one of sixteen in a loop
+    /// (docs/GPU_PERFORMANCE.md). The dispatches are submitted one by one:
+    /// each sees the frame block as written just before it.
     pub fn dispatch(&mut self, params: &FrameParams, bands: &[u32], slot: usize) -> Option<Pending> {
         if self.kernel(params.spec).is_none() || self.scene_buf.is_none() {
             return None;
         }
-        self.reserve(bands.len(), params.width, slot);
+        let spp = params.spp.max(1);
+        self.reserve(bands.len(), params.width, slot, spp > 1);
         let rows = bands.len() as u32 * 16;
-        self.queue.write_buffer(&self.uniform, 0, bytemuck_words(&params.words));
         if let Some(scene) = &self.scene_buf {
             for (at, v) in &params.patches {
                 self.queue.write_buffer(scene, *at as u64 * 4, bytemuck_words(v));
             }
         }
         self.queue.write_buffer(self.bands_buf.as_ref()?, 0, bytemuck_words(bands));
-        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ray") });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ray"), timestamp_writes: None });
-            pass.set_pipeline(self.kernel(params.spec)?);
-            pass.set_bind_group(0, self.bind.as_ref(), &[]);
-            pass.dispatch_workgroups(params.width.div_ceil(8), rows.div_ceil(8), 1);
-        }
         let bytes = rows as u64 * params.width as u64 * 8;
-        enc.copy_buffer_to_buffer(self.out_buf.as_ref()?, 0, self.staging.get(slot)?, 0, bytes);
-        let index = self.queue.submit([enc.finish()]);
+        let mut words = params.words.clone();
+        let first = *words.get(params.sample_at + 1)?;
+        let mut index = None;
+        for k in 0..spp {
+            words[params.sample_at] = if k > 0 { PART_ADD } else { 0 } | if k + 1 < spp { PART_MORE } else { 0 };
+            words[params.sample_at + 1] = first + k;
+            self.queue.write_buffer(&self.uniform, 0, bytemuck_words(&words));
+            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ray") });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("ray"), timestamp_writes: None });
+                pass.set_pipeline(self.kernel(params.spec)?);
+                pass.set_bind_group(0, self.bind.as_ref(), &[]);
+                pass.dispatch_workgroups(params.width.div_ceil(8), rows.div_ceil(8), 1);
+            }
+            if k + 1 == spp {
+                enc.copy_buffer_to_buffer(self.out_buf.as_ref()?, 0, self.staging.get(slot)?, 0, bytes);
+            }
+            index = Some(self.queue.submit([enc.finish()]));
+        }
+        let index = index?;
         let mapped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = mapped.clone();
         self.staging.get(slot)?.slice(..bytes).map_async(wgpu::MapMode::Read, move |r| {

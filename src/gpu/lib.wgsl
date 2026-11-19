@@ -21,7 +21,8 @@ struct Frame {
     fog_col: vec3f, ao_radius: f32,
     water_col: vec3f, water_level: f32,
     mode: u32, bounces: u32, max_steps: u32, flags: u32,
-    shadow_hardness: f32, spp: u32, sample_base: u32, width: u32,
+    /// (part: PART_ADD, PART_MORE; sample: the one sample this dispatch draws)
+    shadow_hardness: f32, part: u32, sample: u32, width: u32,
     n_objects: u32, off_objects: u32, n_nodes: u32, off_nodes: u32,
     off_items: u32, n_unbounded: u32, off_unbounded: u32, off_mats: u32,
     n_lights: u32, off_lights: u32, n_emitters: u32, off_emitters: u32,
@@ -57,6 +58,17 @@ struct Frame {
 /// NURBS patches start on a multiple of 4 words (gpu/codegen.rs), so one
 /// vec4 load fetches what four scalar ones did
 @group(0) @binding(5) var<storage, read> S4: array<vec4f>;
+/// A pass of several samples is drawn a sample to a dispatch (gpu/mod.rs
+/// Gpu::dispatch: looping over them here cost each sample up to four times
+/// as much): the samples' sum so far for each pixel of the bands being
+/// traced, as bits, and in w the first sample's object.
+@group(0) @binding(6) var<storage, read_write> A: array<vec4<u32>>;
+
+/// Frame.part: this dispatch's sample is added to the sum in A (it is not
+/// the pass's first); more samples follow, and the sum stays in A (it is
+/// not the last, which writes O).
+const PART_ADD: u32 = 1u;
+const PART_MORE: u32 = 2u;
 
 // flags
 const F_SHADOWS: u32 = 1u;
@@ -3320,32 +3332,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let band = B[gid.y / 16u];
     let row_i = band * 16u + gid.y % 16u;
     let pix = row_i * F.width + x;
-    var sum = vec3f(0.0);
-    var obj = -1;
-    for (var k = 0u; k < F.spp; k++) {
-        let smp = F.sample_base + k;
-        let j = jitter(smp, pix);
-        let vv = (j.y + f32(row_i)) * F.ky + F.by;
-        let px = (f32(x) + j.x) * F.kx + F.bx;
-        var d = normalize(F.cam_r * px + F.cam_u * vv + F.cam_f);
-        // depth of field: from a point on the lens, toward where the
-        // pinhole's ray meets the plane in focus
-        var o = F.cam_pos;
-        if (F.lens_r > 0.0 && smp > 0u) {
-            let l = lens(smp, pix) * F.lens_r;
-            let off = F.cam_r * l.x + F.cam_u * l.y;
-            d = normalize(d * (F.focus / dot(d, F.cam_f)) - off);
-            o = F.cam_pos + off;
-        }
-        rng_init(pix, smp);
-        THR_K = thr_jitter(smp, pix);
-        let s = render_sample(o, d, F.cone);
-        // the CPU's NaN and firefly guard
-        let c = select(s.col, vec3f(0.0), s.col != s.col);
-        sum += clamp(c, vec3f(0.0), vec3f(256.0));
-        if (k == 0u) {
-            obj = s.obj;
-        }
+    let smp = F.sample;
+    let j = jitter(smp, pix);
+    let vv = (j.y + f32(row_i)) * F.ky + F.by;
+    let px = (f32(x) + j.x) * F.kx + F.bx;
+    var d = normalize(F.cam_r * px + F.cam_u * vv + F.cam_f);
+    // depth of field: from a point on the lens, toward where the
+    // pinhole's ray meets the plane in focus
+    var o = F.cam_pos;
+    if (F.lens_r > 0.0 && smp > 0u) {
+        let l = lens(smp, pix) * F.lens_r;
+        let off = F.cam_r * l.x + F.cam_u * l.y;
+        d = normalize(d * (F.focus / dot(d, F.cam_f)) - off);
+        o = F.cam_pos + off;
     }
-    O[gid.y * F.width + x] = vec2<u32>(pack_rgb9e5(sum), bitcast<u32>(obj));
+    rng_init(pix, smp);
+    THR_K = thr_jitter(smp, pix);
+    let s = render_sample(o, d, F.cone);
+    // the CPU's NaN and firefly guard
+    let c = select(s.col, vec3f(0.0), s.col != s.col);
+    var sum = clamp(c, vec3f(0.0), vec3f(256.0));
+    // the pass's other samples: each a dispatch of its own, the sum handed
+    // on in A (and the object the first one saw)
+    var obj = s.obj;
+    let at = gid.y * F.width + x;
+    if ((F.part & PART_ADD) != 0u) {
+        let a = A[at];
+        sum += bitcast<vec3f>(a.xyz);
+        obj = bitcast<i32>(a.w);
+    }
+    if ((F.part & PART_MORE) != 0u) {
+        A[at] = vec4<u32>(bitcast<vec3<u32>>(sum), bitcast<u32>(obj));
+    } else {
+        O[at] = vec2<u32>(pack_rgb9e5(sum), bitcast<u32>(obj));
+    }
 }

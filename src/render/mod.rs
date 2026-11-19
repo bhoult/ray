@@ -619,7 +619,9 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     v4(wc, wl.to_bits());
     let spec = gpu_spec(ctx.scene, s);
     w.extend([spec.mode, s.bounces, s.max_steps, spec.flags]);
-    w.extend([s.shadow_hardness.to_bits(), spp, base, width as u32]);
+    // (the pass's samples: Gpu::dispatch writes these two words for each)
+    let sample_at = w.len() + 1;
+    w.extend([s.shadow_hardness.to_bits(), 0, base, width as u32]);
     w.extend([lay.n_objects, lay.off_objects, lay.n_nodes, lay.off_nodes]);
     w.extend([lay.off_items, lay.n_unbounded, lay.off_unbounded, lay.off_mats]);
     w.extend([lay.n_lights, lay.off_lights, lay.n_emitters, lay.off_emitters]);
@@ -667,7 +669,7 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
             patches.push((at, run));
         }
     }
-    gpu::FrameParams { words: w, width: width as u32, patches, spec }
+    gpu::FrameParams { words: w, width: width as u32, patches, spec, spp, sample_at }
 }
 
 /// Adds the GPU's samples for its bands into the frame's accumulation.
@@ -1477,6 +1479,67 @@ mod tests {
             }
             assert!(images[0] == images[1], "{device:?}: a pass in chunks differs from a whole one");
         }
+    }
+
+    /// A pass of several samples: the GPU draws them a dispatch each and
+    /// adds them up itself (Gpu::dispatch, lib.wgsl's A), handing over one
+    /// sum. Whole or in chunks it is the same sum to the bit; it is what
+    /// as many passes of one sample add up to, but for the rounding of
+    /// each hand-over; and it is the picture the CPU's pass of as many
+    /// draws. Without a GPU it says so and passes.
+    #[test]
+    fn a_pass_of_several_samples_adds_up() {
+        let (sc, cam) = small_scene();
+        let still = Waves::default();
+        // (tall: 40 bands, so that the GPU's go in several chunks)
+        let (w, h) = (96, 640);
+        let run = |device: Device, spp: u32, passes: usize, chunks: bool| -> Option<Renderer> {
+            let mut r = Renderer::new();
+            if device == Device::Gpu {
+                r.gpu = Some(Gpu::headless().ok()?);
+            }
+            r.stop = chunks.then(Default::default);
+            let s = Settings { device, spp, max_samples: 8, ..Settings::default() };
+            for _ in 0..passes {
+                r.render(&sc, &cam, &s, w, h, 1, &View::default(), &still);
+                assert!(!r.stopped && r.stats.traced);
+            }
+            assert_eq!(r.stats.samples, 6);
+            if device == Device::Gpu {
+                assert!(r.stats.gpu_share > 0.99, "the GPU drew {:.0}% of the rows", r.stats.gpu_share * 100.0);
+            }
+            Some(r)
+        };
+        let Some(whole) = run(Device::Gpu, 6, 1, false) else {
+            eprintln!("no GPU: its passes of several samples are not tested");
+            return;
+        };
+        let sums = |r: &Renderer| -> Vec<f32> { r.frame.as_ref().unwrap().acc.iter().flat_map(|p| p[..w * h].iter().copied()).collect() };
+        let ids = |r: &Renderer| r.frame.as_ref().unwrap().ids[..w * h].to_vec();
+        let a = sums(&whole);
+        assert!(a.iter().any(|&v| v > 0.5), "something was drawn");
+        // in chunks: the same sums and objects, to the bit
+        let chunked = run(Device::Gpu, 6, 1, true).unwrap();
+        assert!(a == sums(&chunked) && ids(&whole) == ids(&chunked), "a pass of several samples in chunks differs from a whole one");
+        // six passes of one, and two of three: the same six samples, each
+        // pass's sum rounded to nine bits as it is handed over
+        for (spp, passes) in [(1, 6), (3, 2)] {
+            let other = run(Device::Gpu, spp, passes, false).unwrap();
+            let b = sums(&other);
+            let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs() / x.abs().max(y.abs()).max(0.05)).fold(0.0f32, f32::max);
+            assert!(worst < 0.02, "{passes} passes of {spp}: a sum differs by {:.1}% from one pass of six", worst * 100.0);
+        }
+        // the first sample's objects: what a pass of one sample sees
+        let first = run(Device::Gpu, 1, 6, false).unwrap();
+        let (ia, ib) = (ids(&whole), ids(&first));
+        let moved = ia.iter().zip(&ib).filter(|(x, y)| x != y).count();
+        assert!(ia.iter().any(|&i| i >= 0) && moved * 50 <= ia.len(), "{moved} of {} pixels saw another object", ia.len());
+        // and the CPU's pass of six: the same picture (as tools/parity.sh compares)
+        let cpu = run(Device::Cpu, 6, 1, false).unwrap();
+        let (x, y) = (whole.frame.as_ref().unwrap().rgba(), cpu.frame.as_ref().unwrap().rgba());
+        let px = x.len() / 4;
+        let visible = (0..px).filter(|&i| (0..3).any(|c| (x[i * 4 + c] as i32 - y[i * 4 + c] as i32).abs() > 25)).count();
+        assert!(visible * 100 <= px, "{visible} of {px} pixels differ visibly between the CPU's pass of six samples and the GPU's");
     }
 
     /// A newer view waiting ends a pass early: nothing is shown of it, and

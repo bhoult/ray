@@ -1,6 +1,6 @@
 # GPU performance: what to try, in order
 
-A plan, from reading `src/gpu/` and the numbers in the README. Steps 1 and 2 are built and measured ([below](#measured)); steps 3 and 4 are not yet: the profile needs Nsight Graphics, which the machine they were measured on does not have. Each step says how to tell whether it worked, and the later steps depend on what the earlier ones show.
+A plan, from reading `src/gpu/` and the numbers in the README. Steps 1 and 2 are built and measured ([below](#measured)), and so is step 5, which came later from timing passes of several samples; steps 3 and 4 are not yet: the profile needs Nsight Graphics, which the machine they were measured on does not have. Each step says how to tell whether it worked, and the later steps depend on what the earlier ones show.
 
 In short: two cheap changes first (wgpu's runtime checks off, per-mode kernels built in the background), then a profile, and only then a wavefront renderer, split at bounces, if the profile says the time goes where a wavefront design helps. The ray-tracing hardware and CUDA are left out, for the reasons at the end.
 
@@ -90,6 +90,34 @@ What it costs:
 - **More dispatches a frame:** the GPU's fixed cost per frame grows, which matters most on small frames.
 
 Where it would pay: at 2560 x 1440 the GPU alone takes 45 ms and GPU + CPU 43 ms, so a faster GPU speeds up nearly the whole frame. At 640 x 360 the fixed cost of submitting and copying back leaves little to win.
+
+## 5. A sample a dispatch (done)
+
+Found by timing passes of more than one sample a pixel (a video frame, a full-quality screenshot, `--spp`): the kernel looped over a pass's samples for each pixel, and the samples after the first cost far more than the first. On the GPU alone, showcase at 1920 x 1080, a pass took:
+
+| samples a pass | looping in the kernel | a dispatch a sample |
+| --- | --- | --- |
+| 1 | 34 ms | 34 ms |
+| 2 | 84-92 ms | 64-65 ms |
+| 3 | 155-176 ms | 98 ms |
+| 4 | 265-302 ms | 130-133 ms |
+| 8 | 749 ms | 264 ms |
+| 16 | 1909 ms | 506 ms |
+
+The CPU scales evenly (126 ms for one sample, 2164 ms for sixteen), and so does the GPU with one sample a pass, whatever the samples before it: sixteen passes of one took a quarter of the time of one pass of sixteen. The same held at 480 x 270 (where a dispatch is over in milliseconds) and at 3840 x 2160, so it is not how long a dispatch runs but the loop itself. The likely reason is the one under [Where the GPU loses time](#where-the-gpu-loses-time): threads of a group that finish a sample early go on to the next while their neighbours are still in the last, and from then on the group's threads are at different places in a very large loop body, so few of them run together. It was not profiled (step 3 is still to do); the measurement was enough to act on.
+
+So the kernel now draws one sample for each dispatch (`main` in `lib.wgsl`), and `Gpu::dispatch` sends a pass of several samples as that many dispatches. The sum so far stays on the GPU between them, in a buffer of 16 bytes a pixel that exists only once such a pass is drawn (`A` in `lib.wgsl`: the sum as bits, and the object the first sample saw); the last dispatch packs the sum as before, so there is still one read-back a pass. The sum is added up in the same order, so the picture is the same to the bit: every shipped scene, direct, path traced and with depth of field, two passes of five samples on the GPU, 75 images, compared byte for byte with the looping kernel's.
+
+With both devices (medians of eight frames, so the share between them had not settled; other programs were busy):
+
+| 1920 x 1080 | 4 samples a pass | 16 samples a pass |
+| --- | --- | --- |
+| showcase | 260 → 207 ms | 1483 → 790 ms |
+| fractals | 429 → 265 ms | 2243 → 1035 ms |
+| bonsai | 552 → 499 ms | 2906 → 2031 ms |
+| glass | 462 → 279 ms | 2621 → 1103 ms |
+
+What it does not change: a pass of one sample, which is what a moving view and (by default) a still one draw; and a video's frames at 1920 x 1080, where the render keeps to its share of the time by drawing passes of about 150 ms, one or two samples each in these scenes (fractals 1.61 → 1.60 s a frame of 16 samples, glass 1.30 → 1.24 s; showcase, whose passes are of two samples, 1.30 → 1.11 s).
 
 ## The ray-tracing hardware and CUDA
 
