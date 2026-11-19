@@ -7,6 +7,7 @@
 #                     the environment
 #   HELP=1 | controls | materials, PREFS=1, OPEN=1, LIBRARY=1, MODIFIERS=1
 #                     open that window
+#   MENU=file | edit | view  that menu open
 #   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
 #                     object that can move, as Drop all)
 #   DRAG=tool,axis,dx,dy[,shift]  a handle drag;  CHARGE=1  a throw charging

@@ -52,7 +52,13 @@ pub struct Config {
     /// the share of the time a still view's passes may keep the GPU and the
     /// CPU busy (after each pass the renderer rests for the remainder)
     pub still_share: f32,
+    /// the scenes last opened or saved, the latest first (File > Open
+    /// recent): their files, whole paths
+    pub recent: Vec<String>,
 }
+
+/// How many scenes File > Open recent keeps.
+pub const RECENT: usize = 12;
 
 impl Default for Config {
     fn default() -> Config {
@@ -75,11 +81,21 @@ impl Default for Config {
             auto_reload: true,
             cpu_share: 0.9,
             still_share: 0.9,
+            recent: Vec::new(),
         }
     }
 }
 
 impl Config {
+    /// A scene was opened or saved: first of the recent ones (once, by its
+    /// whole path; the list no longer than RECENT).
+    pub fn remember(&mut self, path: &std::path::Path) {
+        let whole = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy().into_owned();
+        self.recent.retain(|p| *p != whole);
+        self.recent.insert(0, whole);
+        self.recent.truncate(RECENT);
+    }
+
     /// Where it is kept: $XDG_CONFIG_HOME/ray/config.json (~/.config/ray).
     pub fn path() -> PathBuf {
         let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).unwrap_or_else(|| home().join(".config"));
@@ -130,6 +146,15 @@ impl Config {
 /// The user's home folder.
 fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A path for showing: `~` for the home folder.
+pub fn tilde(p: &std::path::Path) -> String {
+    match p.strip_prefix(home()) {
+        Ok(rest) if !rest.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        Ok(_) => "~".to_string(),
+        Err(_) => p.display().to_string(),
+    }
 }
 
 /// A folder as written in the preferences: `~` is the home folder; a
@@ -294,6 +319,26 @@ fn folder(ui: &mut egui::Ui, name: &str, tip: &str, v: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    /// File > Open recent's list: the latest first, each scene once, no
+    /// longer than RECENT.
+    #[test]
+    fn recent_scenes_are_remembered() {
+        let mut c = super::Config::default();
+        for name in ["a.json", "b.json", "a.json", "c.json"] {
+            c.remember(std::path::Path::new("/no/such/folder").join(name).as_path());
+        }
+        assert_eq!(c.recent, ["/no/such/folder/c.json", "/no/such/folder/a.json", "/no/such/folder/b.json"]);
+        for k in 0..40 {
+            c.remember(std::path::Path::new(&format!("/no/such/folder/{k}.json")));
+        }
+        assert_eq!(c.recent.len(), super::RECENT);
+        assert_eq!(c.recent[0], "/no/such/folder/39.json");
+        // (kept with the rest of the preferences)
+        let back: super::Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.recent, c.recent);
+        assert!(serde_json::from_str::<super::Config>("{}").unwrap().recent.is_empty());
+    }
+
     use super::*;
 
     /// A folder of the test's own (removed when done): tests run at once,

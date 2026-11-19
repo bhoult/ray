@@ -119,6 +119,7 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
                 app.say(format!("preferences: {e}"));
             }
             app.config_error = config_error;
+            app.remember();
             Ok(Box::new(app))
         }),
     )
@@ -599,6 +600,8 @@ pub struct App {
     revert_armed: Option<Instant>,
     /// Quick load was asked for once over unsaved edits
     quickload_armed: Option<Instant>,
+    /// a recent scene was picked once over unsaved edits: which, and when
+    recent_armed: Option<(PathBuf, Instant)>,
     gesture: Option<Gesture>,
     /// what the selected object's handles do
     pub(super) tool: Tool,
@@ -851,6 +854,7 @@ impl App {
             help: false,
             revert_armed: None,
             quickload_armed: None,
+            recent_armed: None,
             gesture: None,
             tool: Tool::default(),
             size_start: None,
@@ -1123,6 +1127,7 @@ impl App {
                 self.changed_on_disk = false;
                 self.original_on_disk = false;
                 self.say(format!("saved {}", self.path.display()));
+                self.remember();
                 Ok(())
             }
             Err(e) => {
@@ -1245,7 +1250,32 @@ impl App {
         if let Some(m) = &moment {
             self.take_moment(&path, m);
         }
+        self.remember();
         Ok(())
+    }
+
+    /// The scene file in hand goes first in File > Open recent (not the
+    /// quick save slot: F9 is the way to it).
+    fn remember(&mut self) {
+        let slot = std::fs::canonicalize(self.quick_save_path()).ok();
+        if slot.is_none() || std::fs::canonicalize(&self.path).ok() != slot {
+            self.config.remember(&self.path);
+        }
+    }
+
+    /// Opens a scene picked in File > Open recent; over unsaved edits, when
+    /// it is picked a second time.
+    fn open_recent(&mut self, path: PathBuf) {
+        let armed = self.recent_armed.as_ref().is_some_and(|(p, t)| *p == path && t.elapsed().as_secs_f32() < 6.0);
+        if self.doc.dirty && !armed {
+            self.say("unsaved edits: pick it again to discard them and open it");
+            self.recent_armed = Some((path, Instant::now()));
+            return;
+        }
+        self.recent_armed = None;
+        if let Err(e) = self.open(path) {
+            self.say(format!("open failed: {e}"));
+        }
     }
 
     /// A screenshot `png` just opened (its scene, view and settings in):
@@ -3183,8 +3213,9 @@ impl App {
 
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("File", |ui| {
+            let file = ui.menu_button("File", |ui| {
                 self.item(ui, Act::Open);
+                self.recent_menu(ui);
                 self.item(ui, Act::Save);
                 self.item(ui, Act::SaveAs);
                 self.item(ui, Act::QuickSave);
@@ -3220,7 +3251,8 @@ impl App {
                     ui.close();
                 }
             });
-            ui.menu_button("Edit", |ui| {
+            self.test_menu(ui, "file", &file.response);
+            let edit = ui.menu_button("Edit", |ui| {
                 self.item(ui, Act::Undo);
                 self.item(ui, Act::Redo);
                 ui.separator();
@@ -3233,8 +3265,9 @@ impl App {
                 ui.checkbox(&mut self.physics, "Physics on drop")
                     .on_hover_text("Dropped and newly added objects fall and settle under gravity. Off: they stay where you let go.");
             });
+            self.test_menu(ui, "edit", &edit.response);
             ui.menu_button("Add", |ui| self.add_menu(ui));
-            ui.menu_button("View", |ui| {
+            let view = ui.menu_button("View", |ui| {
                 ui.checkbox(&mut self.show_scene, "Scene panel").on_hover_text("Objects, the inspector and materials (left).");
                 ui.checkbox(&mut self.show_render, "Render panel").on_hover_text("Render settings and statistics (right).");
                 ui.checkbox(&mut self.show_perf, "Load panel").on_hover_text("CPU, GPU and render time over time (bottom).");
@@ -3264,6 +3297,7 @@ impl App {
                 self.item(ui, Act::Heat);
                 self.item(ui, Act::Headlight);
             });
+            self.test_menu(ui, "view", &view.response);
             ui.menu_button("Help", |ui| {
                 for (tab, name, tip) in [
                     (help::Tab::Shapes, "Shapes", "Every shape type and its parameters."),
@@ -3337,6 +3371,46 @@ impl App {
                 });
             }
         });
+    }
+
+    /// RAY_TEST_MENU=file | edit | view: that menu open from frame 20 on
+    /// (tests look at it in the capture).
+    fn test_menu(&self, ui: &egui::Ui, name: &str, button: &egui::Response) {
+        if self.frames == 20 && std::env::var("RAY_TEST_MENU").is_ok_and(|v| v == name) {
+            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(button));
+        }
+    }
+
+    /// File > Open recent: the scenes last opened or saved, the latest
+    /// first, but for the one open now and those whose files are gone.
+    fn recent_menu(&mut self, ui: &mut egui::Ui) {
+        let here = std::fs::canonicalize(&self.path).ok();
+        let list: Vec<PathBuf> = self.config.recent.iter().map(PathBuf::from).filter(|p| Some(p) != here.as_ref() && p.exists()).collect();
+        let mut pick = None;
+        ui.add_enabled_ui(!list.is_empty(), |ui| {
+            ui.menu_button("Open recent", |ui| {
+                for p in &list {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    // (its folder beside it: two scenes may share a name)
+                    let dir = p.parent().map(config::tilde).unwrap_or_default();
+                    let tip = format!("{}\n{}", p.display(), if self.doc.dirty { "Unsaved edits to this scene would be lost: it asks a second time." } else { "Open this scene." });
+                    if ui.add(egui::Button::new(name).shortcut_text(dir)).on_hover_text(tip).clicked() {
+                        pick = Some(p.clone());
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Forget these").on_hover_text("Empty this list (the scenes stay where they are).").clicked() {
+                    self.config.recent.clear();
+                    ui.close();
+                }
+            })
+            .response
+            .on_disabled_hover_text("No other scene opened or saved yet.");
+        });
+        if let Some(p) = pick {
+            self.open_recent(p);
+        }
     }
 
     /// The view's state in a few words, at the right of the menu bar: while
