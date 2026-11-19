@@ -14,6 +14,7 @@
 #   GAME=1            game mode;  TAB=n,m  Tab at those frames
 #   HOLD=key:from-to,...  keys held (w a s d r f space shift; lmb rmb)
 #   PAUSE=n           Z (the scene held still) at frame n
+#   ORBIT=degrees     the view turned about the point in its middle
 #   PASTE=json | selection  that text pasted (Ctrl+V), or the selected
 #                     object's JSON (Ctrl+C, Ctrl+V), at frame 20
 #   SCREENSHOT=n      P at frame n;  RECORD=n,m  F10 at those frames (MIC=1:

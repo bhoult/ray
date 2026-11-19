@@ -22,6 +22,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("while carrying: ← / →", "Tip it forward (away from you) / turn it clockwise as you see it. Hold Shift to turn the other way."),
     ("while carrying: right button", "Hold to charge a throw (full strength after 1.2 s; the ring at the pointer shows it), let go to throw along the view. Heavier objects fly slower."),
     ("left drag elsewhere", "Look around (also middle drag)."),
+    ("Alt + left drag", "Orbit: turn the view about the point under the cursor as the drag began (marked while it turns), which stays where it is in the view; with nothing there, about a point ahead."),
     ("right drag", "Pan: slide the camera sideways and up or down; the point you grabbed follows the cursor."),
     ("mouse wheel", "Move toward or away from the point under the cursor: each notch takes 15% off the distance (or puts it back), so it gets finer the nearer you are and never goes through."),
     ("Shift + mouse wheel", "A plain step forward or back (0.3 x the fly speed a notch, [ and ] change it), through walls and all."),

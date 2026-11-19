@@ -195,6 +195,9 @@ fn window_device(backends: wgpu::Backends) -> eframe::egui_wgpu::WgpuConfigurati
 #[derive(Clone, Copy, PartialEq)]
 enum Gesture {
     Look,
+    /// turns the view about this point (Alt + drag): the point under the
+    /// cursor as the drag began
+    Orbit([f64; 3]),
     /// moves the camera in its plane; metres per point at the grabbed depth
     Pan(f32),
     /// carries `objects[top]`: distance along the ray and the offset from the
@@ -612,6 +615,8 @@ pub struct App {
     /// (indices shift when that changes, so the set is cleared)
     placed: (std::collections::HashSet<usize>, usize),
     test_drag: Option<TestDrag>,
+    /// RAY_TEST_ORBIT: the point the view is turning about
+    test_orbit: Option<[f64; 3]>,
     file_dialog: Option<FileDialog>,
     /// the control socket (the MCP server's way in), and screenshots it
     /// asked for that wait for the image to settle
@@ -862,6 +867,7 @@ impl App {
             size_start: None,
             placed: Default::default(),
             test_drag: None,
+            test_orbit: None,
             file_dialog: None,
             remote: if std::env::var_os("RAY_NO_SOCKET").is_some() { None } else { remote::Remote::start(ctx.clone()) },
             shots: Vec::new(),
@@ -1749,6 +1755,15 @@ impl App {
         c
     }
 
+    /// The point an orbit begun at `at` (in the view) turns about: what is
+    /// under it; with nothing there, a point ahead (two seconds' flying).
+    fn orbit_pivot(&self, at: egui::Pos2) -> [f64; 3] {
+        let (c, d) = self.view_ray(at);
+        let t = pick_ray(&self.scene, &c, &self.settings, c.pos, d).map_or(self.speed * 2.0, |p| p.t) as f64;
+        let e = self.cam.exact();
+        [e[0] + d.x as f64 * t, e[1] + d.y as f64 * t, e[2] + d.z as f64 * t]
+    }
+
     /// The camera upright again (out of a walker's frame), looking the way it
     /// did.
     fn level_view(&mut self) {
@@ -2303,7 +2318,10 @@ impl App {
             {
                 self.grab_handle(h, axis, o);
             }
-            if self.gesture.is_none() && resp.drag_started_by(B::Primary) {
+            if self.gesture.is_none() && resp.drag_started_by(B::Primary) && ctx.input(|i| i.modifiers.alt) {
+                // Alt: about the point under the cursor
+                self.gesture = Some(Gesture::Orbit(self.orbit_pivot(origin.unwrap_or(self.view_rect.center()))));
+            } else if self.gesture.is_none() && resp.drag_started_by(B::Primary) {
                 let carried = origin.is_some_and(|o| self.carry(o));
                 if !carried {
                     self.gesture = Some(Gesture::Look);
@@ -2315,7 +2333,7 @@ impl App {
             } else if self.gesture.is_none() && resp.drag_started_by(B::Middle) {
                 self.gesture = Some(Gesture::Look);
             }
-            if matches!(self.gesture, Some(Gesture::Look | Gesture::Pan(_))) {
+            if matches!(self.gesture, Some(Gesture::Look | Gesture::Orbit(_) | Gesture::Pan(_))) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked));
                 ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(false));
             }
@@ -2335,6 +2353,10 @@ impl App {
             Some(Gesture::Look) => {
                 let (k, flip) = self.look_gain();
                 self.cam.look(-motion.x * k, -motion.y * k * flip);
+            }
+            Some(Gesture::Orbit(pivot)) => {
+                let (k, flip) = self.look_gain();
+                self.cam.orbit(pivot, -motion.x * k, -motion.y * k * flip);
             }
             Some(Gesture::Pan(per_point)) => {
                 let (c, _) = self.view_ray(self.view_rect.center());
@@ -2458,7 +2480,7 @@ impl App {
             self.charge = None;
             self.gesture = None;
         }
-        if matches!(self.gesture, Some(Gesture::Look | Gesture::Pan(_))) && !any_down {
+        if matches!(self.gesture, Some(Gesture::Look | Gesture::Orbit(_) | Gesture::Pan(_))) && !any_down {
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(egui::CursorGrab::None));
             ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(true));
             self.gesture = None;
@@ -3937,6 +3959,13 @@ impl eframe::App for App {
                 self.game_frame(ctx, ui, dt);
             } else {
                 self.view_input(ctx, &resp, dt);
+                // (orbiting: the point the view turns about)
+                if let Some(Gesture::Orbit(p)) = self.gesture
+                    && let Some(at) = self.to_screen(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32))
+                {
+                    ui.painter().circle_stroke(at, 5.0, egui::Stroke::new(1.5, style::ACCENT));
+                    ui.painter().circle_filled(at, 1.5, style::ACCENT);
+                }
                 self.draw_handles(ui);
                 self.error_banner(ui);
                 self.charge_gauge(ui);
@@ -4002,6 +4031,31 @@ impl eframe::App for App {
         if std::env::var("RAY_TEST_RECORD").is_ok_and(|v| v.split(',').any(|f| f.trim().parse() == Ok(self.frames))) {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
+        }
+        // RAY_TEST_ORBIT=degrees: from frame 20 the view turns about the
+        // point in its middle, by that much over twenty frames, as an Alt +
+        // drag begun there (tests: the point stays in the middle)
+        if let Ok(v) = std::env::var("RAY_TEST_ORBIT")
+            && let Ok(degrees) = v.trim().parse::<f32>()
+        {
+            let middle = self.view_rect.center();
+            match self.frames {
+                20 => self.test_orbit = Some(self.orbit_pivot(middle)),
+                21..=40 => {
+                    if let Some(p) = self.test_orbit {
+                        self.cam.orbit(p, degrees.to_radians() / 20.0, 0.1 / 20.0);
+                    }
+                }
+                41 => {
+                    if let Some(p) = self.test_orbit.take() {
+                        let at = self.to_screen(Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)).unwrap_or(egui::Pos2::ZERO);
+                        let e = self.cam.exact();
+                        let off = ((e[0] - p[0]).powi(2) + (e[1] - p[1]).powi(2) + (e[2] - p[2]).powi(2)).sqrt();
+                        eprintln!("test: orbit: the pivot is {:.2} points from the view's middle, {off:.3} m from the camera, which looks {:.1} degrees round", (at - middle).length(), self.cam.yaw.to_degrees());
+                    }
+                }
+                _ => {}
+            }
         }
         // RAY_TEST_PASTE=json at frame 20: that text pasted, as Ctrl+V with
         // it on the clipboard; =selection: the selected object's JSON, as
@@ -4093,7 +4147,7 @@ impl App {
                 })
             });
             // (hidden while looking around, panning and in game mode)
-            let hidden = self.game.is_some() || matches!(self.gesture, Some(Gesture::Look | Gesture::Pan(_)));
+            let hidden = self.game.is_some() || matches!(self.gesture, Some(Gesture::Look | Gesture::Orbit(_) | Gesture::Pan(_)));
             let at = if hidden { None } else { ctx.input(|i| i.pointer.hover_pos()) };
             match &mut self.steady {
                 None => {

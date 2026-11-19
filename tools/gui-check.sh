@@ -5,8 +5,8 @@
 #   screenshots of the view, and of the whole window when the preference says
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
-#   sending a crate off; the scene held still gathering samples; copy and
-#   paste.
+#   sending a crate off; the scene held still gathering samples; orbit;
+#   copy and paste.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -82,6 +82,13 @@ prefs "$tmp/going"
 run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=120
 going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
 if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples ($held; $going with its fountain running)"; else fail "held still: ${held:-?} samples, ${going:-?} with the fountain running"; fi
+
+# orbit: the view turned 70 degrees about the point in its middle keeps
+# that point in the middle
+prefs "$tmp/orbit"
+run orbit saves/showcase.json 50 RAY_TEST_CONFIG="$tmp/orbit" RAY_TEST_ORBIT=70
+off=$(grep -o "the pivot is [0-9.]* points" "$tmp/orbit.log" | grep -o "[0-9.]*" | head -1)
+if [ -n "$off" ] && grep -q "looks 70.0 degrees round" "$tmp/orbit.log" && python3 -c "import sys; sys.exit(0 if float('$off') < 1.0 else 1)"; then pass "orbit: the view turns about the point in its middle ($off points off after 70 degrees)"; else fail "orbit: $(grep 'test: orbit' "$tmp/orbit.log" | cut -c1-120)"; fi
 
 # copy and paste: the selected object's JSON pasted back is a copy beside
 # it, selected; a shape that is none is refused, and the scene stays

@@ -108,9 +108,85 @@ impl Camera {
         self.pitch = (self.pitch + dpitch).clamp(-1.55, 1.55);
     }
 
+    /// Forward, right and up as the yaw and pitch give them (as `setup`
+    /// does, without an image's constants).
+    fn basis(&self) -> [Vec3; 3] {
+        let (sy, cy) = self.yaw.sin_cos();
+        let (sp, cp) = self.pitch.sin_cos();
+        let f = Vec3::new(-sy * cp, sp, -cy * cp);
+        let r = Vec3::new(cy, 0.0, -sy);
+        let u = r.cross(f);
+        match self.frame {
+            Some(m) => [m.apply(f), m.apply(r), m.apply(u)],
+            None => [f, r, u],
+        }
+    }
+
+    /// Turns the camera as `look` does while moving it around `pivot`, so
+    /// that the pivot stays where it is in the view, at its distance: the
+    /// view turns about that point.
+    pub fn orbit(&mut self, pivot: [f64; 3], dyaw: f32, dpitch: f32) {
+        let was = self.basis();
+        let e = self.exact();
+        let off: [f64; 3] = std::array::from_fn(|i| e[i] - pivot[i]);
+        // (where the camera is from the pivot, in its own frame: the same
+        // in the frame it turns to)
+        let local = was.map(|a| a.to_array().iter().zip(&off).map(|(a, o)| *a as f64 * o).sum::<f64>());
+        self.look(dyaw, dpitch);
+        let now = self.basis();
+        self.set_exact(std::array::from_fn(|i| pivot[i] + now.iter().zip(&local).map(|(a, l)| a.to_array()[i] as f64 * l).sum::<f64>()));
+    }
+
     /// The pose (what moving the camera changes), for "did the view change".
     pub fn pose(&self) -> [f32; 18] {
         let m = self.frame.unwrap_or(Mat3::IDENTITY).to_array();
         [self.pos.x, self.pos.y, self.pos.z, self.fine.x, self.fine.y, self.fine.z, self.yaw, self.pitch, self.fov, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Orbiting turns the view about a point: the point stays where it is in
+    /// the view and as far off; a turn and its reverse come back; a whole
+    /// turn about it comes round; and the pitch stops where looking does.
+    #[test]
+    fn orbit_keeps_the_pivot_in_place() {
+        let pivot = [1.5f64, 0.7, -3.0];
+        let mut cam = Camera::new(Vec3::new(4.0, 2.0, 5.0), 0.3, -0.2, 60.0);
+        // the pivot as the camera sees it: along its right, up and forward
+        let seen = |c: &Camera| {
+            let [f, r, u] = c.basis();
+            let e = c.exact();
+            let d = Vec3::new((pivot[0] - e[0]) as f32, (pivot[1] - e[1]) as f32, (pivot[2] - e[2]) as f32);
+            [d.dot(r), d.dot(u), d.dot(f)]
+        };
+        let close = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-4);
+        let (start, at) = (cam, seen(&cam));
+        cam.orbit(pivot, 0.4, 0.25);
+        assert!(close(seen(&cam), at), "{:?} against {at:?}", seen(&cam));
+        assert!((cam.yaw - 0.7).abs() < 1e-6 && (cam.pitch - 0.05).abs() < 1e-6, "it turns as looking does");
+        assert!((cam.pos - start.pos).length() > 1.0, "and moves round the pivot");
+        cam.orbit(pivot, -0.4, -0.25);
+        assert!((cam.pos - start.pos).length() < 1e-4 && (cam.yaw - start.yaw).abs() < 1e-6);
+        // a whole turn, in steps
+        for _ in 0..64 {
+            cam.orbit(pivot, std::f32::consts::TAU / 64.0, 0.0);
+        }
+        assert!((cam.pos - start.pos).length() < 1e-3, "{:?}", cam.pos - start.pos);
+        // up to straight above, and no further
+        for _ in 0..40 {
+            cam.orbit(pivot, 0.0, -0.1);
+        }
+        assert!((cam.pitch + 1.55).abs() < 1e-6 && close(seen(&cam), at));
+        // far from the origin and a hair from the pivot: f64 keeps the place
+        let far = [1.0e4f64 + 1.0e-5, 20.0, -3.0e3];
+        let mut deep = Camera::new(Vec3::ZERO, 1.0, 0.1, 60.0);
+        deep.set_exact([far[0] + 3.0e-6, far[1], far[2] + 4.0e-6]);
+        deep.orbit(far, 0.5, 0.0);
+        let e = deep.exact();
+        let d = ((e[0] - far[0]).powi(2) + (e[1] - far[1]).powi(2) + (e[2] - far[2]).powi(2)).sqrt();
+        assert!((d - 5.0e-6).abs() < 2.0e-7, "five micrometres off, ten kilometres out: {d}");
     }
 }
