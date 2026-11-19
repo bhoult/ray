@@ -845,9 +845,14 @@ impl Scene {
         // One after another, as the objects are compiled below, they were
         // nearly all of the time a scene of many took to open (bonsai's
         // 348: 209 of 211 ms). Each is the same surface either way; one
-        // that fails to build is left for the loop to say why
-        {
-            use rayon::prelude::*;
+        // that fails to build is left for the loop to say why. Only when
+        // several objects were read anew (a scene opened, many added): an
+        // edit of one has at most its own to build, and looking through
+        // the others' definitions for more would cost every edit.
+        // On threads of their own, not the renderer's pool: from the
+        // window's thread that pool's work comes first, and a pass under
+        // way would hold the window until it ended
+        if cache.read > 1 {
             let mut seen = std::collections::HashSet::new();
             let fresh: Vec<(String, &ShapeDef)> = members
                 .iter()
@@ -856,9 +861,24 @@ impl Scene {
                 .filter(|(key, _)| !cache.surfaces.contains_key(key) && seen.insert(key.clone()))
                 .collect();
             if fresh.len() > 1 {
-                let built: Vec<Option<nurbs::Nurbs>> = fresh.par_iter().map(|(_, shape)| nurbs::Nurbs::from_shape(shape).ok().flatten()).collect();
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let built: Vec<std::sync::OnceLock<nurbs::Nurbs>> = fresh.iter().map(|_| std::sync::OnceLock::new()).collect();
+                let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(fresh.len());
+                std::thread::scope(|sc| {
+                    for _ in 0..threads {
+                        sc.spawn(|| {
+                            loop {
+                                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some((_, shape)) = fresh.get(i) else { break };
+                                if let Ok(Some(surf)) = nurbs::Nurbs::from_shape(shape) {
+                                    let _ = built[i].set(surf);
+                                }
+                            }
+                        });
+                    }
+                });
                 for ((key, _), surf) in fresh.into_iter().zip(built) {
-                    if let Some(surf) = surf {
+                    if let Some(surf) = surf.into_inner() {
                         cache.surfaces.insert(key, Arc::new(surf));
                     }
                 }
