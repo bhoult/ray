@@ -393,6 +393,41 @@ fn short_way(mut knots: Vec<Pose>) -> Vec<Pose> {
 /// Flying through the saved views: seconds a leg, unless told.
 const TOUR_LEG_SECS: f32 = 3.0;
 
+/// The camera's clock: what glides and keys held over the control socket
+/// keep time on. It is the wall clock's, whatever the scene's does (Z holds
+/// the scene, not the camera), except that while frames are rendered whole
+/// it moves with the recording's, a frame of the video at a time; and it
+/// reads the same either side of the moment that begins or ends.
+#[derive(Clone, Copy, Default)]
+struct CamClock {
+    /// how far behind the wall clock it is, while no frame is rendered whole
+    behind: f64,
+    /// how far ahead of the recording's clock it is, while one is
+    ahead: f64,
+}
+
+impl CamClock {
+    /// The time, at `wall` on the wall clock (seconds since the viewer
+    /// started), `steady` on a recording's when frames are rendered whole.
+    fn now(&self, wall: f64, steady: Option<f64>) -> f64 {
+        match steady {
+            Some(t) => t + self.ahead,
+            None => wall - self.behind,
+        }
+    }
+
+    /// Frames are rendered whole from here: the clock reads `was`, the
+    /// recording's `t`.
+    fn steady_starts(&mut self, was: f64, t: f64) {
+        self.ahead = was - t;
+    }
+
+    /// The recording is over, at `wall` on the wall clock and `t` on its own.
+    fn steady_ends(&mut self, wall: f64, t: f64) {
+        self.behind = wall - (t + self.ahead);
+    }
+}
+
 /// The share of the time frames rendered whole may keep the GPU and the CPU
 /// busy (a steady recording's, a screenshot's; the control socket's
 /// render_video says its own, this by default): after each pass the
@@ -747,10 +782,9 @@ pub struct App {
     clock: Instant,
     /// the scene held still (Act::Pause): the scene's clock as it stopped
     paused: Option<f64>,
-    /// since when it is held, and how long it was held before in all (the
-    /// camera's clock runs on meanwhile: cam_now)
-    held_since: Instant,
-    held_for: f64,
+    /// the camera's clock against the wall's and a steady recording's
+    /// (cam_now)
+    cam_clock: CamClock,
     /// a top-level object whose physics changed in the inspector: it moves
     /// again at once
     pub(super) wake: Option<usize>,
@@ -953,8 +987,7 @@ impl App {
             original_on_disk: true,
             clock: Instant::now(),
             paused: None,
-            held_since: Instant::now(),
-            held_for: 0.0,
+            cam_clock: CamClock::default(),
             wake: None,
             natural_mass: None,
             defaults_cache: None,
@@ -1425,6 +1458,8 @@ impl App {
         self.compiled_emit = self.emitters.version;
         self.cam = crate::start_camera(&self.scene);
         self.stop_dolly();
+        // (another scene's camera: a glide under way was the last one's)
+        self.glides.clear();
         self.speed = self.scene.camera.speed;
         self.say(format!("opened {}", self.path.display()));
         if let Some(m) = &moment {
@@ -1747,7 +1782,7 @@ impl App {
         // (no more than 90% busy, as render_video: the window stays smooth)
         st.load = WHOLE_LOAD;
         self.say(format!("screenshot: rendering {w} x {h}, {} samples a pixel", st.wants(self.settings.max_samples)));
-        self.steady = Some(st);
+        self.set_steady(st);
         self.still = Some(Still { out, text, posted: None });
     }
 
@@ -1976,8 +2011,17 @@ impl App {
     /// steady recording it moves a frame of the video at a time, as the
     /// scene's.
     pub(super) fn cam_now(&self) -> f64 {
-        let held_now = if self.paused.is_some() && self.steady.is_none() { self.held_since.elapsed().as_secs_f64() } else { 0.0 };
-        self.now() + self.held_for + held_now
+        self.cam_clock.now(self.clock.elapsed().as_secs_f64(), self.steady.as_ref().map(|s| s.t))
+    }
+
+    /// Frames are rendered whole from here on (a steady recording, a
+    /// screenshot): the camera's clock goes on from where it is, now a
+    /// frame of the video at a time.
+    fn set_steady(&mut self, st: record::Steady) {
+        // (as it reads before, whichever clock it was on)
+        let was = self.cam_now();
+        self.cam_clock.steady_starts(was, st.t);
+        self.steady = Some(st);
     }
 
     /// Holds the scene still (its clock, emitters and bodies stop where they
@@ -1988,10 +2032,8 @@ impl App {
         }
         if on {
             self.paused = Some(self.now());
-            self.held_since = Instant::now();
         } else if let Some(t) = self.paused.take() {
             self.clock_behind = self.clock.elapsed().as_secs_f64() - t;
-            self.held_for += self.held_since.elapsed().as_secs_f64();
         }
         self.say(if on { "the scene holds still (Z lets it go on)" } else { "the scene goes on" });
     }
@@ -3956,6 +3998,8 @@ impl App {
         if !b.is_finite() {
             return;
         }
+        // (the camera put somewhere: a glide under way is over)
+        self.glides.clear();
         let c = b.center();
         let r = b.size().length() * 0.5;
         let dist = r / (self.cam.fov.to_radians() * 0.5).tan() * 1.3;
@@ -5290,7 +5334,10 @@ impl App {
         )?;
         let path = r.path.clone();
         self.recorder = Some(r);
-        self.steady = steady;
+        match steady {
+            Some(st) => self.set_steady(st),
+            None => self.end_steady(),
+        }
         self.record_error = None;
         Ok(path)
     }
@@ -5308,7 +5355,9 @@ impl App {
     /// it.
     fn end_steady(&mut self) {
         if let Some(s) = self.steady.take() {
-            self.clock_behind = self.clock.elapsed().as_secs_f64() - s.t;
+            let wall = self.clock.elapsed().as_secs_f64();
+            self.clock_behind = wall - s.t;
+            self.cam_clock.steady_ends(wall, s.t);
         }
     }
 
@@ -5420,6 +5469,29 @@ mod tests {
         assert_eq!(super::first_sentence("No full stop here", 110), "No full stop here");
         let cut = super::first_sentence(&"word ".repeat(40), 20);
         assert!(cut.ends_with('…') && cut.chars().count() <= 21, "{cut}");
+    }
+
+    /// The camera's clock runs with the wall's, with a recording's while
+    /// frames are rendered whole, and reads the same either side of where
+    /// one begins and ends, however long the scene was held before (it does
+    /// not look at that).
+    #[test]
+    fn the_cameras_clock_has_no_seams() {
+        let mut c = super::CamClock::default();
+        assert_eq!(c.now(10.0, None), 10.0);
+        // a recording begins at 10 on the wall, 3.5 on its own clock (the
+        // scene's, held since long ago)
+        c.steady_starts(c.now(10.0, None), 3.5);
+        assert_eq!(c.now(10.0, Some(3.5)), 10.0, "the same as it begins");
+        // twenty seconds of rendering for half a second of video
+        assert_eq!(c.now(30.0, Some(4.0)), 10.5, "it moves with the video");
+        c.steady_ends(30.0, 4.0);
+        assert_eq!(c.now(30.0, None), 10.5, "the same as it ends");
+        assert_eq!(c.now(31.0, None), 11.5, "and with the wall clock again");
+        // another, begun while the first's offset is in hand
+        c.steady_starts(c.now(40.0, None), 4.0);
+        assert_eq!(c.now(40.0, Some(4.0)), 20.5);
+        assert_eq!(c.now(45.0, Some(4.25)), 20.75);
     }
 
     /// A glide round a point: the camera stays as far from it, at its
