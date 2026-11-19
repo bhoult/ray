@@ -633,6 +633,8 @@ pub struct App {
     original_on_disk: bool,
     /// the water's clock starts here
     clock: Instant,
+    /// the scene held still (Act::Pause): the scene's clock as it stopped
+    paused: Option<f64>,
     /// a top-level object whose physics changed in the inspector: it moves
     /// again at once
     pub(super) wake: Option<usize>,
@@ -803,6 +805,7 @@ impl App {
             original: v.clone(),
             original_on_disk: true,
             clock: Instant::now(),
+            paused: None,
             wake: None,
             natural_mass: None,
             defaults_cache: None,
@@ -1228,6 +1231,10 @@ impl App {
         self.gesture = None;
         self.charge = None;
         self.sel = Selection::None;
+        // (another scene is not held still)
+        if let Some(t) = self.paused.take() {
+            self.clock_behind = self.clock.elapsed().as_secs_f64() - t;
+        }
         // (compiled above already: the document is that file, no emitters)
         self.adopt(scene);
         self.compiled = self.doc.version;
@@ -1629,7 +1636,26 @@ impl App {
     /// recording moves it a frame of the video at a time (and it goes on
     /// from there after).
     fn now(&self) -> f64 {
-        self.steady.as_ref().map_or(self.clock.elapsed().as_secs_f64() - self.clock_behind, |s| s.t)
+        match (&self.steady, self.paused) {
+            (Some(s), _) => s.t,
+            // (held still: the clock where it stopped)
+            (None, Some(t)) => t,
+            (None, None) => self.clock.elapsed().as_secs_f64() - self.clock_behind,
+        }
+    }
+
+    /// Holds the scene still (its clock, emitters and bodies stop where they
+    /// are), or lets it go on from there.
+    fn pause(&mut self, on: bool) {
+        if on == self.paused.is_some() {
+            return;
+        }
+        if on {
+            self.paused = Some(self.now());
+        } else if let Some(t) = self.paused.take() {
+            self.clock_behind = self.clock.elapsed().as_secs_f64() - t;
+        }
+        self.say(if on { "the scene holds still (Z lets it go on)" } else { "the scene goes on" });
     }
 
     /// The camera, easing toward a glide's pose: its position too, except
@@ -2019,6 +2045,10 @@ impl App {
 
     /// Starts carrying the object under `pos`, if it can move.
     fn carry(&mut self, pos: egui::Pos2) -> bool {
+        // (the scene held still: nothing is picked up; the drag looks around)
+        if self.paused.is_some() {
+            return false;
+        }
         let Some(p) = self.pick_at(pos) else { return false };
         let top = self.scene.objects[p.object as usize].doc_index;
         if top >= emitter::BASE {
@@ -2100,6 +2130,8 @@ impl App {
 
     /// Sets every object that can move falling (Drop all).
     fn drop_all(&mut self) {
+        // (held still, nothing would fall)
+        self.pause(false);
         self.placed.0.clear();
         for o in 0..self.scene.objects.len() {
             let ob = &self.scene.objects[o];
@@ -2699,7 +2731,7 @@ impl App {
             // (the walker's keys are read by game_frame; of the commands only
             // these make sense with the interface gone)
             for act in actions::pressed(ctx) {
-                if matches!(act, Act::Game | Act::Headlight | Act::Screenshot | Act::QuickSave | Act::QuickLoad | Act::Record | Act::GetOut) {
+                if matches!(act, Act::Game | Act::Headlight | Act::Screenshot | Act::QuickSave | Act::QuickLoad | Act::Record | Act::GetOut | Act::Pause) {
                     self.run_act(act);
                 } else if act == Act::Help
                     && let Some(g) = self.game.as_mut()
@@ -2828,6 +2860,7 @@ impl App {
             Act::Delete => self.delete(),
             Act::DropAll => self.drop_all(),
             Act::Reset => self.reset_scene(),
+            Act::Pause => self.pause(self.paused.is_none()),
             Act::Frame => self.frame_selected(),
             Act::StartView => self.cam = crate::start_camera(&self.scene),
             Act::GetOut => self.get_out(),
@@ -2889,6 +2922,7 @@ impl App {
     fn act_name(&self, act: Act) -> String {
         match act {
             Act::Panels if !(self.show_scene || self.show_render || self.show_perf) => "Show panels".into(),
+            Act::Pause if self.paused.is_some() => "Resume".into(),
             Act::Record => match &self.recorder {
                 Some(r) => format!("Stop recording ({})", record::clock(r.started.elapsed().as_secs_f32())),
                 None => actions::get(act).name.into(),
@@ -2907,6 +2941,7 @@ impl App {
             Act::Help => self.help,
             Act::Preferences => self.show_prefs,
             Act::Record => self.recorder.is_some(),
+            Act::Pause => self.paused.is_some(),
             _ => false,
         }
     }
@@ -3194,6 +3229,7 @@ impl App {
                 ui.separator();
                 self.item(ui, Act::DropAll);
                 self.item(ui, Act::Reset);
+                self.item(ui, Act::Pause);
                 ui.checkbox(&mut self.physics, "Physics on drop")
                     .on_hover_text("Dropped and newly added objects fall and settle under gravity. Off: they stay where you let go.");
             });
@@ -3245,11 +3281,14 @@ impl App {
             });
             ui.separator();
             // the scene's quick actions
-            for (act, icon) in [(Act::DropAll, "⬇"), (Act::Reset, "⟲"), (Act::Game, "▶")] {
+            let held = self.paused.is_some();
+            for (act, icon) in [(Act::DropAll, "⬇"), (Act::Reset, "⟲"), (Act::Pause, if held { "⏵" } else { "⏸" }), (Act::Game, "▶")] {
                 let a = actions::get(act);
                 let keys = actions::keys_text(ui.ctx(), a);
                 let tip = if keys.is_empty() { a.tip.to_string() } else { format!("{} ({keys})", a.tip) };
-                if ui.button(format!("{icon} {}", a.name)).on_hover_text(tip).clicked() {
+                // (a switch that is on shows it: the scene held still)
+                let button = egui::Button::selectable(self.act_on(act) && act == Act::Pause, format!("{icon} {}", self.act_name(act)));
+                if ui.add(button).on_hover_text(tip).clicked() {
                     self.run_act(act);
                 }
             }
@@ -3290,7 +3329,12 @@ impl App {
             // what the view is doing, at the right end (where there is room
             // for it: a narrow window's menu bar is full already)
             if ui.available_width() > 330.0 {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.view_status(ui));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.view_status(ui);
+                    if self.paused.is_some() {
+                        ui.label(egui::RichText::new("held still ·").color(style::WARN)).on_hover_text("The scene is held still (Edit > Resume, or Z, lets it go on): its emitters, falling objects and waves wait.");
+                    }
+                });
             }
         });
     }
@@ -3341,7 +3385,7 @@ impl App {
         // a change: a click to select left the view coarse for a moment.)
         let pose = self.cam.pose();
         let trace = self.settings.trace_key();
-        if pose != self.last_pose || self.doc.version != self.last_version || trace != self.last_trace || !self.world.bodies.is_empty() {
+        if pose != self.last_pose || self.doc.version != self.last_version || trace != self.last_trace || (!self.world.bodies.is_empty() && self.paused.is_none()) {
             self.last_change = Instant::now();
             self.last_pose = pose;
             self.last_version = self.doc.version;
@@ -3808,8 +3852,11 @@ impl eframe::App for App {
         }
         self.keys(ctx, dt);
         self.serve_remote();
-        self.emit_step(dt);
-        self.physics_step(dt);
+        // (the scene held still: its emitters and bodies are not stepped)
+        if self.paused.is_none() {
+            self.emit_step(dt);
+            self.physics_step(dt);
+        }
         self.lap(3);
         self.compile();
         self.lap(4);
@@ -3843,6 +3890,10 @@ impl eframe::App for App {
         if std::env::var("RAY_TEST_RECORD").is_ok_and(|v| v.split(',').any(|f| f.trim().parse() == Ok(self.frames))) {
             self.test_mic = Some(std::env::var_os("RAY_TEST_MIC").is_some());
             self.run_act(Act::Record);
+        }
+        // RAY_TEST_PAUSE=n: Z (the scene held still) at frame n (tests)
+        if std::env::var("RAY_TEST_PAUSE").is_ok_and(|v| v.trim().parse() == Ok(self.frames)) {
+            self.run_act(Act::Pause);
         }
         // RAY_TEST_SCREENSHOT=n: P at frame n (tests)
         if std::env::var("RAY_TEST_SCREENSHOT").is_ok_and(|v| v.trim().parse() == Ok(self.frames)) {

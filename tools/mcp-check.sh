@@ -108,6 +108,9 @@ reqs = [
     ("viewer_status", {}),
     ("screenshot", {"width": 128, "samples": 4, "timeout": 5}),
     ("set_render_settings", {"set": {"motion_fps": "display"}}),
+    # (the scene held still, and let go on)
+    ("run_command", {"name": "pause"}),
+    ("run_command", {"name": "pause"}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -288,6 +291,8 @@ for i in (67, 69):
     drawn = [int(m.group(1)), int(m.group(2))] if m else None
     check(i, f"a screenshot while things fall is of the view whole ({text(i)})", not err(i) and drawn == whole and whole[0] > 0)
 check(70, "set_render_settings takes \"display\" back", not err(70) and (data(70) or {}).get("motion_fps") == "display")
+check(71, "run_command pause holds the scene still", not err(71) and (data(71) or {}).get("paused") is True)
+check(72, "and again lets it go on", not err(72) and (data(72) or {}).get("paused") is False)
 if fails:
     print(f"mcp-check: {len(fails)} failed (the viewer's log: {t}/viewer.log)")
     sys.exit(1)

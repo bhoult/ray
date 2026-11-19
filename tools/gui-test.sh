@@ -12,6 +12,7 @@
 #   DRAG=tool,axis,dx,dy[,shift]  a handle drag;  CHARGE=1  a throw charging
 #   GAME=1            game mode;  TAB=n,m  Tab at those frames
 #   HOLD=key:from-to,...  keys held (w a s d r f space shift; lmb rmb)
+#   PAUSE=n           Z (the scene held still) at frame n
 #   SCREENSHOT=n      P at frame n;  RECORD=n,m  F10 at those frames (MIC=1:
 #                     with the microphone)
 #   WINDOW=WxH        the window's size (1700x1000; give MONITOR room for it)

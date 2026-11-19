@@ -5,7 +5,7 @@
 #   screenshots of the view, and of the whole window when the preference says
 #   so; a recording; the Open, Preferences and Help windows; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
-#   sending a crate off.
+#   sending a crate off; the scene held still gathering samples.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -71,6 +71,16 @@ printf '{ "camera": { "position": [0, 1.656, 5], "look_at": [0, 0.4, 0] }, "obje
 prefs "$tmp/gun"
 run gun "$tmp/crate.json" 90 RAY_TEST_CONFIG="$tmp/gun" RAY_TEST_GAME=1 RAY_TEST_HOLD=lmb:20-50 RAY_TEST_TIMEOUT=120
 if grep -q "bodies 1" "$tmp/gun.log"; then pass "the gravity gun sends a crate off"; else fail "the gravity gun: no body set moving"; fi
+
+# held still: the showcase, whose fountain starts the image anew every step,
+# gathers samples (Z at frame 30), and without it stays at one
+prefs "$tmp/still"
+run still saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/still" RAY_TEST_PAUSE=30 RAY_TEST_TIMEOUT=120
+held=$(grep -o "samples [0-9]*" "$tmp/still.log" | tail -1 | grep -o "[0-9]*$")
+prefs "$tmp/going"
+run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=120
+going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
+if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples ($held; $going with its fountain running)"; else fail "held still: ${held:-?} samples, ${going:-?} with the fountain running"; fi
 
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"

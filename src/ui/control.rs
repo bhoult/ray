@@ -311,6 +311,8 @@ impl App {
             // the last recording finished (its file is whole), or why it failed
             "last_video": self.last_video.as_ref().map(|v| v.0.display().to_string()),
             "recording_error": self.record_error,
+            // (the scene held still: run_command pause)
+            "paused": self.paused.is_some(),
             // game mode's walker (null: editing)
             "game": self.game.as_ref().map(|g| json!({ "height_m": g.height, "grounded": g.grounded, "feet": g.feet_world(), "up": g.up(), "in_water": g.wet, "diving": g.diving })),
         })
