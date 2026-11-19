@@ -6,7 +6,6 @@
 use super::{App, Selection, Tool, actions, doc, physics, remote::Request, schema, why_not};
 use crate::math::Vec3;
 use crate::render::{Pick, pick_ray};
-use crate::scene::Scene;
 use crate::settings::Settings;
 use serde_json::{Map, Value, json};
 use std::time::{Duration, Instant};
@@ -359,6 +358,9 @@ impl App {
             // at a time), and what moves on it
             "clock": self.now(),
             "gliding": !self.glides.is_empty(),
+            // fractal flames showing as quick drafts (one being changed by
+            // a drag: drawn in full when the drag is let go)
+            "flame_drafts": self.scene.drafts,
             "holding": self.held.iter().map(|h| h.0.clone()).collect::<Vec<_>>(),
             "recording": self.recorder.as_ref().map(|r| json!({
                 "file": r.path.display().to_string(),
@@ -444,8 +446,10 @@ impl App {
     fn edit(&mut self, f: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<(), String> {
         let mut v = self.doc.v.clone();
         f(&mut v)?;
-        // refused when it breaks an object (problems already there are not its fault)
-        let s = Scene::from_value(&v, &mut self.cache)?;
+        // refused when it breaks an object (problems already there are not
+        // its fault). (As the window compiles now: an edit that arrives
+        // while something is being dragged there is shown as that is)
+        let s = self.compiler()(&v, &mut self.cache)?;
         if let Some(p) = s.problems.iter().find(|p| !self.scene.problems.contains(p)) {
             return Err(p.clone());
         }

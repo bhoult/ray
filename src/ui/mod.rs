@@ -889,6 +889,15 @@ pub struct App {
     prefs_reset_armed: Option<Instant>,
     /// tests: the microphone for recordings, whatever the preferences say
     test_mic: Option<bool>,
+    /// the pointer is at work on something (a slider, a number or a handle
+    /// dragged), as egui said when this frame began: what changes then may
+    /// be shown as a draft (`drafting`). Tests: RAY_TEST_DRAFT=1 has it at
+    /// work all the time
+    pointer_at_work: bool,
+    test_draft: bool,
+    /// the document and the emitters' copies for which compiling a draft
+    /// again in full did not work (so that it is not tried every frame)
+    in_full_failed: Option<(u64, u64)>,
     /// recording the window (F10); a stopped recording finishing its file;
     /// the window's size in pixels; the window's title as last set
     recorder: Option<record::Recorder>,
@@ -1109,6 +1118,9 @@ impl App {
             show_prefs: false,
             config_error: None,
             test_mic: None,
+            pointer_at_work: false,
+            test_draft: std::env::var_os("RAY_TEST_DRAFT").is_some(),
+            in_full_failed: None,
             recorder: None,
             steady: None,
             clock_behind: 0.0,
@@ -1205,14 +1217,19 @@ impl App {
 
     /// Recompiles when the document changed.
     fn compile(&mut self) {
-        if self.doc.version == self.compiled && self.emitters.version == self.compiled_emit {
+        // (a draft is showing and drafts are over, the drag let go or a
+        // frame to be rendered whole: compiled again, in full)
+        let draft = self.drafting();
+        let in_full = self.scene.drafts > 0 && !draft && self.in_full_failed != Some((self.doc.version, self.emitters.version));
+        if self.doc.version == self.compiled && self.emitters.version == self.compiled_emit && !in_full {
             return;
         }
         self.compiled = self.doc.version;
         self.compiled_emit = self.emitters.version;
+        let compile = self.compiler();
         // the emitters' copies after the document's objects, known by their ids
         let scene = if self.emitters.particles.is_empty() {
-            Scene::from_value(&self.doc.v, &mut self.cache)
+            compile(&self.doc.v, &mut self.cache)
         } else {
             let mut v = self.doc.v.clone();
             let n = self.doc.objects().len();
@@ -1220,7 +1237,7 @@ impl App {
                 objs.extend(self.emitters.nodes());
             }
             let ids: Vec<usize> = self.emitters.particles.iter().map(|p| p.id).collect();
-            Scene::from_value(&v, &mut self.cache).map(|mut s| {
+            compile(&v, &mut self.cache).map(|mut s| {
                 for o in &mut s.objects {
                     if o.doc_index >= n {
                         o.doc_index = ids.get(o.doc_index - n).copied().unwrap_or(usize::MAX);
@@ -1238,8 +1255,30 @@ impl App {
         };
         match scene {
             Ok(s) => self.adopt(s),
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                self.error = Some(e);
+                // (the draft stays, and is not tried in full again every
+                // frame: when the document next changes)
+                if in_full {
+                    self.in_full_failed = Some((self.doc.version, self.emitters.version));
+                }
+            }
         }
+    }
+
+    /// Whether what is being changed may be shown as a quick draft now (a
+    /// fractal flame: drawn in full it takes a tenth of a second, at every
+    /// step of a slider): while the pointer is at work on something, and no
+    /// frame is rendered whole (a screenshot, a video: those are of the
+    /// scene in full, and `compile` draws it so before they begin).
+    pub(super) fn drafting(&self) -> bool {
+        self.pointer_at_work && self.steady.is_none() && self.shots.is_empty()
+    }
+
+    /// How a scene is compiled now: with drafts while `drafting`, else in
+    /// full.
+    pub(super) fn compiler(&self) -> fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> {
+        if self.drafting() { Scene::from_value_draft } else { Scene::from_value }
     }
 
     /// A newly compiled scene becomes the one drawn.
@@ -4730,6 +4769,7 @@ impl eframe::App for App {
         self.last = now;
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
         self.frames += 1;
+        self.pointer_at_work = ctx.is_using_pointer() || self.test_draft;
         if let Some(p) = &mut self.pace {
             p.dropped = self.render.dropped();
             p.frame(self.frames);

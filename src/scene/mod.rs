@@ -576,6 +576,10 @@ pub struct Scene {
     pub objects: Vec<Object>,
     /// volume clouds (not objects: rays pass through them)
     pub volumes: Vec<volume::Volume>,
+    /// how many of them are flames drawn as quick drafts (a scene from
+    /// `from_value_draft`, a flame being changed): to be compiled again, in
+    /// full, when the change is over
+    pub drafts: u32,
     pub bvh: Bvh,
     /// objects with infinite bounds, tested by every ray
     pub unbounded: Vec<u32>,
@@ -649,6 +653,9 @@ pub struct TerrainCache {
     /// second or so: not again when the flame is only moved or relit)
     flames: HashMap<String, Arc<flame::FlameGrid>>,
     used_flames: Vec<String>,
+    /// a flame not drawn yet may be drawn as a quick draft: only within
+    /// `Scene::from_value_draft` (never left on)
+    draft: bool,
     /// each top-level object's typed definition, by its place in the
     /// document, beside the JSON it was read from: an object that is as it
     /// was at the last compile is not read again. (Reading the JSON was nine
@@ -686,16 +693,24 @@ impl TerrainCache {
         Ok(s)
     }
 
-    /// The flame grid of `spec`, drawn once.
-    fn flame(&mut self, spec: &flame::FlameSpec) -> Result<Arc<flame::FlameGrid>, String> {
+    /// The flame grid of `spec`, drawn once, and whether it is a quick
+    /// draft of it (`FlameSpec::draft`): where drafts are allowed, a flame
+    /// not drawn in full yet is drawn as one, and kept as one until the
+    /// scene is compiled without it.
+    fn flame(&mut self, spec: &flame::FlameSpec) -> Result<(Arc<flame::FlameGrid>, bool), String> {
         let key = serde_json::to_string(spec).unwrap_or_default();
+        if let Some(g) = self.flames.get(&key) {
+            self.used_flames.push(key);
+            return Ok((g.clone(), false));
+        }
+        let (key, spec, quick) = if self.draft { (format!("{key} (draft)"), std::borrow::Cow::Owned(spec.draft()), true) } else { (key, std::borrow::Cow::Borrowed(spec), false) };
         self.used_flames.push(key.clone());
         if let Some(g) = self.flames.get(&key) {
-            return Ok(g.clone());
+            return Ok((g.clone(), quick));
         }
-        let g = Arc::new(flame::build(spec)?);
+        let g = Arc::new(flame::build(&spec)?);
         self.flames.insert(key, g.clone());
-        Ok(g)
+        Ok((g, quick))
     }
 
     /// Forgets the maps, surfaces and flames the last compile did not use.
@@ -768,6 +783,18 @@ impl Scene {
     /// Compiles a scene document (the JSON as a value). With the `cache` of
     /// the last compile, only the objects that changed since are read from
     /// their JSON again.
+    /// As `from_value`, for a scene that is being changed by a drag: a
+    /// fractal flame not drawn yet is drawn as a quick draft (a fifth of
+    /// the time: every step of a slider waited 0.1 s for the flame in
+    /// full). `drafts` of the scene says how many are; compiled again with
+    /// `from_value`, they are drawn in full.
+    pub fn from_value_draft(v: &serde_json::Value, cache: &mut TerrainCache) -> Result<Scene, String> {
+        cache.draft = true;
+        let scene = Self::from_value(v, cache);
+        cache.draft = false;
+        scene
+    }
+
     pub fn from_value(v: &serde_json::Value, cache: &mut TerrainCache) -> Result<Scene, String> {
         use serde::Deserialize;
         // an old file's `lights` become glowing spheres, on a copy (the
@@ -928,6 +955,7 @@ impl Scene {
 
         let mut objects = Vec::new();
         let mut volumes = Vec::new();
+        let mut drafts = 0;
         let mut stats = Stats::default();
         for (i, path, node) in &members {
             let (i, node): (usize, &NodeDef) = (*i, node);
@@ -972,8 +1000,11 @@ impl Scene {
                     resolution: *resolution,
                     gamma: *gamma,
                 };
-                match cache.flame(&spec).and_then(|g| volume::build_flame(&name, i, g, *size, *density, *glow, node.position, node.rotation, node.scale)) {
-                    Ok(v) => volumes.push(v),
+                match cache.flame(&spec).and_then(|(g, quick)| Ok((volume::build_flame(&name, i, g, *size, *density, *glow, node.position, node.rotation, node.scale)?, quick))) {
+                    Ok((v, quick)) => {
+                        volumes.push(v);
+                        drafts += quick as u32;
+                    }
                     Err(e) => problems.push(format!("object '{name}': {e}")),
                 }
                 continue;
@@ -1072,6 +1103,7 @@ impl Scene {
             emitter_flags,
             objects,
             volumes,
+            drafts,
             bvh,
             unbounded,
             water,
@@ -1629,6 +1661,47 @@ mod tests {
         v["objects"][6]["position"] = serde_json::json!([1, 3, 0]);
         let moved = Scene::from_value(&v, &mut cache).unwrap();
         assert_eq!((cache.read, cache.built_at_once, cache.surfaces.len(), moved.objects.len()), (1, 0, 5, 8));
+    }
+
+    /// A flame being changed by a drag is compiled as a quick draft: half
+    /// the resolution, an eighth of the points, in the same box. Compiled
+    /// in full it is the flame a scene never drafted has, and the draft is
+    /// forgotten. A flame already drawn in full is not drafted, and nothing
+    /// stays switched on in the cache.
+    #[test]
+    fn a_flame_being_changed_is_drawn_as_a_draft() {
+        let flame = |gamma: f64| serde_json::json!({ "objects": [{ "type": "flame", "preset": "seahorse", "gamma": gamma, "points": 4, "resolution": 64 }, { "type": "sphere" }] });
+        let grid = |s: &Scene| s.volumes[0].flame.as_ref().unwrap().grid.clone();
+        let mut cache = TerrainCache::default();
+        let full = Scene::from_value(&flame(2.0), &mut cache).unwrap();
+        assert_eq!((full.drafts, cache.flames.len()), (0, 1), "{:?}", full.problems);
+        // drawn in full already: that one, not a draft
+        let again = Scene::from_value_draft(&flame(2.0), &mut cache).unwrap();
+        assert!(again.drafts == 0 && Arc::ptr_eq(&grid(&again), &grid(&full)));
+        // changed while it is dragged: a draft, kept while the drag goes on
+        let quick = Scene::from_value_draft(&flame(2.5), &mut cache).unwrap();
+        assert_eq!(quick.drafts, 1);
+        let same = Scene::from_value_draft(&flame(2.5), &mut cache).unwrap();
+        assert!(same.drafts == 1 && Arc::ptr_eq(&grid(&same), &grid(&quick)));
+        // let go: in full, the flame a scene never drafted has; the draft forgotten
+        let whole = Scene::from_value(&flame(2.5), &mut cache).unwrap();
+        assert_eq!((whole.drafts, cache.flames.len()), (0, 1));
+        let (q, w) = (grid(&quick), grid(&whole));
+        assert!(q.points * 4 <= w.points, "{} points of {}", q.points, w.points);
+        assert!(q.n.iter().zip(&w.n).all(|(a, b)| *a <= b / 2 + 2), "{:?} voxels of {:?}", q.n, w.n);
+        assert_eq!(q.extent, w.extent, "the same box");
+        assert_eq!(q.cell, w.cell * 2.0);
+        let never = Scene::from_value(&flame(2.5), &mut TerrainCache::default()).unwrap();
+        assert!(grid(&never).data == w.data);
+        // (and where it stands: the draft's bounds are the full one's but
+        // for the empty voxel around it, which is twice as wide)
+        let (a, b) = (quick.volumes[0].aabb, whole.volumes[0].aabb);
+        let off = (a.min - b.min).abs().max((a.max - b.max).abs());
+        let off = off.x.max(off.y).max(off.z);
+        assert!(off <= 2.5 * q.cell * quick.volumes[0].scale, "bounds {off} apart");
+        // nothing left switched on: the next compile is in full
+        let next = Scene::from_value(&flame(3.0), &mut cache).unwrap();
+        assert_eq!(next.drafts, 0);
     }
 
     /// A group or a boolean moved, turned, renamed or given another

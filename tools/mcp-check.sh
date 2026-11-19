@@ -9,7 +9,11 @@
 # as the scene's clock moved on: 30 a second, at the preferences' size), and
 # render_video (a size of its own, ending by itself after its seconds),
 # raycast's precision from far off, and a screenshot while things fall (of
-# the view whole, though a moving view is drawn at fewer pixels).
+# the view whole, though a moving view is drawn at fewer pixels). Then a
+# second viewer in which the pointer counts as at work on something all the
+# time (RAY_TEST_DRAFT), on a scene with a fractal flame: a change of the
+# flame shows as a quick draft, and a screenshot and a video are of the
+# flame in full.
 # Exit 1 when an answer is wrong.
 #   tools/mcp-check.sh
 set -euo pipefail
@@ -20,6 +24,7 @@ mkdir -p "$tmp/ray"
 printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/quicksave.json" }\n' "$tmp" "$tmp" "$tmp" > "$tmp/ray/config.json"
 cp saves/playground.json "$tmp/first.json"
 cp saves/cornell.json "$tmp/second.json"
+printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
 python3 - "$tmp" <<'PY'
 import json, sys
@@ -141,6 +146,23 @@ reqs = [
     ("wait", {"timeout": 0.3}),
     ("wait", {"seconds": 0.2}),
     ("wait", {"for": "the paint to dry"}),
+    # (a flame added with nothing dragged in the window: drawn in full)
+    ("add_object", {"node": {"type": "flame", "name": "check flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0]}}),
+    ("viewer_status", {}),
+    # (the second viewer, the pointer at work all the time: a change of its
+    # flame is a draft; a screenshot and a video are of the flame in full)
+    ("--viewer", {}),
+    ("viewer_status", {}),
+    ("update_object", {"object": "flame", "set": {"gamma": 2.5}}),
+    ("viewer_status", {}),
+    ("screenshot", {"width": 160, "samples": 2, "timeout": 30}),
+    ("viewer_status", {}),
+    ("update_object", {"object": "flame", "set": {"gamma": 3.0}}),
+    ("viewer_status", {}),
+    ("render_video", {"seconds": 0.2, "width": 160, "height": 90, "samples": 1}),
+    ("viewer_status", {}),
+    ("wait", {"for": "recording", "timeout": 30}),
+    ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -151,6 +173,9 @@ for i, (name, args) in enumerate(reqs[1:], 1):
     if name == "--":
         sessions += 1
         out = open(f"{t}/requests{sessions}.jsonl", "w")
+        start()
+    elif name == "--viewer":
+        out = open(f"{t}/requests-flame.jsonl", "w")
         start()
     elif name == "tools/list":
         print(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/list", "params": {}}), file=out)
@@ -173,6 +198,13 @@ dbus-run-session -- bash -c '
   s1=$(ls -tr "$2"/shots/*.png 2>/dev/null | sed -n 1p); s2=$(ls -tr "$2"/shots/*.png 2>/dev/null | sed -n 2p)
   sed -e "s#@SHOT1@#$s1#" -e "s#@SHOT2@#$s2#" "$2/requests3.jsonl" > "$2/requests3b.jsonl"
   timeout 60 ./target/release/ray mcp < "$2/requests3b.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  kill $app 2>/dev/null; wait $app 2>/dev/null || true
+  # the second viewer: the pointer at work on something all the time
+  rm -f "$RAY_SOCKET"
+  RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" ./target/release/ray "$2/flame.json" > "$2/viewer2.log" 2>&1 &
+  app=$!
+  for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
+  timeout 120 ./target/release/ray mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   kill $shell 2>/dev/null; wait $shell 2>/dev/null || true
 ' _ "$display" "$tmp" >/dev/null 2>&1 || true
@@ -353,6 +385,22 @@ check(93, f"and the camera is where the glide said it would end ({c93.get('posit
 check(95, f"a wait past its timeout says the glide is still going ({w95.get('waited')} s)", not err(95) and w95.get("timed_out") is True and w95.get("gliding") is True and 0.25 < (w95.get("waited") or 0) < 1.5)
 check(96, f"wait some seconds ({w96.get('waited')} s)", not err(96) and w96.get("timed_out") is False and 0.15 < (w96.get("waited") or 0) < 1.0)
 check(97, "a wait for something else is refused", err(97) and "glide" in text(97))
+drafts = lambda i: (data(i) or {}).get("flame_drafts")
+check(98, "a flame added over the MCP", not err(98))
+check(99, "with nothing dragged in the window, it is drawn in full", drafts(99) == 0)
+check(101, "the second viewer (the pointer at work all the time) opens its flame in full", (data(101) or {}).get("file", "").endswith("flame.json") and drafts(101) == 0)
+check(102, "its flame changed", not err(102))
+check(103, "shows as a quick draft", drafts(103) == 1)
+img = next((x for x in ans.get(104, {}).get("result", {}).get("content", []) if x.get("type") == "image"), None)
+check(104, "a screenshot of it", img is not None and base64.b64decode(img["data"])[:4] == b"\x89PNG")
+check(105, "is of the flame in full (drawn so before it, and left so)", drafts(105) == 0)
+check(106, "changed again", not err(106))
+check(107, "a draft again", drafts(107) == 1)
+check(108, "a video of it begun", not err(108))
+check(109, "the flame is in full before the video's first frame", drafts(109) == 0)
+w110 = data(110) or {}
+check(110, "the video is whole", not err(110) and w110.get("timed_out") is False and bool(w110.get("last_video")))
+check(111, "and the flame still in full after it", drafts(111) == 0)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:

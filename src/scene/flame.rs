@@ -242,6 +242,16 @@ pub struct FlameSpec {
     pub gamma: f32,
 }
 
+impl FlameSpec {
+    /// A quick draft of this flame: half the resolution and an eighth of
+    /// the points (so as many a voxel), in the same box. It is drawn in a
+    /// fifth of the time or less, and looks like the flame a little out of
+    /// focus: for while the flame is being changed.
+    pub fn draft(&self) -> FlameSpec {
+        FlameSpec { points: (self.points / 8.0).max(self.points.min(0.5)), resolution: (self.resolution / 2).max(16), ..self.clone() }
+    }
+}
+
 /// The most voxels along the longest side.
 pub const MAX_RESOLUTION: u32 = 256;
 /// The most points, in millions.
@@ -395,8 +405,33 @@ fn orbit(xs: &[XForm], fin: Option<&XForm>, table: &[u8], seed: u64, run: usize,
     }
 }
 
+/// The threads flames are drawn on: their own, not the renderer's pool.
+/// Work given to that pool from outside it (the window's thread, where a
+/// scene is compiled) waits until the pool's own is done: a flame changed
+/// while a pass was being traced was drawn only when the pass had ended.
+fn pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("flame-{i}")).build().ok()).as_ref()
+}
+
+/// `n` counters at zero, from memory that comes zeroed (writing the zeros
+/// of a large flame's grids, 85 MB, a counter at a time took 20 ms).
+fn counters(n: usize) -> Vec<AtomicU32> {
+    let mut v = std::mem::ManuallyDrop::new(vec![0u32; n]);
+    // SAFETY: an AtomicU32 has the size, alignment and bit validity of a
+    // u32, and the vector the memory came from is not used or freed again
+    unsafe { Vec::from_raw_parts(v.as_mut_ptr().cast::<AtomicU32>(), v.len(), v.capacity()) }
+}
+
 /// Draws the flame `spec` into a grid on all cores.
 pub fn build(spec: &FlameSpec) -> Result<FlameGrid, String> {
+    match pool() {
+        Some(pool) => pool.install(|| draw(spec)),
+        None => draw(spec),
+    }
+}
+
+fn draw(spec: &FlameSpec) -> Result<FlameGrid, String> {
     let (xs, weights, fin) = system(spec)?;
     let table = chooser(&xs, &weights);
     let stops: Vec<[f32; 3]> = match &spec.colors {
@@ -431,9 +466,12 @@ pub fn build(spec: &FlameSpec) -> Result<FlameGrid, String> {
     let mut hi = [0.0f32; 3];
     for a in 0..3 {
         let mut c: Vec<f32> = sample.iter().map(|p| p[a]).collect();
-        c.sort_unstable_by(f32::total_cmp);
-        let at = |f: f32| c[((c.len() - 1) as f32 * f) as usize];
-        let (l, h) = (at(0.001), at(0.999));
+        // (the two values a sort would put at these places, without the
+        // sort: 2.5 ms an axis)
+        let place = |f: f32| ((c.len() - 1) as f32 * f) as usize;
+        let (at_l, at_h) = (place(0.001), place(0.999));
+        let l = *c.select_nth_unstable_by(at_l, f32::total_cmp).1;
+        let h = *c.select_nth_unstable_by(at_h, f32::total_cmp).1;
         // (a margin about as wide as the fade at the faces, so the fade is
         // mostly over the stray points beyond the attractor's bulk)
         let pad = (h - l) * 0.08 + 1e-4;
@@ -452,8 +490,8 @@ pub fn build(spec: &FlameSpec) -> Result<FlameGrid, String> {
     let voxels = n[0] as usize * n[1] as usize * n[2] as usize;
 
     // the chaos game: hits and colour sums per voxel
-    let count: Vec<AtomicU32> = (0..voxels).map(|_| AtomicU32::new(0)).collect();
-    let rgb: Vec<AtomicU32> = (0..voxels * 3).map(|_| AtomicU32::new(0)).collect();
+    let count = counters(voxels);
+    let rgb = counters(voxels * 3);
     let total = (spec.points.clamp(0.01, MAX_POINTS) as f64 * 1e6) as usize;
     let runs = total.div_ceil(RUN);
     let inv = 1.0 / cell;
