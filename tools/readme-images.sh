@@ -45,4 +45,6 @@ for s in bonsai night-city clouds island nurbs nurbs-booleans water materials; d
   shot "$s" 64 "saves/$s.json"
 done
 shot glass-chess 64 saves/glass.json
+# (through a lens: the README's Depth of field)
+shot depth-of-field 256 saves/glass.json --set '{"aperture": 0.015}'
 shot cornell 400 saves/cornell.json

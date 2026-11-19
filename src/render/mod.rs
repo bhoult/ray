@@ -88,6 +88,9 @@ pub struct Ctx<'a> {
     /// the cost view: per object, its price on the colour ramp (0 cheapest,
     /// 1 dearest; empty outside that view)
     pub prices: &'a [f32],
+    /// depth of field: the lens's radius and the distance in focus, metres
+    /// (zeros: a pinhole)
+    pub lens: [f32; 2],
 }
 
 impl Ctx<'_> {
@@ -467,6 +470,8 @@ pub struct FrameStats {
     pub gpu_share: f32,
     pub gpu_ms: f32,
     pub cpu_ms: f32,
+    /// with depth of field: the distance in focus, metres (0: a pinhole)
+    pub focus: f32,
 }
 
 #[derive(Clone, PartialEq)]
@@ -629,7 +634,8 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     for (v, x) in [(e.glow_dir, e.night.to_bits()), (e.glow_col, e.moon.to_bits()), (e.moon_dir, ctx.s.headlight.to_bits())] {
         w.extend([v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), x]);
     }
-    w.extend([lay.n_volumes, lay.off_volumes, 0, 0]);
+    // (and the lens: its radius and the distance in focus)
+    w.extend([lay.n_volumes, lay.off_volumes, ctx.lens[0].to_bits(), ctx.lens[1].to_bits()]);
     // (from the camera: the surfaces' offsets are, Surf.dp)
     let lamp = ctx.lamp;
     w.extend([lamp.x.to_bits(), lamp.y.to_bits(), lamp.z.to_bits(), ctx.s.headlight_reach.max(1e-4).to_bits()]);
@@ -789,12 +795,19 @@ impl Renderer {
         let mut steps = 0u64;
         let mut cycles = self.stats.cycles;
         let (mut gpu_share, mut gpu_ms, mut cpu_ms) = (self.stats.gpu_share, self.stats.gpu_ms, self.stats.cpu_ms);
+        // (a pass that traces nothing keeps the last one's)
+        let mut focus = if s.aperture > 0.0 && !debug { self.stats.focus } else { 0.0 };
         let mut cpu_pixels = (frame.pw * frame.ph) as f32;
         if !converged {
             let cone = cam.pixel_angle * s.detail.max(0.05);
+            // depth of field (not in the views that show one thing a pixel)
+            if s.aperture > 0.0 && !debug {
+                focus = focus_of(scene, &cam, s);
+            }
+            let lens = [s.aperture.max(0.0) * focus, focus];
             let tables = anchors(scene, &cam);
             let detail = fractal_detail(scene, &cam, s, cone, &tables);
-            let mut ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone, profile: view.profile, waves, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[] };
+            let mut ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone, profile: view.profile, waves, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens };
             ctx.lamp = shade::lamp(&ctx);
             // the cost view: the prices, measured as the view starts anew
             let ramp_at;
@@ -940,6 +953,7 @@ impl Renderer {
             gpu_share,
             gpu_ms,
             cpu_ms,
+            focus,
         };
         frame
     }
@@ -1032,6 +1046,16 @@ fn render_rows(
                 let (jx, jy) = jitter(sample, pix);
                 regs.thr_k = thr_jitter(sample, pix);
                 let d = primary_rays(ctx.cam, row, col, jx, jy);
+                // depth of field: from a point on the lens, toward where the
+                // pinhole's ray meets the plane in focus
+                let (o, d) = if ctx.lens[0] > 0.0 && sample > 0 {
+                    let (lx, ly) = lens(sample, pix);
+                    let off = V8::splat(ctx.cam.r) * (lx * ctx.lens[0]) + V8::splat(ctx.cam.u) * (ly * ctx.lens[0]);
+                    let t = F8::splat(ctx.lens[1]) / d.dot3(ctx.cam.f);
+                    (o + off, (d * t - off).normalize())
+                } else {
+                    (o, d)
+                };
                 let smp = match ctx.s.mode {
                     Mode::Direct => {
                         let mut rng = Rng8::new(pix, sample);
@@ -1105,6 +1129,34 @@ fn jitter(sample: u32, pix: I8) -> (F8, F8) {
     (u, v)
 }
 
+/// Where on the lens (a disk of radius 1) sample `sample` of the pixels
+/// `pix` goes through, for depth of field: its middle for the first sample
+/// (a moving view, one sample a pixel, is sharp), then a sequence that fills
+/// the disk evenly, shifted per pixel, apart from the jitter's (lib.wgsl
+/// lens).
+pub fn lens(sample: u32, pix: I8) -> (F8, F8) {
+    if sample == 0 {
+        return (F8::zero(), F8::zero());
+    }
+    let k = sample as f32;
+    let a = (0.5 + k * 0.618_034).fract();
+    let b = (0.5 + k * 0.414_213_57).fract();
+    let h = lowbias(pix ^ I8::splat(0x3c6e_f372));
+    let r = (unit(h) + a).fract().sqrt();
+    let th = (unit(lowbias(h ^ I8::splat(0x1b87_3593))) + b).fract() * std::f32::consts::TAU;
+    (r * th.cos(), r * th.sin())
+}
+
+/// The distance in focus for a view from `cam` (set up for the view) with
+/// the settings `s`: theirs, or with none what is in the middle of the view
+/// (the sky: as far as rays go).
+pub fn focus_of(scene: &Scene, cam: &Camera, s: &Settings) -> f32 {
+    if s.focus > 0.0 {
+        return s.focus;
+    }
+    pick_ray(scene, cam, s, cam.pos, cam.f).map_or(s.max_dist, |p| p.t).max(1e-9)
+}
+
 /// Unit camera rays through pixels (col .. col + 7, row), offset by the
 /// jitter.
 #[inline(always)]
@@ -1170,7 +1222,7 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
     // once, and the wheel and WASD, which step by its distance, stood still)
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[] };
+    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2] };
     let mut regs = vm::Regs::new();
     // (from the camera: `fine` from the anchor, Camera::fine)
     let od = o - cam.pos + if o == cam.pos { cam.fine } else { Vec3::ZERO };
@@ -1191,7 +1243,7 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
 pub fn view_query<R>(scene: &Scene, cam: &Camera, s: &Settings, f: impl FnOnce(&Ctx, &mut vm::Regs) -> R) -> R {
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[] };
+    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2] };
     let mut regs = vm::Regs::new();
     f(&ctx, &mut regs)
 }
@@ -1199,7 +1251,7 @@ pub fn view_query<R>(scene: &Scene, cam: &Camera, s: &Settings, f: impl FnOnce(&
 /// A Ctx for queries outside rendering (physics).
 pub fn query<R>(scene: &Scene, s: &Settings, f: impl FnOnce(&Ctx, &mut vm::Regs) -> R) -> R {
     let cam = Camera::default();
-    let ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone: 0.001, profile: false, waves: STILL, detail: &[], lamp: Vec3::ZERO, anchor: cam.pos, tables: &[], prices: &[] };
+    let ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone: 0.001, profile: false, waves: STILL, detail: &[], lamp: Vec3::ZERO, anchor: cam.pos, tables: &[], prices: &[], lens: [0.0; 2] };
     let mut regs = vm::Regs::new();
     f(&ctx, &mut regs)
 }
@@ -1250,6 +1302,91 @@ mod tests {
             { "type": "union", "smooth": 0.3, "position": [1, 0.4, 0], "children": [{ "type": "box", "size": [0.8, 0.8, 0.8] }, { "type": "sphere", "radius": 0.35, "position": [0.4, 0.3, 0] }] }
         ] }));
         (sc, Camera::new(Vec3::new(0.0, 1.5, 4.0), 0.0, -0.25, 55.0))
+    }
+
+    /// The lens's samples: the first through its middle, the rest inside
+    /// the disk and spread evenly over it, differently for each pixel.
+    #[test]
+    fn the_lens_is_sampled_evenly() {
+        let pix = I8::splat(1000) + I8::iota();
+        let (x, y) = lens(0, pix);
+        assert!(x.to_array() == [0.0; 8] && y.to_array() == [0.0; 8], "the first sample is the lens's middle");
+        let (mut sx, mut sy, mut sr, mut quad) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8], [[0u32; 4]; 8]);
+        let n = 256;
+        for k in 1..=n {
+            let (x, y) = lens(k, pix);
+            for l in 0..8 {
+                let (x, y) = (x.to_array()[l], y.to_array()[l]);
+                let r = (x * x + y * y).sqrt();
+                assert!(r <= 1.0 + 1e-5, "sample {k} of lane {l} is off the lens: {r}");
+                sx[l] += x;
+                sy[l] += y;
+                sr[l] += r;
+                quad[l][(x > 0.0) as usize + 2 * (y > 0.0) as usize] += 1;
+            }
+        }
+        for l in 0..8 {
+            // (a disk sampled evenly: centred, its mean radius two thirds, a
+            // quarter of the samples in each quadrant)
+            assert!((sx[l] / n as f32).abs() < 0.03 && (sy[l] / n as f32).abs() < 0.03, "lane {l}: off centre");
+            assert!((sr[l] / n as f32 - 2.0 / 3.0).abs() < 0.02, "lane {l}: mean radius {}", sr[l] / n as f32);
+            assert!(quad[l].iter().all(|&q| (q as i32 - n as i32 / 4).abs() <= 6), "lane {l}: quadrants {:?}", quad[l]);
+        }
+        // (pixels differ: not one pattern over the whole picture)
+        let (a, _) = lens(5, pix);
+        assert!(a.to_array().windows(2).any(|w| (w[0] - w[1]).abs() > 0.05));
+    }
+
+    /// Depth of field: with a lens, what is at the distance in focus stays
+    /// as sharp as through a pinhole and what is far from it blurs; with
+    /// none set, the focus is on what is in the middle of the view; the
+    /// first sample is the pinhole's, so one sample a pixel (a moving view)
+    /// is as without a lens; and no lens is no change at all.
+    #[test]
+    fn a_lens_blurs_what_is_out_of_focus() {
+        // a checkered ball 3 m off in the middle, a checkered wall 20 m off
+        let ball = serde_json::json!({ "color": [0.9, 0.2, 0.1], "color2": [1, 1, 1], "texture": "checker", "texture_scale": 8 });
+        let wall = serde_json::json!({ "color": [0.1, 0.2, 0.9], "color2": [1, 1, 1], "texture": "checker", "texture_scale": 2 });
+        let sc = scene(serde_json::json!({ "environment": { "preset": "golden" }, "objects": [
+            { "type": "sphere", "radius": 0.6, "position": [0, 0, -3], "material": ball },
+            { "type": "box", "size": [40, 40, 1], "position": [0, 0, -20.5], "material": wall }
+        ] }));
+        let cam = Camera::new(Vec3::ZERO, 0.0, 0.0, 50.0);
+        let still = Waves::default();
+        let (w, h) = (128, 96);
+        let draw = |s: &Settings, frames: usize| {
+            let mut r = Renderer::new();
+            for _ in 0..frames {
+                r.render(&sc, &cam, s, w, h, 1, &View::default(), &still);
+            }
+            let f = r.frame.as_ref().unwrap();
+            let ids: Vec<i32> = (0..h).flat_map(|row| f.ids[row * f.pw..][..w].to_vec()).collect();
+            (f.rgba(), ids, r.stats.focus)
+        };
+        let base = Settings { device: Device::Cpu, shadows: false, ao: false, fog: false, ..Settings::default() };
+        let (pinhole, ids, none) = draw(&base, 32);
+        assert_eq!(none, 0.0, "no lens, no focus");
+        let (auto, _, focus) = draw(&Settings { aperture: 0.05, ..base }, 32);
+        assert!((focus - 2.4).abs() < 0.01, "focused on the ball's near side, 2.4 m off: {focus}");
+        // how much a picture differs from the pinhole's where object `id` shows
+        let differs = |img: &[u8], id: i32| {
+            let px: Vec<usize> = (0..w * h).filter(|&i| ids[i] == id).collect();
+            assert!(px.len() > 200, "object {id} shows in {} pixels", px.len());
+            px.iter().map(|&i| (0..3).map(|c| (img[i * 4 + c] as f32 - pinhole[i * 4 + c] as f32).abs()).sum::<f32>()).sum::<f32>() / (px.len() * 3) as f32
+        };
+        let (near, far) = (differs(&auto, 0), differs(&auto, 1));
+        assert!(far > 12.0 && near < far * 0.25, "focused on the ball: it differs by {near:.1}, the wall by {far:.1} (of 255)");
+        // focused on the wall instead: the ball blurs, the wall does not
+        let (back, _, focus) = draw(&Settings { aperture: 0.05, focus: 20.0, ..base }, 32);
+        assert_eq!(focus, 20.0);
+        let (near, far) = (differs(&back, 0), differs(&back, 1));
+        assert!(near > 12.0 && far < near * 0.25, "focused on the wall: the ball differs by {near:.1}, the wall by {far:.1}");
+        // one sample a pixel: the pinhole's picture
+        let one = Settings { accumulate: false, ..base };
+        assert!(draw(&Settings { aperture: 0.05, ..one }, 1).0 == draw(&one, 1).0, "the first sample goes through the lens's middle");
+        // the views that show one thing a pixel have no lens
+        let normals = Settings { mode: Mode::Normals, ..base };
+        assert!(draw(&Settings { aperture: 0.05, ..normals }, 2).0 == draw(&normals, 2).0);
     }
 
     /// A pass that may be given up is traced in chunks (the GPU's bands) and
@@ -1451,6 +1588,12 @@ mod tests {
                 { "type": "flame", "preset": "seahorse", "palette": "nebula", "points": 2, "resolution": 64, "position": [-0.6, 1.1, 0] },
                 { "type": "flame", "preset": "nautilus", "palette": "gold", "points": 1, "resolution": 48, "density": 0, "glow": 6, "size": 1.2, "position": [1.1, 0.8, 0], "rotation": [0, 40, 0] }
             ]), Vec3::new(0.0, 1.2, 3.6), -0.1),
+            // (through a lens: the near sphere in focus, the far ones not)
+            ("depth of field", serde_json::json!([floor.clone(),
+                { "type": "sphere", "radius": 0.5, "position": [0, 0.5, 0], "material": { "color": [0.8, 0.3, 0.2], "color2": [0.9, 0.9, 0.8], "texture": "checker", "texture_scale": 6 } },
+                { "type": "box", "size": [0.8, 1.6, 0.8], "position": [-1.6, 0.8, -6], "material": { "color": [0.2, 0.4, 0.8], "color2": [0.9, 0.9, 0.9], "texture": "checker", "texture_scale": 4 } },
+                { "type": "torus", "radius": 0.5, "thickness": 0.15, "position": [1.4, 0.6, -9], "rotation": [90, 0, 0] }
+            ]), Vec3::new(0.0, 0.9, 3.0), -0.12),
             // (pillars before a low sun, in haze up to 4 m: shafts between
             // them; a lamp's glow in it)
             ("haze", serde_json::json!([floor,
@@ -1481,7 +1624,7 @@ mod tests {
             assert!(sc.problems.is_empty(), "{name}: {:?}", sc.problems);
             let cam = Camera::new(eye, 0.0, pitch, 55.0);
             let image = |r: &mut Renderer, device: Device| {
-                let s = Settings { device, ..Settings::default() };
+                let s = Settings { device, aperture: if name == "depth of field" { 0.04 } else { 0.0 }, ..Settings::default() };
                 for _ in 0..4 {
                     r.render(&sc, &cam, &s, 96, 54, id as u64 + 1, &View::default(), &still);
                 }

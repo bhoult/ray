@@ -193,6 +193,15 @@ pub struct Settings {
     /// fractals iterate further close up, as fine as the pixels show
     /// (off: always their own iteration counts)
     pub fractal_detail: bool,
+    /// depth of field: the lens's radius as a share of the distance in
+    /// focus (0: none, a pinhole, everything sharp; 0.01 is a portrait lens
+    /// wide open at two metres). Things nearer or farther than the focus
+    /// blur, as the samples gather: every pixel's first sample goes through
+    /// the lens's middle, so a moving view stays sharp
+    pub aperture: f32,
+    /// the distance in focus, metres (0: whatever is in the middle of the
+    /// view)
+    pub focus: f32,
 }
 
 impl Default for Settings {
@@ -237,6 +246,8 @@ impl Default for Settings {
             headlight_reach: 25.0,
             headlight_shadows: false,
             fractal_detail: true,
+            aperture: 0.0,
+            focus: 0.0,
         }
     }
 }

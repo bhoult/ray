@@ -219,7 +219,32 @@ impl App {
                 style::row(ui, "direction", "Yaw (0 looks along -z) and pitch, in degrees.", |ui| ui.label(format!("yaw {:.1}°, pitch {:.1}°", c.yaw.to_degrees(), c.pitch.to_degrees())));
                 style::slider(ui, "fly speed (m/s)", "WASD speed. [ and ] change it; Shift is 4x faster, Alt 4x slower.", &mut self.speed, 0.01..=5000.0, true);
                 style::slider(ui, "field of view", "Vertical field of view in degrees: small = telephoto, large = wide angle.", &mut self.cam.fov, 10.0..=120.0, false);
+                // depth of field: the lens, and what it is focused on
+                let s = &mut self.settings;
+                style::slider(
+                    ui,
+                    "depth of field",
+                    "A lens instead of a pinhole: what is nearer or farther than the distance in focus blurs, the more the wider the lens. The value is the lens's radius as a share of that distance (0 = everything sharp; 0.01 is a portrait lens wide open at two metres; 0.03 makes a scene look like a miniature). It shows as the view stands still and gathers samples: a moving view stays sharp.",
+                    &mut s.aperture,
+                    0.0..=0.05,
+                    false,
+                );
+                let lens = s.aperture > 0.0;
+                let mut auto = s.focus <= 0.0;
+                if style::check_if(ui, lens, "autofocus", "Focus on whatever is in the middle of the view. Off: on the distance below.", &mut auto) {
+                    // (off: from where it was focused)
+                    s.focus = if auto { 0.0 } else { st.focus.max(1e-3) };
+                }
+                // (with autofocus the slider shows where that focused)
+                let mut metres = if auto { st.focus } else { s.focus };
+                style::slider_if(ui, lens && !auto, "focus (m)", "The distance in focus, in metres from the camera.", &mut metres, 0.001..=1000.0, true);
+                if !auto {
+                    s.focus = metres;
+                }
             });
+            if self.settings.aperture > 0.0 && st.focus > 0.0 {
+                style::note(ui, format!("In focus at {}.", super::length_text(st.focus as f64)));
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Copy as --camera").on_hover_text("Copy the pose as the --camera argument of a headless render.").clicked() {
                     let arg = format!("{:.3},{:.3},{:.3},{:.2},{:.2}", c.pos.x, c.pos.y, c.pos.z, c.yaw.to_degrees(), c.pitch.to_degrees());

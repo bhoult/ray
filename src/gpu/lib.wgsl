@@ -34,7 +34,9 @@ struct Frame {
     glow_col: vec3f, moon: f32,
     moon_dir: vec3f, headlight: f32,
     /// the volume clouds' headers in S (VOL words each)
-    n_volumes: u32, off_volumes: u32, pad_v0: u32, pad_v1: u32,
+    /// and the lens, for depth of field: its radius and the distance in
+    /// focus (zeros: a pinhole)
+    n_volumes: u32, off_volumes: u32, lens_r: f32, focus: f32,
     /// the headlight's lamp from the camera (render/shade.rs lamp) and the
     /// metres it reaches
     lamp: vec3f, lamp_reach: f32,
@@ -300,6 +302,21 @@ fn jitter(smp: u32, pix: u32) -> vec2f {
     let b = fract(0.5 + k * 0.5698403);
     let h = lowbias(pix);
     return vec2f(fract(unit(h) + a) - 0.5, fract(unit(lowbias(h ^ 0x68e31da4u)) + b) - 0.5);
+}
+
+/// Where on the lens (a disk of radius 1) a sample goes through
+/// (render/mod.rs lens).
+fn lens(smp: u32, pix: u32) -> vec2f {
+    if (smp == 0u) {
+        return vec2f(0.0);
+    }
+    let k = f32(smp);
+    let a = fract(0.5 + k * 0.618034);
+    let b = fract(0.5 + k * 0.41421357);
+    let h = lowbias(pix ^ 0x3c6ef372u);
+    let r = sqrt(fract(unit(h) + a));
+    let th = fract(unit(lowbias(h ^ 0x1b873593u)) + b) * 6.2831855;
+    return vec2f(r * cos(th), r * sin(th));
 }
 
 // ---- distance functions (render/vm.rs) -------------------------------------
@@ -3310,10 +3327,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let j = jitter(smp, pix);
         let vv = (j.y + f32(row_i)) * F.ky + F.by;
         let px = (f32(x) + j.x) * F.kx + F.bx;
-        let d = normalize(F.cam_r * px + F.cam_u * vv + F.cam_f);
+        var d = normalize(F.cam_r * px + F.cam_u * vv + F.cam_f);
+        // depth of field: from a point on the lens, toward where the
+        // pinhole's ray meets the plane in focus
+        var o = F.cam_pos;
+        if (F.lens_r > 0.0 && smp > 0u) {
+            let l = lens(smp, pix) * F.lens_r;
+            let off = F.cam_r * l.x + F.cam_u * l.y;
+            d = normalize(d * (F.focus / dot(d, F.cam_f)) - off);
+            o = F.cam_pos + off;
+        }
         rng_init(pix, smp);
         THR_K = thr_jitter(smp, pix);
-        let s = render_sample(F.cam_pos, d, F.cone);
+        let s = render_sample(o, d, F.cone);
         // the CPU's NaN and firefly guard
         let c = select(s.col, vec3f(0.0), s.col != s.col);
         sum += clamp(c, vec3f(0.0), vec3f(256.0));
