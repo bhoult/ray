@@ -75,9 +75,9 @@ fn axis_distance(x: F8, y: F8) -> F8 {
 /// pillar and the ramp (cut to the shaft).
 ///
 /// The fold: the axis lattice is a square one turned 45°, so rounding in
-/// the turned coordinates finds the nearest axis. Its two classes, (3/4, 1/2)
-/// + Z² and (1/4, 0) + Z², are swapped by the group's two-fold rotations
-/// (about lines along (1, -1, 0) at height 3/8), which reverse the axis: a
+/// the turned coordinates finds the nearest axis. Its two classes,
+/// (3/4, 1/2) + Z² and (1/4, 0) + Z², are swapped by the group's two-fold
+/// rotations (about lines along (1, -1, 0) at height 3/8), which reverse the axis: a
 /// right-handed ramp stays right-handed but its phase changes sign. Along the
 /// axis no fold is needed: the ramp, θ = 2π n z + 2π phase, is carried onto
 /// itself by the 4₁ screw (a quarter turn and a quarter cell) when n ≡ 1

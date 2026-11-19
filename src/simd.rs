@@ -346,7 +346,7 @@ impl F8 {
     #[inline(always)]
     fn atan01(t: F8) -> F8 {
         let t2 = t * t;
-        let p = F8::splat(-0.011_721_20).mul_add(t2, F8::splat(0.052_653_32));
+        let p = F8::splat(-0.011_721_2).mul_add(t2, F8::splat(0.052_653_32));
         let p = p.mul_add(t2, F8::splat(-0.116_432_87)).mul_add(t2, F8::splat(0.193_543_46));
         let p = p.mul_add(t2, F8::splat(-0.332_623_47)).mul_add(t2, F8::splat(0.999_977_26));
         p * t

@@ -1300,7 +1300,7 @@ mod tests {
         let mut r = Renderer::new();
         let flag: Arc<AtomicU8> = Default::default();
         r.stop = Some(flag.clone());
-        let mut pass = |r: &mut Renderer, live: bool, level: u8| {
+        let pass = |r: &mut Renderer, live: bool, level: u8| {
             flag.store(level, Ordering::Relaxed);
             r.view_kind(live, 96, 64);
             r.render(&sc, &cam, &s, 96, 64, 1, &View::default(), &still);
@@ -1329,7 +1329,7 @@ mod tests {
         let still = Waves::default();
         let s = Settings { device: Device::Cpu, ..Settings::default() };
         let mut r = Renderer::new();
-        let mut pass = |r: &mut Renderer, live: bool, w: usize, h: usize| {
+        let pass = |r: &mut Renderer, live: bool, w: usize, h: usize| {
             r.view_kind(live, w, h);
             r.render(&sc, &cam, &s, w, h, 1, &View::default(), &still);
             let f = r.frame.as_ref().unwrap();
@@ -1597,8 +1597,7 @@ mod tests {
             // an anchor in the open, about a metre out from the centre, and a
             // surface point in front of it (sphere-traced in f64)
             let a = [unit() * 0.6, unit() * 0.6, unit() * 0.6];
-            let mut cam = Camera::default();
-            cam.pos = o.org + Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32);
+            let cam = Camera { pos: o.org + Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32), ..Camera::default() };
             let a = (cam.pos - o.org).to_array().map(f64::from);
             if truth(a, 16) <= 1e-6 {
                 continue;

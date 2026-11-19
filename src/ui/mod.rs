@@ -4058,6 +4058,11 @@ impl App {
     }
 }
 
+/// A walker's frame (f64 rows) as the camera's.
+fn frame_mat(m: [[f64; 3]; 3]) -> Mat3 {
+    Mat3 { m: m.map(|r| Vec3::new(r[0] as f32, r[1] as f32, r[2] as f32)) }
+}
+
 #[cfg(test)]
 mod tests {
     /// Screenshots within one second do not overwrite each other.
@@ -4122,9 +4127,4 @@ mod tests {
         let icon = super::icon().expect("assets/icon.png decodes to RGBA");
         assert_eq!(icon.rgba.len(), (icon.width * icon.height * 4) as usize);
     }
-}
-
-/// A walker's frame (f64 rows) as the camera's.
-fn frame_mat(m: [[f64; 3]; 3]) -> Mat3 {
-    Mat3 { m: m.map(|r| Vec3::new(r[0] as f32, r[1] as f32, r[2] as f32)) }
 }

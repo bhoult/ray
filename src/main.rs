@@ -7,6 +7,12 @@
 //!   ray scene.json --out shot.png       render headless (see --help)
 //!   ray raycast scene.json              rays from stdin, hits to stdout
 
+// Two of clippy's style lints are off for the whole program (tools/test-all.sh
+// fails on any other): loops over channels, axes and lanes index several
+// arrays by the one counter, and `!(x > 0.0)` is written so on purpose, to
+// be true of a NaN as well.
+#![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
+
 mod camera;
 mod formulas;
 mod gpu;

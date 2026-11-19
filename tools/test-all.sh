@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # Everything that checks ray, in order, with a line each:
+#   the linter (cargo clippy on every target, any finding a failure; left
+#     out, with a line saying so, where clippy is not installed),
 #   the unit tests (cargo test: under ten seconds once the GPU's shaders are
 #     cached; with a GPU they include the CPU-against-GPU comparison),
 #   the CPU-against-GPU comparison of every saved scene (tools/parity.sh),
@@ -25,6 +27,11 @@ step() {
     failed=$((failed + 1))
   fi
 }
+if cargo clippy --version > /dev/null 2>&1; then
+  step lint sh -c 'cargo clippy --release --all-targets -- -D warnings && echo "lint: all passed"'
+else
+  echo "skip lint (cargo clippy is not installed)"
+fi
 step unit cargo test --release
 step parity tools/parity.sh "$logs/parity"
 step generators tools/generators-check.sh

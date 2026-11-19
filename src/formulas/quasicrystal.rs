@@ -36,13 +36,16 @@ const ROOMS_TAU3: f32 = 4.236_068;
 /// The six five-fold axes' parts in our space (the rows of the projection,
 /// (±A, B, 0) cyclically, each of length 1/√2): A = 1/√(2(2+τ)), B = τA.
 const ROOMS_A: f32 = 0.371_748_03;
-const ROOMS_B: f32 = 0.601_500_96;
+const ROOMS_B: f32 = 0.601_501;
 /// The room's size at `size` 1, per shape: in units of the sum of the
 /// largest one, two or three of |y_i| (whose most are 1/2, 1 and 3/2).
 const ROOMS_FULL: [f32; 3] = [0.5, 0.95, 1.2];
 /// The steepest that sum gets along our space (|a_i|, |a_i ± a_j|,
 /// |a_i ± a_j ± a_k| at most), inverted: dividing by it makes each level's
-/// estimate change no faster than the point moves.
+/// estimate change no faster than the point moves. (The first is √2, as
+/// first written: the float one above the constant's, which the pictures
+/// were drawn with, so it stays.)
+#[allow(clippy::approx_constant)]
 const ROOMS_INV_LIP: [f32; 3] = [1.414_213_6, 0.831_253_9, 0.593_219_5];
 
 /// The shape; the room's size in the sum's units; its slope's inverse; the

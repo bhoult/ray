@@ -413,7 +413,7 @@ mod tests {
         // camera straight above (on the axis: the pole), beside, and below
         for eye in [Vec3::new(0.0, 6.0, 0.0), Vec3::new(5.0, 0.3, 2.0), Vec3::new(-0.2, -7.0, 0.1)] {
             for k in 0..64 {
-                let jitter = |a: f32| ((k as f32 * a).sin() * 43758.5453).fract() - 0.5;
+                let jitter = |a: f32| ((k as f32 * a).sin() * 43_758.547).fract() - 0.5;
                 // rays at the centre (k = 0 hits the pole exactly from above) and spread over the disc
                 let target = if k == 0 { Vec3::ZERO } else { Vec3::new(jitter(12.9), jitter(78.2), jitter(37.7)) * 2.6 };
                 let dir = (target - eye).normalize();

@@ -99,7 +99,7 @@ impl Terrain {
                     let (dx, dz) = (x - center.x, z - center.z);
                     let k = ((dz.mul_add(dz, dx * dx).sqrt() - F8::splat(d.island / 3.0)) * F8::splat(1.5 / d.island)).clamp(0.0, 1.0);
                     let k = k * k * (F8::splat(3.0) - k - k);
-                    v = v - k * F8::splat(d.height + d.base.max(0.0) + 8.0);
+                    v -= k * F8::splat(d.height + d.base.max(0.0) + 8.0);
                 }
                 if let Some(cap) = d.cap {
                     v = v.min(F8::splat(cap + center.y));

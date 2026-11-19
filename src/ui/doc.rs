@@ -261,6 +261,8 @@ impl Doc {
 
     /// Moves top-level object `top` into group `group` (also top-level),
     /// where it stays where it is: its placement becomes the group's frame.
+    /// (Named for the command, "Into group": it converts nothing.)
+    #[allow(clippy::wrong_self_convention)]
     pub fn into_group(&mut self, top: usize, group: usize) -> Option<Selection> {
         let g = self.node(group, &[])?;
         if top == group || g.get("type").and_then(Value::as_str) != Some("group") {
