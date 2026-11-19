@@ -7,6 +7,7 @@
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
 #   eased step; a saved view gone back to, and the views flown through; orbit;
+#   looking from an axis;
 #   once around; a path-traced view moving in direct light; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered.
 # Exit 1 when a check fails.
@@ -130,6 +131,21 @@ if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" 
 prefs "$tmp/nopaste"
 run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
 if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
+
+# the axes in the view's corner: a click on an end looks from that side, the
+# camera gone round the point in the middle of the view, as far from it
+prefs "$tmp/axes"
+run axes saves/glass.json 90 RAY_TEST_CONFIG="$tmp/axes" RAY_TEST_LOOK_FROM=+x
+prefs "$tmp/axes-top"
+run axes-top saves/glass.json 90 RAY_TEST_CONFIG="$tmp/axes-top" RAY_TEST_LOOK_FROM=+y
+if python3 -c "
+import re, sys
+def toward(path):
+    m = re.search(r'toward \(([-0-9.]+), ([-0-9.]+), ([-0-9.]+)\); yaw ([-0-9.]+), pitch ([-0-9.]+) degrees; gliding false', open(path).read())
+    return [float(x) for x in m.groups()] if m else [9] * 5
+x, top = toward(sys.argv[1]), toward(sys.argv[2])
+ok = abs(x[0] - 1) < 0.01 and abs(x[1]) < 0.01 and abs(x[2]) < 0.01 and abs(x[3] - 90) < 0.1 and abs(x[4]) < 0.1 and abs(top[1] - 1) < 0.01 and abs(top[4] + 88.8) < 0.1
+sys.exit(0 if ok else 1)" "$tmp/axes.log" "$tmp/axes-top.log"; then pass "the axes: looking from +x and from above"; else fail "the axes: $(grep 'test: look' "$tmp/axes.log" "$tmp/axes-top.log" | cut -c1-150 | tr '\n' ' ')"; fi
 
 # once around (View > Go once around): a second into its eight the camera is
 # an eighth of the way round the point in the middle of the view, as far

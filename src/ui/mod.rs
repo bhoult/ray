@@ -3273,6 +3273,87 @@ impl App {
         });
     }
 
+    /// The axes in the view's top right corner: which way x, y and z point
+    /// as the camera looks (the far ends dimmer). A click on an end looks
+    /// from that side (`look_from`).
+    fn draw_axes(&mut self, ui: &egui::Ui) {
+        if !self.config.show_axes || self.view_rect.width() < 240.0 || self.view_rect.height() < 200.0 {
+            return;
+        }
+        const COLOURS: [egui::Color32; 3] = [egui::Color32::from_rgb(0xe6, 0x5a, 0x52), egui::Color32::from_rgb(0x7d, 0xc8, 0x55), egui::Color32::from_rgb(0x52, 0x96, 0xe8)];
+        let (len, tip) = (30.0, 7.5);
+        let centre = self.view_rect.right_top() + egui::vec2(-(len + tip + 12.0), len + tip + 12.0);
+        let [f, r, u] = self.cam.basis();
+        // the six ends: where on the screen, how far away, which
+        let mut ends: Vec<(egui::Pos2, f32, usize, bool)> = (0..6)
+            .map(|k| {
+                let (axis, plus) = (k / 2, k % 2 == 0);
+                let a = AXES[axis] * if plus { 1.0 } else { -1.0 };
+                (centre + egui::vec2(a.dot(r), -a.dot(u)) * len, a.dot(f), axis, plus)
+            })
+            .collect();
+        // (the farthest first, so the near ones are drawn over them)
+        ends.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let p = ui.painter();
+        p.circle_filled(centre, len + tip + 4.0, egui::Color32::from_black_alpha(70));
+        let mut look = None;
+        for (at, _, axis, plus) in ends {
+            let name = format!("{}{}", if plus { "" } else { "-" }, ["x", "y", "z"][axis]);
+            let resp = ui.interact(egui::Rect::from_center_size(at, egui::Vec2::splat(tip * 2.0 + 2.0)), egui::Id::new(("axis end", axis, plus)), egui::Sense::click());
+            let colour = if plus || resp.hovered() { COLOURS[axis] } else { COLOURS[axis].gamma_multiply(0.45) };
+            if plus {
+                p.line_segment([centre, at], egui::Stroke::new(2.0, colour));
+            }
+            p.circle_filled(at, if resp.hovered() { tip + 1.0 } else { tip }, colour);
+            if plus || resp.hovered() {
+                p.text(at, egui::Align2::CENTER_CENTER, &name, egui::FontId::proportional(10.0), egui::Color32::from_black_alpha(230));
+            }
+            if resp.on_hover_text(format!("Look from {name}: at the selection, or at what is in the middle of the view, from this side.")).clicked() {
+                look = Some((axis, plus));
+            }
+        }
+        if let Some((axis, plus)) = look {
+            self.look_from(axis, plus);
+        }
+    }
+
+    /// The camera goes round to look from the side `axis` (0 x, 1 y, 2 z;
+    /// `plus`: its positive end) at the selection (the middle of it), or
+    /// with none at what is in the middle of the view, as far from it as it
+    /// is: a short glide round that point.
+    fn look_from(&mut self, axis: usize, plus: bool) {
+        if self.game.is_some() {
+            return;
+        }
+        let selected = match (&self.sel, self.selected_objects()) {
+            (Selection::Node { top, .. }, Some((a, b))) => {
+                let objects = self.scene.objects[a as usize..b as usize].iter().map(|o| o.aabb);
+                let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == *top).map(|v| v.aabb);
+                objects.chain(clouds).reduce(|a, b| a.union(b)).filter(|b| b.is_finite()).map(|b| b.center())
+            }
+            _ => None,
+        };
+        let pivot = match selected {
+            Some(c) => [c.x as f64, c.y as f64, c.z as f64],
+            None => self.orbit_pivot(self.view_rect.center()),
+        };
+        self.stop_dolly();
+        self.level_view();
+        self.glides.clear();
+        // from +x the camera looks along -x: yaw 90 degrees (0 looks along
+        // -z); from above, straight down (as far as the pitch goes)
+        let (pi, tau) = (std::f32::consts::PI, std::f32::consts::TAU);
+        let side = if plus { 1.0 } else { -1.0 };
+        let (yaw, pitch) = match axis {
+            0 => (side * pi / 2.0, 0.0),
+            1 => (self.cam.yaw, -side * 1.55),
+            _ => (if plus { 0.0 } else { pi }, 0.0),
+        };
+        let turn = (yaw - self.cam.yaw + pi).rem_euclid(tau) - pi;
+        let from = [self.cam.yaw, self.cam.pitch, self.cam.fov];
+        self.glides.push_back(Self::orbit_glide(pivot, turn, self.cam.exact(), from, pitch, from[2], self.now(), 0.35, false));
+    }
+
     /// Move / Rotate / Scale buttons in the view's corner, while an object
     /// with handles is selected.
     fn tool_bar(&mut self, ui: &egui::Ui) {
@@ -3917,6 +3998,7 @@ impl App {
                 ui.checkbox(&mut self.show_scene, "Scene panel").on_hover_text("Objects, the inspector and materials (left).");
                 ui.checkbox(&mut self.show_render, "Render panel").on_hover_text("Render settings and statistics (right).");
                 ui.checkbox(&mut self.show_perf, "Load panel").on_hover_text("CPU, GPU and render time over time (bottom).");
+                ui.checkbox(&mut self.config.show_axes, "Axes").on_hover_text("Which way x, y and z point, in the view's corner: a click on one looks at the selection (or the middle of the view) from that side.");
                 self.item(ui, Act::Game);
                 if ui.add(egui::Button::new("Environment…").selected(self.show_env)).on_hover_text("The scene's sun, sky, fog, colours and gravity, in a window of their own.").clicked() {
                     self.show_env = !self.show_env;
@@ -4599,6 +4681,7 @@ impl eframe::App for App {
                     ui.painter().circle_filled(at, 1.5, style::ACCENT);
                 }
                 self.draw_handles(ui);
+                self.draw_axes(ui);
                 self.error_banner(ui);
                 self.charge_gauge(ui);
                 if self.heat {
@@ -4694,6 +4777,24 @@ impl eframe::App for App {
                     eprintln!("test: tour: at frame {f} the camera is {} m from the views, {yaw:.2} degrees from the last one's way, gliding {}", off.join(" and "), !self.glides.is_empty());
                 }
                 _ => {}
+            }
+        }
+        // RAY_TEST_LOOK_FROM=+x (-x, +y, -y, +z, -z): at frame 20, as a
+        // click on that end of the axes in the view's corner; a second
+        // later, where the camera is from the point it went round (tests)
+        if let Ok(v) = std::env::var("RAY_TEST_LOOK_FROM")
+            && let Some(axis) = ["x", "y", "z"].iter().position(|a| v.trim().ends_with(a))
+        {
+            if self.frames == 20 {
+                self.look_from(axis, !v.trim().starts_with('-'));
+                self.test_orbit = self.glides.front().and_then(|g| g.orbit).map(|o| o.0);
+            } else if self.frames == 80
+                && let Some(p) = self.test_orbit
+            {
+                let e = self.cam.exact();
+                let d: [f64; 3] = std::array::from_fn(|i| e[i] - p[i]);
+                let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-9);
+                eprintln!("test: look from {}: the camera is {:.3} m from the point, toward ({:.3}, {:.3}, {:.3}); yaw {:.1}, pitch {:.1} degrees; gliding {}", v.trim(), far, d[0] / far, d[1] / far, d[2] / far, self.cam.yaw.to_degrees(), self.cam.pitch.to_degrees(), !self.glides.is_empty());
             }
         }
         // RAY_TEST_AROUND=1: View > Go once around at frame 20; a second

@@ -110,7 +110,7 @@ impl Camera {
 
     /// Forward, right and up as the yaw and pitch give them (as `setup`
     /// does, without an image's constants).
-    fn basis(&self) -> [Vec3; 3] {
+    pub fn basis(&self) -> [Vec3; 3] {
         let (sy, cy) = self.yaw.sin_cos();
         let (sp, cp) = self.pitch.sin_cos();
         let f = Vec3::new(-sy * cp, sp, -cy * cp);

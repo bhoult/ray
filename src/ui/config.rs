@@ -50,6 +50,9 @@ pub struct Config {
     pub ui_scale: f32,
     /// a scene changed on disk without unsaved edits is loaded again
     pub auto_reload: bool,
+    /// the axes in the view's corner (which way x, y and z point; a click
+    /// on one looks from that side)
+    pub show_axes: bool,
     /// unsaved edits are kept beside the preferences once a minute and as
     /// the window closes, and offered when the scene is opened again
     /// (ui/recover.rs)
@@ -87,6 +90,7 @@ impl Default for Config {
             smooth_wheel: true,
             ui_scale: 1.0,
             auto_reload: true,
+            show_axes: true,
             keep_edits: true,
             cpu_share: 0.9,
             still_share: 0.9,

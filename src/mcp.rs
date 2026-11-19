@@ -106,7 +106,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_preferences",
-            "Change the viewer's preferences (File > Preferences; saved as they change): videos and screenshots folders, microphone, video_fps, video_quality, video_steady (recordings drawn a whole frame at a time, smooth however slow the scene), video_steady_samples and video_size ([w, h]; [0, 0]: the view's), screenshot_interface, screenshot_samples and screenshot_size (screenshots of the view are rendered whole first: samples a pixel, 0 until converged; [w, h], [0, 0] the view's), look_speed, invert_look, ui_scale... An empty set returns them all.",
+            "Change the viewer's preferences (File > Preferences; saved as they change): videos and screenshots folders, microphone, video_fps, video_quality, video_steady (recordings drawn a whole frame at a time, smooth however slow the scene), video_steady_samples and video_size ([w, h]; [0, 0]: the view's), screenshot_interface, screenshot_samples and screenshot_size (screenshots of the view are rendered whole first: samples a pixel, 0 until converged; [w, h], [0, 0] the view's), look_speed, invert_look, smooth_wheel (the wheel's step eased), show_axes (the axes in the view's corner), keep_edits (unsaved edits kept once a minute and as the window closes), ui_scale... An empty set returns them all.",
             json!({"type": "object", "properties": {"set": set("the preferences")}}),
             "preferences",
         ),
