@@ -1033,20 +1033,17 @@ mod tests {
     }
 
     /// A flame drawn aside (in full on threads of its own, while its draft
-    /// shows) is the flame; one given up is not played out, and gives
-    /// nothing.
+    /// shows) is the flame; one given up is not played out (not a run of
+    /// the game: no point lands in its box), and gives nothing.
     #[test]
     fn a_flame_drawn_aside_is_the_flame_and_one_given_up_is_not_played() {
         let spec = FlameSpec { points: 8.0, resolution: 64, ..spec("seahorse", 0) };
-        let t = std::time::Instant::now();
         let whole = build(&spec).unwrap();
-        let took = t.elapsed();
         let aside = build_aside(&spec, &AtomicBool::new(false)).expect("not given up").unwrap();
         assert!(aside.n == whole.n && aside.data == whole.data, "the same flame");
-        let t = std::time::Instant::now();
         assert!(build_aside(&spec, &AtomicBool::new(true)).is_none());
-        let gave_up = t.elapsed();
-        assert!(gave_up < took / 3, "given up in {gave_up:?}, of {took:?} for the flame");
+        assert_eq!(draw(&spec, Some(&AtomicBool::new(true))).err().as_deref(), Some("no point of the flame landed in its box"));
+        assert!(draw(&spec, Some(&AtomicBool::new(false))).is_ok() && draw(&spec, None).is_ok());
     }
 
     /// Random flames are the same for the same seed, and most seeds give

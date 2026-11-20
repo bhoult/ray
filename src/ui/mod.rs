@@ -91,14 +91,18 @@ pub fn run(path: PathBuf) -> Result<(), String> {
 /// Flames being drawn in full on a thread while their drafts show.
 struct FullFlames {
     /// each as it is done: the key the compile cache knows it by and its
-    /// grid; None for one that could not be drawn
-    rx: std::sync::mpsc::Receiver<Option<(String, Arc<crate::scene::flame::FlameGrid>)>>,
-    /// the flames asked of it (their keys), and how many have come
+    /// grid, or none where it could not be drawn
+    rx: std::sync::mpsc::Receiver<(String, Option<Arc<crate::scene::flame::FlameGrid>>)>,
+    /// the flames asked of it (their keys); those that have come; and of
+    /// them, those that could not be drawn
     asked: Vec<String>,
-    got: usize,
+    got: Vec<String>,
+    failed: Vec<String>,
     /// set when they are wanted no more: the thread gives up the one in
     /// hand and ends
     stop: Arc<std::sync::atomic::AtomicBool>,
+    /// when it began (the status bar says so once it takes a moment)
+    since: Instant,
 }
 
 impl FullFlames {
@@ -111,12 +115,20 @@ impl FullFlames {
         let stop = Arc::new(AtomicBool::new(false));
         let asked = flames.iter().map(|(key, _)| key.clone()).collect();
         let stopped = stop.clone();
+        // (tests: says when a flame is given up, and how long it had been at)
+        let tell = std::env::var_os("RAY_TEST_SLIDE").is_some();
         // (no thread to be had: the channel ends with nothing in it, and
         // the flames are drawn where the scene is compiled)
         let _ = std::thread::Builder::new().name("flames".into()).spawn(move || {
             for (key, spec) in flames {
-                let Some(made) = crate::scene::flame::build_aside(&spec, &stopped) else { return };
-                if tx.send(made.ok().map(|grid| (key, Arc::new(grid)))).is_err() || stopped.load(Ordering::Relaxed) {
+                let began = Instant::now();
+                let Some(made) = crate::scene::flame::build_aside(&spec, &stopped) else {
+                    if tell {
+                        eprintln!("test: a flame being drawn in full given up after {} ms", began.elapsed().as_millis());
+                    }
+                    return;
+                };
+                if tx.send((key, made.ok().map(Arc::new))).is_err() || stopped.load(Ordering::Relaxed) {
                     return;
                 }
             }
@@ -125,18 +137,22 @@ impl FullFlames {
                 ctx.request_repaint();
             }
         });
-        FullFlames { rx, asked, got: 0, stop }
+        FullFlames { rx, asked, got: Vec::new(), failed: Vec::new(), stop, since: Instant::now() }
     }
 }
 
 impl FullFlames {
     /// What it has drawn so far, into the compile `cache`; with `wait`,
     /// what it goes on to draw too, for as long as that says so. Whether
-    /// it is through, and whether one could not be drawn (or it ended
-    /// without all it was asked for).
-    fn take(&mut self, cache: &mut TerrainCache, wait: Option<&dyn Fn() -> bool>) -> (bool, bool) {
+    /// it is through, and then the flames it could not draw (or ended
+    /// without). They are told of only then: the others are in the cache
+    /// by that time, and compiling the scene in full to say why draws no
+    /// flame the thread is still to draw. (Told of at once, a flame that
+    /// cannot be drawn, listed first, had the flames scene's others drawn
+    /// where the scene is compiled, beside the thread drawing them: the
+    /// window stood for 972 ms.)
+    fn take(&mut self, cache: &mut TerrainCache, wait: Option<&dyn Fn() -> bool>) -> (bool, Vec<String>) {
         use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
-        let mut failed = false;
         let ended = loop {
             let got = match wait {
                 None => self.rx.try_recv(),
@@ -150,19 +166,23 @@ impl FullFlames {
                 },
             };
             match got {
-                Ok(Some((key, grid))) => {
-                    self.got += 1;
-                    cache.put_flame(key, grid);
-                }
-                Ok(None) => {
-                    self.got += 1;
-                    failed = true;
+                Ok((key, grid)) => {
+                    self.got.push(key.clone());
+                    match grid {
+                        Some(grid) => cache.put_flame(key, grid),
+                        None => self.failed.push(key),
+                    }
                 }
                 Err(TryRecvError::Empty) => break false,
                 Err(TryRecvError::Disconnected) => break true,
             }
         };
-        (ended, failed || (ended && self.got < self.asked.len()))
+        if !ended {
+            return (false, Vec::new());
+        }
+        let mut failed = std::mem::take(&mut self.failed);
+        failed.extend(self.asked.iter().filter(|key| !self.got.contains(key)).cloned());
+        (true, failed)
     }
 }
 
@@ -1427,7 +1447,7 @@ impl App {
         // thread is waited for
         let failed = self.take_full_flames(drafts && !allowed);
         // (in full here and now, drawing what is not there: also where the
-        // thread could not draw one, and this then says why)
+        // thread is through and could not draw one, and this then says why)
         let now = drafts && (!allowed || failed);
         // (the flames it shows as drafts are all there in full: compiled
         // again, which takes no time. Not those the pointer is changing)
@@ -1490,8 +1510,9 @@ impl App {
     }
 
     /// What the thread drawing flames in full has made so far, into the
-    /// compile cache (`wait`: all it was asked for). True where one could
-    /// not be drawn, or the thread ended without it.
+    /// compile cache (`wait`: all it was asked for). True once it is
+    /// through and could not draw a flame the scene shows as a draft (or
+    /// ended without it).
     fn take_full_flames(&mut self, wait: bool) -> bool {
         let Some(f) = &mut self.full_flames else { return false };
         let always: &dyn Fn() -> bool = &|| true;
@@ -1499,7 +1520,7 @@ impl App {
         if ended {
             self.full_flames = None;
         }
-        failed
+        failed.iter().any(|key| self.scene.drafted.iter().any(|(drafted, _)| drafted == key))
     }
 
     /// Has a thread draw in full the flames the scene shows as drafts that
@@ -4698,6 +4719,16 @@ impl App {
         let weak = ui.visuals().weak_text_color();
         let st = &self.stats;
         let (w, h) = self.render_size;
+        // (flames shown as quick drafts while they are drawn in full, a
+        // scene just opened or a slider let go: said once that takes a
+        // moment, where the bar has room, so that a picture a little out
+        // of focus is known to be on its way to a sharp one)
+        if self.scene.drafts > 0 && self.full_flames.as_ref().is_some_and(|f| f.since.elapsed().as_secs_f32() > 0.4) && ui.available_width() > 460.0 {
+            let n = self.scene.drafts;
+            ui.label(egui::RichText::new(format!("· drawing {n} flame{}", if n == 1 { "" } else { "s" })).color(style::ACCENT)).on_hover_text(
+                "Fractal flames show as quick drafts (half the resolution, a little out of focus) while they are drawn in full: a scene just opened, a slider let go. They sharpen by themselves when that is done; a screenshot or a video waits for it. Preferences > Performance > draft flames while dragging turns drafts off.",
+            );
+        }
         if self.active() && self.view_fps > 0.0 {
             let (mw, mh) = self.job_size();
             let size = if (mw, mh) == (w, h) { format!("{w} × {h}") } else { format!("{mw} × {mh} of {w} × {h}") };

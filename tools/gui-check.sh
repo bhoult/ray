@@ -462,17 +462,21 @@ run slide-hold saves/flames.json 115 RAY_TEST_CONFIG="$tmp/slide-hold" RAY_TEST_
 if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-hold.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work true" "$tmp/slide-hold.log"; then pass "a flame let go comes in full with the button held on the view meanwhile"; else fail "a flame let go, the button then held on the view: $(grep 'test: slide' "$tmp/slide-hold.log" | tr '\n' ';')"; fi
 # (and a flame that takes over a second, dragged again straight after it is
 # let go, while it is being drawn in full: the window does not wait for that
-# flame, which is given up, and the flame as the second drag left it is
-# there in full a flame's time later. Drawn on the threads the drafts are
-# drawn on, the second drag stood still for a second and a half; played out
-# instead of given up, it kept the one wanted waiting: in full at frames
-# 245 and 257, for 181 to 185)
+# flame, which is given up there and then, and the flame as the second drag
+# left it is there in full a flame's time later. Drawn on the threads the
+# drafts are drawn on, the second drag stood still for a second and a half;
+# played out instead of given up (it then says so after 1.4 s, not 0.1), it
+# kept the one wanted waiting: in full at frames 245 and 257, for 181 to 185)
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 300, "resolution": 160, "position": [0, 2, 0] }, { "type": "plane" }] }\n' > "$tmp/flame-big.json"
 prefs "$tmp/slide-again"
 run slide-again "$tmp/flame-big.json" 240 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60,again RAY_PACE=61-100
 longest=$(grep "test: pace frames" "$tmp/slide-again.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
 full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 400) }' && [ -n "$full" ] && [ "$full" -lt 215 ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it (its longest frame: $longest ms), and the flame is in full at frame $full"; else fail "a flame dragged again while it is being drawn in full: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')"; fi
+# (the last one given up: the one begun as the first drag was let go. The
+# viewer starts with this flame as a draft too, and the first drag gives up
+# the flame as it was at the start, over a second in)
+gone=$(grep "test: a flame being drawn in full given up after" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*after ([0-9]+) ms.*/\1/')
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 400) }' && [ -n "$gone" ] && [ "$gone" -lt 700 ] && [ -n "$full" ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it (its longest frame: $longest ms), it is given up $gone ms in, and the flame as it was left is in full at frame $full"; else fail "a flame dragged again while it is being drawn in full: the longest frame ${longest:-?} ms, given up ${gone:-never} ms in, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')"; fi
 # (and a scene of flames opened over another: its flames show as quick
 # drafts first and are drawn in full on the thread, the window going on
 # meanwhile. Drawn in full as it was opened, the flames scene's five kept
@@ -482,6 +486,22 @@ run open-flames saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TE
 longest=$(grep "test: pace frames" "$tmp/open-flames.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
 full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-flames.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
 if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens with drafts, the window going on (its longest frame: $longest ms), and is in full at frame $full"; else fail "a scene of flames opened: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')"; fi
+# (and with a flame among them that cannot be drawn, listed before the
+# others and after them: the same. Told of the one that failed at once, the
+# window drew the others itself, beside the thread at them: 972 ms)
+for where in first last; do
+  python3 - "$tmp/flames-broken-$where.json" $where <<'PY'
+import json, sys
+v = json.load(open("saves/flames.json"))
+bad = {"type": "flame", "name": "broken", "preset": "no such preset", "position": [0, 9, 0]}
+v["objects"].insert(0 if sys.argv[2] == "first" else len(v["objects"]), bad)
+json.dump(v, open(sys.argv[1], "w"))
+PY
+  run open-broken-$where saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TEST_OPEN_AT="30:$tmp/flames-broken-$where.json" RAY_PACE=25-60
+  longest=$(grep "test: pace frames" "$tmp/open-broken-$where.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+  full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-broken-$where.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
+  if grep -q "test: open: opened .*flames-broken-$where.json (flame drafts 5)" "$tmp/open-broken-$where.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "and with a flame that cannot be drawn listed $where (the longest frame: $longest ms, the others in full at frame $full)"; else fail "a scene of flames opened, one that cannot be drawn listed $where: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-broken-$where.log" | tr '\n' ';')"; fi
+done
 # (and the viewer started with a flame that takes longer than the window:
 # the window opens with its draft and the flame comes when it is done. It
 # was waited for, the window up and empty: 0.9 s for this one)
