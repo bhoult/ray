@@ -801,40 +801,145 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     gpu::FrameParams { words: w, width: width as u32, patches, spec, spp, sample_at }
 }
 
-/// Adds the GPU's samples for its bands into the frame's accumulation.
+/// Adds the GPU's samples for its bands into the frame's accumulation
+/// (`words`: RGB9E5 and object for every pixel, the bands one after the
+/// other in the order of `bands`).
+///
+/// This is memory traffic and little else: 8 bytes read and 28 written a
+/// pixel, into seven planes that are far more than the cache holds once the
+/// view is large (one thread is nearly as quick at it as all of them). So
+/// the GPU's rows of a large view are written past the cache, which spares
+/// reading every line that is written over: 2.7 ms came to 1.9 for the 2.7
+/// megapixels the GPU has of a 5.3 megapixel moving view (cornell, a 4K
+/// window). Under STREAM_PIXELS the planes are in the cache, where the next
+/// stage reads them, and writing past it was slower.
 fn merge(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_n: f32) {
+    let stream = bands.len() * TILE * frame.pw >= STREAM_PIXELS;
+    merge_rows(frame, words, bands, fresh, inv_n, stream);
+}
+
+/// From how many pixels on the GPU's rows are written past the cache: about
+/// where their planes outgrow it (36 MB here; at 0.6 megapixels writing past
+/// it took a third longer, at 1.7 a seventh less).
+const STREAM_PIXELS: usize = 1_200_000;
+
+/// Whether every plane `merge` writes starts on a 16-byte boundary (the
+/// allocator's do): then so does each of their rows, which are whole lines
+/// of the cache apart, and they can be written past it four pixels at a time.
+fn planes_on16(frame: &Frame) -> bool {
+    frame.pw.is_multiple_of(4) && frame.acc.iter().chain(&frame.hdr).map(|p| p.as_ptr() as usize).chain([frame.ids.as_ptr() as usize]).all(|p| p & 15 == 0)
+}
+
+/// `merge`, the rows written past the cache if `stream` (and the planes
+/// allow it). The pixels' costs are left as they are: the cost heat map is
+/// of a frame the CPU traced whole.
+fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_n: f32, stream: bool) {
     let pw = frame.pw;
+    let stream = stream && planes_on16(frame);
     let [a0, a1, a2] = &mut frame.acc;
     let [h0, h1, h2] = &mut frame.hdr;
     let acc = [Shared::new(a0), Shared::new(a1), Shared::new(a2)];
     let hdr = [Shared::new(h0), Shared::new(h1), Shared::new(h2)];
     let ids = Shared::new(&mut frame.ids);
-    let cost = Shared::new(&mut frame.cost);
     bands.par_iter().enumerate().for_each(|(bi, &band)| {
         for r in 0..TILE {
             let row = band as usize * TILE + r;
             let src = &words[(bi * TILE + r) * pw * 2..][..pw * 2];
             let at = row * pw;
-            // SAFETY: each band's rows belong to this job only
+            // SAFETY: each band's rows belong to this job only; AVX2 is
+            // what the crate is built for (.cargo/config.toml); and with
+            // `stream` every plane's row starts on a 16-byte boundary
             unsafe {
-                let (ar, ag, ab) = (acc[0].slice(at, pw), acc[1].slice(at, pw), acc[2].slice(at, pw));
-                let (hr, hg, hb) = (hdr[0].slice(at, pw), hdr[1].slice(at, pw), hdr[2].slice(at, pw));
-                let (id, co) = (ids.slice(at, pw), cost.slice(at, pw));
-                for x in 0..pw {
-                    let c = gpu::rgb9e5(src[x * 2]);
-                    let (r0, g0, b0) = if fresh { (c[0], c[1], c[2]) } else { (ar[x] + c[0], ag[x] + c[1], ab[x] + c[2]) };
-                    ar[x] = r0;
-                    ag[x] = g0;
-                    ab[x] = b0;
-                    hr[x] = r0 * inv_n;
-                    hg[x] = g0 * inv_n;
-                    hb[x] = b0 * inv_n;
-                    id[x] = src[x * 2 + 1] as i32;
-                    co[x] = 0.0;
-                }
+                merge_row(src, [acc[0].slice(at, pw), acc[1].slice(at, pw), acc[2].slice(at, pw)], [hdr[0].slice(at, pw), hdr[1].slice(at, pw), hdr[2].slice(at, pw)], ids.slice(at, pw), fresh, inv_n, stream);
             }
         }
+        if stream {
+            // (what was written past the cache is in memory before another
+            // thread reads it)
+            // SAFETY: SSE is part of every x86-64
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
     });
+}
+
+/// One row of the GPU's pixels (`src`: RGB9E5 and object, pixel after
+/// pixel) into the planes: the sample added to the sums (`fresh`: the sums
+/// begun with it), their mean (the sum times `inv_n`), and the object.
+/// Eight pixels at a time, and the rest of the row one by one; `stream`:
+/// what is not read here is written past the cache.
+///
+/// # Safety
+/// The CPU has AVX2 (the crate is built for it: .cargo/config.toml), and
+/// with `stream` every plane's row starts on a 16-byte boundary.
+#[inline]
+unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], hdr: [&mut [f32]; 3], ids: &mut [i32], fresh: bool, inv_n: f32, stream: bool) {
+    use std::arch::x86_64::*;
+    let n = ids.len();
+    assert!(src.len() >= n * 2 && acc.iter().chain(&hdr).all(|p| p.len() >= n));
+    let [ar, ag, ab] = acc;
+    let [hr, hg, hb] = hdr;
+    let (pr, pg, pb, qr, qg, qb, pi) = (ar.as_mut_ptr(), ag.as_mut_ptr(), ab.as_mut_ptr(), hr.as_mut_ptr(), hg.as_mut_ptr(), hb.as_mut_ptr(), ids.as_mut_ptr());
+    // (one pixel: the row's ends)
+    let one = |x: usize| {
+        let c = gpu::rgb9e5(src[x * 2]);
+        // SAFETY: x < n, and every plane's row is n long (above)
+        unsafe {
+            let (r0, g0, b0) = if fresh { (c[0], c[1], c[2]) } else { (*pr.add(x) + c[0], *pg.add(x) + c[1], *pb.add(x) + c[2]) };
+            (*pr.add(x), *pg.add(x), *pb.add(x)) = (r0, g0, b0);
+            (*qr.add(x), *qg.add(x), *qb.add(x)) = (r0 * inv_n, g0 * inv_n, b0 * inv_n);
+            *pi.add(x) = src[x * 2 + 1] as i32;
+        }
+    };
+    let whole = n / 8 * 8;
+    // SAFETY: AVX2 (above); every load and store is of eight pixels within
+    // the row, and the streamed ones (four pixels each) start on a 16-byte
+    // boundary, as the row does
+    unsafe {
+        let past = |to: *mut f32, v: __m256| {
+            _mm_stream_ps(to, _mm256_castps256_ps128(v));
+            _mm_stream_ps(to.add(4), _mm256_extractf128_ps::<1>(v));
+        };
+        // (the colours of eight pixels, and their objects: 0 2 4 6 of each half)
+        let pick = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+        let (nine, bias, inv) = (_mm256_set1_epi32(511), _mm256_set1_epi32(103), _mm256_set1_ps(inv_n));
+        let mut x = 0;
+        while x < whole {
+            let lo = _mm256_permutevar8x32_epi32(_mm256_loadu_si256(src.as_ptr().add(x * 2) as *const __m256i), pick);
+            let hi = _mm256_permutevar8x32_epi32(_mm256_loadu_si256(src.as_ptr().add(x * 2 + 8) as *const __m256i), pick);
+            let (c, id) = (_mm256_permute2x128_si256::<0x20>(lo, hi), _mm256_permute2x128_si256::<0x31>(lo, hi));
+            // (gpu::rgb9e5: nine bits a channel times two to the exponent
+            // less 24; the exponent is 0 to 31, so the float's is in range)
+            let scale = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(_mm256_srli_epi32::<27>(c), bias)));
+            let chan = [
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(c, nine)), scale),
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<9>(c), nine)), scale),
+                _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<18>(c), nine)), scale),
+            ];
+            for (v, (sum, mean)) in chan.into_iter().zip([(pr, qr), (pg, qg), (pb, qb)]) {
+                let total = if fresh { v } else { _mm256_add_ps(_mm256_loadu_ps(sum.add(x)), v) };
+                let m = _mm256_mul_ps(total, inv);
+                if stream {
+                    // (a sum that was read is in the cache: written there)
+                    if fresh {
+                        past(sum.add(x), total);
+                    } else {
+                        _mm256_storeu_ps(sum.add(x), total);
+                    }
+                    past(mean.add(x), m);
+                } else {
+                    _mm256_storeu_ps(sum.add(x), total);
+                    _mm256_storeu_ps(mean.add(x), m);
+                }
+            }
+            if stream {
+                past(pi.add(x) as *mut f32, _mm256_castsi256_ps(id));
+            } else {
+                _mm256_storeu_si256(pi.add(x) as *mut __m256i, id);
+            }
+            x += 8;
+        }
+    }
+    (whole..n).for_each(one);
 }
 
 /// TSC ticks per microsecond, measured once.
@@ -2264,6 +2369,115 @@ mod tests {
         assert_eq!(gpu(&r), (2, 0));
         let fresh = balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, 3, 100);
         assert!(balls_picture(&mut r, 3, 4) == fresh, "three balls after the scene refused differ from a fresh GPU's");
+    }
+
+    /// The GPU's rows merged into the frame eight pixels at a time, written
+    /// in the cache or past it, are what merging them one by one gives, bit
+    /// for bit: the sums begun or added to, their means, the objects (the
+    /// sky's -1 too). Bands in any order; the rows of the other bands and
+    /// every pixel's cost are left as they were.
+    #[test]
+    fn the_gpus_rows_merge_as_one_by_one() {
+        let mut frame = Frame::new(200, 64);
+        let (pw, ph) = (frame.pw, frame.ph);
+        assert_eq!((pw, ph, ph / TILE), (256, 64, 4));
+        assert!(planes_on16(&frame), "the planes are not on 16-byte boundaries: writing past the cache is not tried");
+        // (the last band, then the first: the two between are not the GPU's)
+        let bands = [3u32, 0];
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        // (every exponent and mantissa there is, and objects of every kind)
+        let mut words: Vec<u32> = (0..bands.len() * TILE * pw).flat_map(|_| [next(), next() % 9]).collect();
+        for (k, w) in [0u32, u32::MAX, 31 << 27, 511, 0x7fff_ffff].into_iter().enumerate() {
+            words[k * 2] = w;
+            words[k * 2 + 1] = [u32::MAX, 0, 123_456, u32::MAX, 7][k];
+        }
+        // (what the planes hold before: the three sums, the three means, the costs)
+        let n = pw * ph + 8;
+        let before: Vec<Vec<f32>> = (0..7).map(|plane| (0..n).map(|i| ((i * 7 + plane * 13) % 97) as f32 * 0.25 + 0.125).collect()).collect();
+        for fresh in [true, false] {
+            for stream in [false, true] {
+                for (k, plane) in frame.acc.iter_mut().chain(&mut frame.hdr).enumerate() {
+                    plane.copy_from_slice(&before[k]);
+                }
+                frame.cost.copy_from_slice(&before[6]);
+                frame.ids.fill(77);
+                merge_rows(&mut frame, &words, &bands, fresh, 0.25, stream);
+                let what = format!("fresh {fresh}, past the cache {stream}");
+                assert!(frame.cost.iter().zip(&before[6]).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: a cost was written");
+                for row in 0..ph {
+                    let given = bands.iter().position(|&b| b as usize == row / TILE);
+                    for x in 0..pw {
+                        let at = row * pw + x;
+                        let Some(bi) = given else {
+                            for k in 0..3 {
+                                assert_eq!((frame.acc[k][at], frame.hdr[k][at], frame.ids[at]), (before[k][at], before[3 + k][at], 77), "{what}: row {row} is not the GPU's");
+                            }
+                            continue;
+                        };
+                        let src = (bi * TILE + row % TILE) * pw + x;
+                        let c = gpu::rgb9e5(words[src * 2]);
+                        for k in 0..3 {
+                            let sum = if fresh { c[k] } else { before[k][at] + c[k] };
+                            assert_eq!((frame.acc[k][at].to_bits(), frame.hdr[k][at].to_bits()), (sum.to_bits(), (sum * 0.25).to_bits()), "{what}: row {row}, pixel {x}, channel {k}");
+                        }
+                        assert_eq!(frame.ids[at], words[src * 2 + 1] as i32, "{what}: row {row}, pixel {x}: the object");
+                    }
+                }
+            }
+        }
+        // a row that is not a whole number of eights: its end one by one
+        let n = 13;
+        let src: Vec<u32> = (0..n * 2).map(|_| next()).collect();
+        let mut planes: Vec<Vec<f32>> = (0..6).map(|k| before[k][..n + 3].to_vec()).collect();
+        let mut ids = vec![77i32; n + 3];
+        {
+            let [a0, a1, a2, h0, h1, h2] = &mut planes[..] else { unreachable!() };
+            // SAFETY: AVX2 is what the crate is built for; nothing is written past the cache
+            unsafe { merge_row(&src, [&mut a0[..n], &mut a1[..n], &mut a2[..n]], [&mut h0[..n], &mut h1[..n], &mut h2[..n]], &mut ids[..n], false, 0.5, false) };
+        }
+        for x in 0..n + 3 {
+            let c = gpu::rgb9e5(src[(x * 2).min(n * 2 - 1)]);
+            for k in 0..3 {
+                let (sum, mean) = if x < n { (before[k][x] + c[k], (before[k][x] + c[k]) * 0.5) } else { (before[k][x], before[3 + k][x]) };
+                assert_eq!((planes[k][x].to_bits(), planes[3 + k][x].to_bits()), (sum.to_bits(), mean.to_bits()), "a row of 13: pixel {x}, channel {k}");
+            }
+            assert_eq!(ids[x], if x < n { src[x * 2 + 1] as i32 } else { 77 }, "a row of 13: pixel {x}: the object");
+        }
+    }
+
+    /// (a helper, not a check) How long the GPU's rows take to merge into a
+    /// large frame, written in the cache and past it:
+    /// `cargo test --release merge_speed -- --ignored --nocapture`. (The
+    /// rows it reads stay in the cache from one time to the next, which a
+    /// pass's do not: in the viewer the gain is smaller.)
+    #[test]
+    #[ignore]
+    fn merge_speed() {
+        let mut frame = Frame::new(2752, 1408);
+        let bands: Vec<u32> = (0..(frame.ph / TILE) as u32).collect();
+        let words: Vec<u32> = (0..frame.pw * frame.ph * 2).map(|i| (i as u32).wrapping_mul(2654435761)).collect();
+        for threads in [0usize, 1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| {
+                for (fresh, stream) in [(true, false), (true, true), (false, false), (false, true)] {
+                    let mut times: Vec<f32> = (0..40)
+                        .map(|_| {
+                            let t = Instant::now();
+                            merge_rows(&mut frame, &words, &bands, fresh, 0.5, stream);
+                            t.elapsed().as_secs_f32() * 1000.0
+                        })
+                        .collect();
+                    times.sort_by(f32::total_cmp);
+                    println!("{:2} threads, {}, {}: {:.2} ms ({:.2} megapixels)", rayon::current_num_threads(), if fresh { "sums begun   " } else { "sums added to" }, if stream { "past the cache" } else { "in the cache  " }, times[times.len() / 2], (frame.pw * frame.ph) as f32 / 1e6);
+                }
+            });
+        }
     }
 
     /// The GPU draws what the CPU does: small scenes of every kind of thing
