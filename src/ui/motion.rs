@@ -18,7 +18,8 @@
 /// to the one that makes MIN_PIXELS, a tenth each way at the least (321 x
 /// 196 of a 4K view). A scene that nearly holds the rate at a fifth stays
 /// at a fifth: tried, going lower took a third of the bonsai's pixels for
-/// no more pictures a second.
+/// no more pictures a second. (Or a single step under it, where its frames
+/// are only a little late and that step mends them: `Motion::fit`.)
 pub const MIN_SCALE: f32 = 0.2;
 pub const MIN_SCALE_LARGE: f32 = 0.1;
 pub const MIN_PIXELS: f32 = 48_000.0;
@@ -412,8 +413,20 @@ impl Motion {
     /// down to the view's floor. Once under a fifth it comes up only as
     /// far as frames fit: back at a fifth they would be late again, at
     /// most twice over, and stay so.
+    ///
+    /// And one step under a fifth, in a large view, where frames at a
+    /// fifth are a little late and would fit a step lower (`k` is that
+    /// step or more): fractals3 in a 4K view sat at a fifth with a third
+    /// of its frames a twentieth over, 56 pictures a second and one in
+    /// twenty a beat late; a step lower it has 59, on the beat. Frames
+    /// further over than a step mends stay at a fifth as before, and from
+    /// that step it goes no lower unless a fifth would be at half the rate.
     fn fit(&self, k: f32, most: f32) -> f32 {
         let under = self.scale < MIN_SCALE * 0.999;
+        let low = (MIN_SCALE / STEP).max(self.floor);
+        if self.floor < MIN_SCALE && self.scale >= low * 0.999 && (MIN_SCALE * HALF_RATE..MIN_SCALE).contains(&k) {
+            return if (k >= low * 0.999 || under) && most >= MIN_SCALE { low } else { step_floor(k, MIN_SCALE, most) };
+        }
         if self.floor >= MIN_SCALE || k >= MIN_SCALE || (!under && k >= MIN_SCALE * HALF_RATE) {
             step_floor(k, MIN_SCALE, most)
         } else {
@@ -758,6 +771,15 @@ mod tests {
         };
         let (k, _) = at_fifth(1.3);
         assert!((k - MIN_SCALE).abs() < 1e-6, "{k}");
+        // one a little late at a fifth (a twelfth over): a step under it,
+        // where its frames fit, and it stays there
+        let (k, share) = at_fifth(1.08);
+        assert!((k - MIN_SCALE / STEP).abs() < 1e-6 && share <= 1.0, "{k}: frames {share} of the time");
+        // (in a small view a fifth is the floor, whatever)
+        let mut small = Motion::default();
+        small.first_fits(914 * 658, 1.0);
+        run(&mut small, 200, 0.0, budget * 1.08 / (MIN_SCALE * MIN_SCALE), budget, 1.0);
+        assert!((small.scale - MIN_SCALE).abs() < 1e-6, "{}", small.scale);
         let (k, share) = at_fifth(2.5);
         assert!(k < MIN_SCALE && k > MIN_SCALE_LARGE && share <= 1.0, "{k}: frames {share} of the time");
         // under a fifth, then the scene gets lighter (1.7 times over at a
