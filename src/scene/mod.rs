@@ -660,6 +660,9 @@ pub struct TerrainCache {
     /// a flame not drawn yet may be drawn as a quick draft: only within
     /// `Scene::from_value_draft` (never left on)
     draft: bool,
+    /// and the least of it stands in for it, drawn in no time: only
+    /// within `Scene::from_value_least`
+    least: bool,
     /// the flames the compile under way shows as drafts (the scene takes
     /// them: `Scene::drafted`)
     drafted: Vec<(String, flame::FlameSpec)>,
@@ -714,10 +717,16 @@ impl TerrainCache {
             self.used_flames.push(key);
             return Ok((g.clone(), false));
         }
-        if self.draft && !self.drafted.iter().any(|(k, _)| *k == key) {
+        if (self.draft || self.least) && !self.drafted.iter().any(|(k, _)| *k == key) {
             self.drafted.push((key.clone(), spec.clone()));
         }
-        let (key, spec, quick) = if self.draft { (format!("{key} (draft)"), std::borrow::Cow::Owned(spec.draft()), true) } else { (key, std::borrow::Cow::Borrowed(spec), false) };
+        let (key, spec, quick) = if self.least {
+            (format!("{key} (least)"), std::borrow::Cow::Owned(spec.least()), true)
+        } else if self.draft {
+            (format!("{key} (draft)"), std::borrow::Cow::Owned(spec.draft()), true)
+        } else {
+            (key, std::borrow::Cow::Borrowed(spec), false)
+        };
         self.used_flames.push(key.clone());
         if let Some(g) = self.flames.get(&key) {
             return Ok((g.clone(), quick));
@@ -819,6 +828,19 @@ impl Scene {
         cache.draft = true;
         let scene = Self::from_value(v, cache);
         cache.draft = false;
+        scene
+    }
+
+    /// As `from_value`, to tell which flames a scene has before any is
+    /// drawn (`drafted`: all that are not there in full): the least there
+    /// is of each stands in for it. Not a scene to show, unless it has no
+    /// flame: then it is the one `from_value` gives. (The viewer as it
+    /// starts: the flames are drawn in full from then on, while the window
+    /// is made, and as drafts only if the window is up first.)
+    pub fn from_value_least(v: &serde_json::Value, cache: &mut TerrainCache) -> Result<Scene, String> {
+        cache.least = true;
+        let scene = Self::from_value(v, cache);
+        cache.least = false;
         scene
     }
 
@@ -1782,6 +1804,14 @@ mod tests {
         assert!(whole.drafts == 0 && whole.drafted.is_empty() && Arc::ptr_eq(&grid(&whole), &made));
         let never = Scene::from_value(&flame(3.5), &mut TerrainCache::default()).unwrap();
         assert!(grid(&never).data == made.data, "the flame handed in is the one a scene never drafted has");
+        // (which flames a scene has, before any is drawn: all that are
+        // not there in full, the least of each standing in; with none to
+        // draw, the scene is the one a compile in full gives)
+        let all_there = Scene::from_value_least(&two(3.5), &mut cache).unwrap();
+        assert!(all_there.drafts == 0 && all_there.drafted.is_empty() && Arc::ptr_eq(&grid(&all_there), &made));
+        let which = Scene::from_value_least(&two(4.5), &mut cache).unwrap();
+        assert_eq!((which.drafts, which.drafted.len()), (2, 1));
+        assert!(grid(&which).points < grid(&whole).points / 50, "{} points stand in for {}", grid(&which).points, grid(&whole).points);
         // (one handed in that the scene has no more is forgotten by the
         // next compile, and a compile in full has no drafts to tell of)
         cache.put_flame("no such flame".into(), made.clone());

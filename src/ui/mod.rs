@@ -103,8 +103,9 @@ struct FullFlames {
 
 impl FullFlames {
     /// Draws `flames` in full, one after another, and wakes the window
-    /// when it is through.
-    fn draw(flames: Vec<(String, crate::scene::flame::FlameSpec)>, ctx: egui::Context) -> Self {
+    /// when it is through (`ctx`; where there is none yet, as the viewer
+    /// starts, the window looks every few frames while there are any).
+    fn draw(flames: Vec<(String, crate::scene::flame::FlameSpec)>, ctx: Option<egui::Context>) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -120,9 +121,48 @@ impl FullFlames {
                 }
             }
             drop(tx);
-            ctx.request_repaint();
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
         });
         FullFlames { rx, asked, got: 0, stop }
+    }
+}
+
+impl FullFlames {
+    /// What it has drawn so far, into the compile `cache`; with `wait`,
+    /// what it goes on to draw too, for as long as that says so. Whether
+    /// it is through, and whether one could not be drawn (or it ended
+    /// without all it was asked for).
+    fn take(&mut self, cache: &mut TerrainCache, wait: Option<&dyn Fn() -> bool>) -> (bool, bool) {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        let mut failed = false;
+        let ended = loop {
+            let got = match wait {
+                None => self.rx.try_recv(),
+                Some(go_on) => loop {
+                    match self.rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                        Ok(made) => break Ok(made),
+                        Err(RecvTimeoutError::Disconnected) => break Err(TryRecvError::Disconnected),
+                        Err(RecvTimeoutError::Timeout) if go_on() => {}
+                        Err(RecvTimeoutError::Timeout) => break Err(TryRecvError::Empty),
+                    }
+                },
+            };
+            match got {
+                Ok(Some((key, grid))) => {
+                    self.got += 1;
+                    cache.put_flame(key, grid);
+                }
+                Ok(None) => {
+                    self.got += 1;
+                    failed = true;
+                }
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
+        (ended, failed || (ended && self.got < self.asked.len()))
     }
 }
 
@@ -133,8 +173,9 @@ impl Drop for FullFlames {
 }
 
 /// A scene as the viewer opens with it: its document, compiled, the cache
-/// it was compiled with and its render settings.
-type Compiled = (serde_json::Value, Arc<Scene>, TerrainCache, Settings);
+/// it was compiled with and its render settings; and its flames, where
+/// they show as quick drafts, being drawn in full.
+type Compiled = (serde_json::Value, Arc<Scene>, TerrainCache, Settings, Option<FullFlames>);
 
 /// Opens the window on `backends` (the scene loaded afresh for it).
 fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Config, config_error: Option<String>) -> Result<(), String> {
@@ -151,11 +192,42 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
     // above, so one that is not there or is not a scene says so before any
     // window; a scene that reads but does not compile says so as the
     // window comes up, and the viewer ends there.)
+    let window_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let compiled = {
         let at = path.clone();
+        let (drafts, up) = (config.draft_flames, window_up.clone());
         std::thread::Builder::new().name("compile".into()).spawn(move || -> Result<Compiled, String> {
             let mut cache = TerrainCache::default();
-            let scene = Arc::new(Scene::from_value(&v, &mut cache).map_err(|e| format!("ray: {}: {e}", at.display()))?);
+            let fail = |e: String| format!("ray: {}: {e}", at.display());
+            // Its flames are drawn in full while the window is made, as
+            // the rest is compiled; a window that is up before they are
+            // done does not wait for them (one flame of 300 million points:
+            // 0.8 s of an empty window) but opens with quick drafts, and
+            // the flames come as they are done. So, where the preferences
+            // have drafts: which flames there are is found first, nothing
+            // drawn; they are drawn in full aside; and drafts are drawn
+            // only when the window is there first
+            let (scene, full) = if !drafts {
+                (Scene::from_value(&v, &mut cache).map_err(fail)?, None)
+            } else {
+                let which = Scene::from_value_least(&v, &mut cache).map_err(fail)?;
+                if which.drafted.is_empty() {
+                    (which, None)
+                } else {
+                    // (no window to wake yet: it looks while flames are being drawn)
+                    let mut full = FullFlames::draw(which.drafted.clone(), None);
+                    let no_window: &dyn Fn() -> bool = &|| !up.load(std::sync::atomic::Ordering::Relaxed);
+                    if full.take(&mut cache, Some(no_window)).0 {
+                        // (through before the window: in full, as if nothing
+                        // had been put off; one that could not be drawn is
+                        // drawn here, and says why)
+                        (Scene::from_value(&v, &mut cache).map_err(fail)?, None)
+                    } else {
+                        (Scene::from_value_draft(&v, &mut cache).map_err(fail)?, Some(full))
+                    }
+                }
+            };
+            let scene = Arc::new(scene);
             let settings = crate::initial_settings(&scene, None).map_err(|e| format!("ray: {e}"))?;
             // (the render device takes the scene up as soon as it is made,
             // while the window is: FIRST_SCENE is the number the app gives
@@ -164,7 +236,7 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
             if settings.device != crate::settings::Device::Cpu {
                 render_thread::first_scene(scene.clone(), FIRST_SCENE, settings);
             }
-            Ok((v, scene, cache, settings))
+            Ok((v, scene, cache, settings, full))
         })
     }
     .map_err(|e| format!("ray: {e}"))?;
@@ -189,8 +261,11 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
         options,
         Box::new(move |cc| {
             eprintln!("ray: window up {} ms after start", since_start());
-            let (v, scene, cache, settings) = compiled.join().unwrap_or_else(|_| Err("ray: the scene could not be compiled".into()))?;
+            // (the scene's flames are not waited for from here on)
+            window_up.store(true, std::sync::atomic::Ordering::Relaxed);
+            let (v, scene, cache, settings, full) = compiled.join().unwrap_or_else(|_| Err("ray: the scene could not be compiled".into()))?;
             let mut app = App::new(cc.egui_ctx.clone(), path, v, scene, cache, settings, config);
+            app.full_flames = full;
             if let Some((png, m)) = &shot {
                 app.take_moment(png, m);
             }
@@ -998,8 +1073,9 @@ pub struct App {
     /// `,again` after the points, dragged a second time straight away:
     /// pressed at frame 64, moved over 65 to 74, let go at 80
     test_slide: Option<(String, f32, bool)>,
-    /// tests (with RAY_TEST_SLIDE or RAY_TEST_OPEN_AT): how many flames
-    /// showed as drafts at the last frame, to say when that changes
+    /// tests (with RAY_TEST_SLIDE, RAY_TEST_OPEN_AT or RAY_TEST_DRAFTS=1):
+    /// how many flames showed as drafts at the last frame, to say when
+    /// that changes
     test_drafts: Option<u32>,
     /// the document and the emitters' copies for which compiling a draft
     /// again in full did not work (so that it is not tried every frame)
@@ -1235,7 +1311,7 @@ impl App {
                 let mut parts = v.split(',');
                 Some((parts.next()?.to_string(), parts.next()?.trim().parse().ok()?, parts.next().is_some_and(|p| p.trim() == "again")))
             }),
-            test_drafts: (std::env::var_os("RAY_TEST_SLIDE").is_some() || std::env::var_os("RAY_TEST_OPEN_AT").is_some()).then_some(0),
+            test_drafts: ["RAY_TEST_SLIDE", "RAY_TEST_OPEN_AT", "RAY_TEST_DRAFTS"].iter().any(|k| std::env::var_os(k).is_some()).then_some(0),
             in_full_failed: None,
             recorder: None,
             steady: None,
@@ -1417,25 +1493,10 @@ impl App {
     /// compile cache (`wait`: all it was asked for). True where one could
     /// not be drawn, or the thread ended without it.
     fn take_full_flames(&mut self, wait: bool) -> bool {
-        use std::sync::mpsc::TryRecvError;
         let Some(f) = &mut self.full_flames else { return false };
-        let mut failed = false;
-        let ended = loop {
-            match if wait { f.rx.recv().map_err(|_| TryRecvError::Disconnected) } else { f.rx.try_recv() } {
-                Ok(Some((key, grid))) => {
-                    f.got += 1;
-                    self.cache.put_flame(key, grid);
-                }
-                Ok(None) => {
-                    f.got += 1;
-                    failed = true;
-                }
-                Err(TryRecvError::Empty) => break false,
-                Err(TryRecvError::Disconnected) => break true,
-            }
-        };
+        let always: &dyn Fn() -> bool = &|| true;
+        let (ended, failed) = f.take(&mut self.cache, wait.then_some(always));
         if ended {
-            failed |= f.got < f.asked.len();
             self.full_flames = None;
         }
         failed
@@ -1449,7 +1510,7 @@ impl App {
         if missing.is_empty() || self.full_flames.as_ref().is_some_and(|f| missing.iter().all(|(key, _)| f.asked.contains(key))) {
             return;
         }
-        self.full_flames = Some(FullFlames::draw(missing, self.ctx.clone()));
+        self.full_flames = Some(FullFlames::draw(missing, Some(self.ctx.clone())));
     }
 
     /// Whether a flame may show as a quick draft at all now (drawn in full
@@ -5375,7 +5436,7 @@ impl eframe::App for App {
         if let Some(was) = self.test_drafts
             && was != self.scene.drafts
         {
-            eprintln!("test: flame drafts {was} -> {} at frame {}", self.scene.drafts, self.frames);
+            eprintln!("test: flame drafts {was} -> {} at frame {}, {} ms after start", self.scene.drafts, self.frames, since_start());
             self.test_drafts = Some(self.scene.drafts);
         }
         // RAY_TEST_SLIDE: the dragged field's value, the flames showing as
@@ -5603,6 +5664,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        // (flames being drawn in full while their drafts show: looked for
+        // soon again, whatever else there is to wait for. The thread wakes
+        // the window when it is through, but not one begun before there
+        // was a window)
+        if self.full_flames.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 

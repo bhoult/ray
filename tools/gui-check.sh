@@ -482,6 +482,14 @@ run open-flames saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TE
 longest=$(grep "test: pace frames" "$tmp/open-flames.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
 full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-flames.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
 if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens with drafts, the window going on (its longest frame: $longest ms), and is in full at frame $full"; else fail "a scene of flames opened: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')"; fi
+# (and the viewer started with a flame that takes longer than the window:
+# the window opens with its draft and the flame comes when it is done. It
+# was waited for, the window up and empty: 0.9 s for this one)
+run start-flame "$tmp/flame-big.json" 150 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_DRAFTS=1
+first=$(grep "ray: first frame shown" "$tmp/start-flame.log" | sed -E 's/.*shown ([0-9]+) ms.*/\1/')
+draft=$(grep "test: flame drafts 0 -> 1 at frame" "$tmp/start-flame.log" | sed -E 's/.*, ([0-9]+) ms after start/\1/')
+whole=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/start-flame.log" | sed -E 's/.*, ([0-9]+) ms after start/\1/')
+if [ -n "$first" ] && [ -n "$draft" ] && [ -n "$whole" ] && [ "$first" -lt "$whole" ] && [ $((whole - first)) -gt 200 ]; then pass "the viewer starts with a draft of a flame that takes longer than its window (the first frame $first ms after start, the flame in full at $whole)"; else fail "the viewer started with a large flame: the first frame ${first:-?} ms after start, a draft at ${draft:-never}, in full at ${whole:-never}"; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60

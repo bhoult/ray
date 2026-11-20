@@ -252,6 +252,13 @@ impl FlameSpec {
     pub fn draft(&self) -> FlameSpec {
         FlameSpec { points: (self.points / 8.0).clamp(self.points.min(0.5), 4.0), resolution: (self.resolution / 2).max(16), ..self.clone() }
     }
+
+    /// The least there is of this flame, drawn in a millisecond: it stands
+    /// in for the flame where a scene is compiled only to tell which
+    /// flames it has (`Scene::from_value_least`), and is not for showing.
+    pub fn least(&self) -> FlameSpec {
+        FlameSpec { points: 0.01, resolution: 16, ..self.clone() }
+    }
 }
 
 /// The most voxels along the longest side.
