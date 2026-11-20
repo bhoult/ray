@@ -580,6 +580,10 @@ pub struct Scene {
     /// `from_value_draft`, a flame being changed): to be compiled again, in
     /// full, when the change is over
     pub drafts: u32,
+    /// those flames, each once: the key the compile cache knows it by in
+    /// full (`TerrainCache::has_flame`, `put_flame`), and what it is, for
+    /// drawing it in full elsewhere while the draft shows
+    pub drafted: Vec<(String, flame::FlameSpec)>,
     pub bvh: Bvh,
     /// objects with infinite bounds, tested by every ray
     pub unbounded: Vec<u32>,
@@ -656,9 +660,9 @@ pub struct TerrainCache {
     /// a flame not drawn yet may be drawn as a quick draft: only within
     /// `Scene::from_value_draft` (never left on)
     draft: bool,
-    /// the flames the last compile showed as drafts: what is to be drawn
-    /// in full for them (`drafted`)
-    drafted: Vec<flame::FlameSpec>,
+    /// the flames the compile under way shows as drafts (the scene takes
+    /// them: `Scene::drafted`)
+    drafted: Vec<(String, flame::FlameSpec)>,
     /// each top-level object's typed definition, by its place in the
     /// document, beside the JSON it was read from: an object that is as it
     /// was at the last compile is not read again. (Reading the JSON was nine
@@ -710,8 +714,8 @@ impl TerrainCache {
             self.used_flames.push(key);
             return Ok((g.clone(), false));
         }
-        if self.draft {
-            self.drafted.push(spec.clone());
+        if self.draft && !self.drafted.iter().any(|(k, _)| *k == key) {
+            self.drafted.push((key.clone(), spec.clone()));
         }
         let (key, spec, quick) = if self.draft { (format!("{key} (draft)"), std::borrow::Cow::Owned(spec.draft()), true) } else { (key, std::borrow::Cow::Borrowed(spec), false) };
         self.used_flames.push(key.clone());
@@ -723,21 +727,17 @@ impl TerrainCache {
         Ok((g, quick))
     }
 
-    /// The flames the last compile showed as quick drafts: what would be
-    /// drawn for them in full (each once).
-    pub fn drafted(&self) -> &[flame::FlameSpec] {
-        &self.drafted
+    /// Whether the flame known by `key` (`Scene::drafted`) is there, drawn
+    /// in full.
+    pub fn has_flame(&self, key: &str) -> bool {
+        self.flames.contains_key(key)
     }
 
-    /// Whether the flame of `spec` is there drawn in full.
-    pub fn has_flame(&self, spec: &flame::FlameSpec) -> bool {
-        self.flames.contains_key(&serde_json::to_string(spec).unwrap_or_default())
-    }
-
-    /// The flame of `spec`, drawn in full elsewhere (on a thread, while its
-    /// draft showed): the next compile takes it as its own.
-    pub fn put_flame(&mut self, spec: &flame::FlameSpec, grid: Arc<flame::FlameGrid>) {
-        self.flames.insert(serde_json::to_string(spec).unwrap_or_default(), grid);
+    /// The flame known by `key`, drawn in full elsewhere (on a thread,
+    /// while its draft showed): the next compile takes it as its own, a
+    /// draft compile too. Forgotten by a compile that has no such flame.
+    pub fn put_flame(&mut self, key: String, grid: Arc<flame::FlameGrid>) {
+        self.flames.insert(key, grid);
     }
 
     /// Forgets the maps, surfaces and flames the last compile did not use.
@@ -1145,6 +1145,7 @@ impl Scene {
             objects,
             volumes,
             drafts,
+            drafted: std::mem::take(&mut cache.drafted),
             bvh,
             unbounded,
             water,
@@ -1760,23 +1761,32 @@ mod tests {
         let next = Scene::from_value(&flame(3.0), &mut cache).unwrap();
         assert_eq!(next.drafts, 0);
         // a draft's flame drawn in full elsewhere (the viewer's thread,
-        // while the draft shows) and handed in: the cache says which flames
-        // it showed as drafts, and the next compile in full takes the one
-        // handed in, drawing nothing
-        let quick = Scene::from_value_draft(&flame(3.5), &mut cache).unwrap();
-        assert_eq!((quick.drafts, cache.drafted().len()), (1, 1));
-        let spec = cache.drafted()[0].clone();
-        assert!(!cache.has_flame(&spec));
+        // while the draft shows) and handed in: the scene says which flames
+        // it shows as drafts (each once), and the next compile takes the
+        // one handed in, drawing nothing: a draft compile too (the pointer
+        // may be at work on something else by then)
+        let two = |gamma: f64| {
+            let mut v = flame(gamma);
+            let again = v["objects"][0].clone();
+            v["objects"].as_array_mut().unwrap().push(again);
+            v
+        };
+        let quick = Scene::from_value_draft(&two(3.5), &mut cache).unwrap();
+        assert_eq!((quick.drafts, quick.drafted.len()), (2, 1), "two of one flame: one to draw");
+        let (key, spec) = quick.drafted[0].clone();
+        assert!(!cache.has_flame(&key));
         let made = Arc::new(super::flame::build(&spec).unwrap());
-        cache.put_flame(&spec, made.clone());
-        assert!(cache.has_flame(&spec));
-        let whole = Scene::from_value(&flame(3.5), &mut cache).unwrap();
-        assert!(whole.drafts == 0 && Arc::ptr_eq(&grid(&whole), &made) && cache.drafted().is_empty());
+        cache.put_flame(key.clone(), made.clone());
+        assert!(cache.has_flame(&key));
+        let whole = Scene::from_value_draft(&two(3.5), &mut cache).unwrap();
+        assert!(whole.drafts == 0 && whole.drafted.is_empty() && Arc::ptr_eq(&grid(&whole), &made));
         let never = Scene::from_value(&flame(3.5), &mut TerrainCache::default()).unwrap();
         assert!(grid(&never).data == made.data, "the flame handed in is the one a scene never drafted has");
-        // (a flame in full already is not on the list)
-        Scene::from_value_draft(&flame(3.5), &mut cache).unwrap();
-        assert!(cache.drafted().is_empty());
+        // (one handed in that the scene has no more is forgotten by the
+        // next compile, and a compile in full has no drafts to tell of)
+        cache.put_flame("no such flame".into(), made.clone());
+        let next = Scene::from_value(&flame(3.5), &mut cache).unwrap();
+        assert!(next.drafted.is_empty() && !cache.has_flame("no such flame") && cache.has_flame(&key));
     }
 
     /// A group or a boolean moved, turned, renamed or given another

@@ -16,7 +16,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The variations, in the order their ids are: what each does to the point
 /// `t` the affine part made (r = |t|).
@@ -411,11 +411,15 @@ fn orbit(xs: &[XForm], fin: Option<&XForm>, table: &[u8], seed: u64, run: usize,
 /// Work given to that pool from outside it (the window's thread, where a
 /// scene is compiled) waits until the pool's own is done: a flame changed
 /// while a pass was being traced was drawn only when the pass had ended.
-fn pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+/// `aside`: those of flames drawn in full while their drafts show
+/// (`build_aside`), others again for the same reason: a draft asked for
+/// meanwhile would wait for the flame in hand there.
+fn pool(aside: bool) -> Option<&'static rayon::ThreadPool> {
+    static POOLS: [std::sync::OnceLock<Option<rayon::ThreadPool>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     // (as many as the renderer has: its share of the cores, Preferences >
     // Performance)
-    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads()).thread_name(|i| format!("flame-{i}")).build().ok()).as_ref()
+    let name = if aside { "flame-aside" } else { "flame" };
+    POOLS[aside as usize].get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads()).thread_name(move |i| format!("{name}-{i}")).build().ok()).as_ref()
 }
 
 /// `n` counters at zero, from memory that comes zeroed (writing the zeros
@@ -429,13 +433,25 @@ fn counters(n: usize) -> Vec<AtomicU32> {
 
 /// Draws the flame `spec` into a grid on all cores.
 pub fn build(spec: &FlameSpec) -> Result<FlameGrid, String> {
-    match pool() {
-        Some(pool) => pool.install(|| draw(spec)),
-        None => draw(spec),
+    match pool(false) {
+        Some(pool) => pool.install(|| draw(spec, None)),
+        None => draw(spec, None),
     }
 }
 
-fn draw(spec: &FlameSpec) -> Result<FlameGrid, String> {
+/// As `build`, for a flame drawn in full aside while its draft shows (the
+/// viewer, when a drag is let go): on threads of its own, and given up
+/// when `stop` is set, within a run of the chaos game on each core (the
+/// flame is no longer wanted: changed again, or another scene). None then.
+pub fn build_aside(spec: &FlameSpec, stop: &AtomicBool) -> Option<Result<FlameGrid, String>> {
+    let made = match pool(true) {
+        Some(pool) => pool.install(|| draw(spec, Some(stop))),
+        None => draw(spec, Some(stop)),
+    };
+    (!stop.load(Ordering::Relaxed)).then_some(made)
+}
+
+fn draw(spec: &FlameSpec, stop: Option<&AtomicBool>) -> Result<FlameGrid, String> {
     let (xs, weights, fin) = system(spec)?;
     let table = chooser(&xs, &weights);
     let stops: Vec<[f32; 3]> = match &spec.colors {
@@ -500,6 +516,11 @@ fn draw(spec: &FlameSpec) -> Result<FlameGrid, String> {
     let runs = total.div_ceil(RUN);
     let inv = 1.0 / cell;
     (0..runs).into_par_iter().for_each(|r| {
+        // (given up: what is left of the game is not played, and the grid
+        // is thrown away)
+        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return;
+        }
         orbit(&xs, fin.as_ref(), &table, seed, r, RUN, |p, c| {
             let g: [f32; 3] = std::array::from_fn(|a| (p[a] - box_lo[a]) * inv);
             if g[0] >= 1.0 && g[1] >= 1.0 && g[2] >= 1.0 && g[0] < (n[0] - 1) as f32 && g[1] < (n[1] - 1) as f32 && g[2] < (n[2] - 1) as f32 {
@@ -1002,6 +1023,23 @@ mod tests {
             // (the first slice of z is the border)
             assert!(g.data[..(nx * ny) as usize].iter().all(|&w| w == 0), "{}: border not empty", p.0);
         }
+    }
+
+    /// A flame drawn aside (in full on threads of its own, while its draft
+    /// shows) is the flame; one given up is not played out, and gives
+    /// nothing.
+    #[test]
+    fn a_flame_drawn_aside_is_the_flame_and_one_given_up_is_not_played() {
+        let spec = FlameSpec { points: 8.0, resolution: 64, ..spec("seahorse", 0) };
+        let t = std::time::Instant::now();
+        let whole = build(&spec).unwrap();
+        let took = t.elapsed();
+        let aside = build_aside(&spec, &AtomicBool::new(false)).expect("not given up").unwrap();
+        assert!(aside.n == whole.n && aside.data == whole.data, "the same flame");
+        let t = std::time::Instant::now();
+        assert!(build_aside(&spec, &AtomicBool::new(true)).is_none());
+        let gave_up = t.elapsed();
+        assert!(gave_up < took / 3, "given up in {gave_up:?}, of {took:?} for the flame");
     }
 
     /// Random flames are the same for the same seed, and most seeds give

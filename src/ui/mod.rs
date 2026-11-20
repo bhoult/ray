@@ -88,8 +88,49 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     }
 }
 
-/// A flame drawn in full on a thread: what it is of, and its grid.
-type FullFlame = (crate::scene::flame::FlameSpec, Arc<crate::scene::flame::FlameGrid>);
+/// Flames being drawn in full on a thread while their drafts show.
+struct FullFlames {
+    /// each as it is done: the key the compile cache knows it by and its
+    /// grid; None for one that could not be drawn
+    rx: std::sync::mpsc::Receiver<Option<(String, Arc<crate::scene::flame::FlameGrid>)>>,
+    /// the flames asked of it (their keys), and how many have come
+    asked: Vec<String>,
+    got: usize,
+    /// set when they are wanted no more: the thread gives up the one in
+    /// hand and ends
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FullFlames {
+    /// Draws `flames` in full, one after another, and wakes the window
+    /// when it is through.
+    fn draw(flames: Vec<(String, crate::scene::flame::FlameSpec)>, ctx: egui::Context) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let asked = flames.iter().map(|(key, _)| key.clone()).collect();
+        let stopped = stop.clone();
+        // (no thread to be had: the channel ends with nothing in it, and
+        // the flames are drawn where the scene is compiled)
+        let _ = std::thread::Builder::new().name("flames".into()).spawn(move || {
+            for (key, spec) in flames {
+                let Some(made) = crate::scene::flame::build_aside(&spec, &stopped) else { return };
+                if tx.send(made.ok().map(|grid| (key, Arc::new(grid)))).is_err() || stopped.load(Ordering::Relaxed) {
+                    return;
+                }
+            }
+            drop(tx);
+            ctx.request_repaint();
+        });
+        FullFlames { rx, asked, got: 0, stop }
+    }
+}
+
+impl Drop for FullFlames {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A scene as the viewer opens with it: its document, compiled, the cache
 /// it was compiled with and its render settings.
@@ -861,9 +902,13 @@ pub struct App {
     /// hold the frame rate asked for (settings.motion_fps), and the size the
     /// last moving view went out at
     motion: motion::Motion,
-    /// flames being drawn in full on a thread while their drafts show
-    /// (`full_flames_ready`): what it made, and whether one failed
-    full_flames: Option<std::sync::mpsc::Receiver<(Vec<FullFlame>, bool)>>,
+    /// the flames the scene shows as drafts, being drawn in full on a
+    /// thread (`draw_full_flames`)
+    full_flames: Option<FullFlames>,
+    /// the pointer's present use has changed the document (a slider
+    /// dragged, not a view turned): the flames it changes stay drafts
+    /// until it is let go
+    pointer_edits: bool,
     /// the floor under a scene that moves by itself (motion::Paced), and
     /// whether the moving job last posted was drawn at it
     paced: motion::Paced,
@@ -941,7 +986,7 @@ pub struct App {
     test_mic: Option<bool>,
     /// the pointer is at work on something (a slider, a number or a handle
     /// dragged), as egui said when this frame began: what changes then may
-    /// be shown as a draft (`drafting`). Tests: RAY_TEST_DRAFT=1 has it at
+    /// be shown as a draft (`compiler`). Tests: RAY_TEST_DRAFT=1 has it at
     /// work all the time
     pointer_at_work: bool,
     test_draft: bool,
@@ -949,8 +994,13 @@ pub struct App {
     probed: bool,
     /// tests (RAY_TEST_SLIDE=key,points): the inspector's number for `key`
     /// dragged that many points to the right with the pointer: pressed at
-    /// frame 30, moved over frames 31 to 50, let go at frame 60
-    test_slide: Option<(String, f32)>,
+    /// frame 30, moved over frames 31 to 50, let go at frame 60. With
+    /// `,again` after the points, dragged a second time straight away:
+    /// pressed at frame 64, moved over 65 to 74, let go at 80
+    test_slide: Option<(String, f32, bool)>,
+    /// tests (with RAY_TEST_SLIDE or RAY_TEST_OPEN_AT): how many flames
+    /// showed as drafts at the last frame, to say when that changes
+    test_drafts: Option<u32>,
     /// the document and the emitters' copies for which compiling a draft
     /// again in full did not work (so that it is not tried every frame)
     in_full_failed: Option<(u64, u64)>,
@@ -1142,6 +1192,7 @@ impl App {
             last_trace: settings.trace_key(),
             motion: motion::Motion::unknown(),
             full_flames: None,
+            pointer_edits: false,
             paced: motion::Paced::default(),
             paced_job: false,
             motion_from: 0,
@@ -1180,7 +1231,11 @@ impl App {
             pointer_at_work: false,
             probed: false,
             test_draft: std::env::var_os("RAY_TEST_DRAFT").is_some(),
-            test_slide: std::env::var("RAY_TEST_SLIDE").ok().and_then(|v| v.split_once(',').and_then(|(k, dx)| Some((k.to_string(), dx.trim().parse().ok()?)))),
+            test_slide: std::env::var("RAY_TEST_SLIDE").ok().and_then(|v| {
+                let mut parts = v.split(',');
+                Some((parts.next()?.to_string(), parts.next()?.trim().parse().ok()?, parts.next().is_some_and(|p| p.trim() == "again")))
+            }),
+            test_drafts: (std::env::var_os("RAY_TEST_SLIDE").is_some() || std::env::var_os("RAY_TEST_OPEN_AT").is_some()).then_some(0),
             in_full_failed: None,
             recorder: None,
             steady: None,
@@ -1278,153 +1333,141 @@ impl App {
 
     /// Recompiles when the document changed.
     fn compile(&mut self) {
-        // (a draft is showing and drafts are over, the drag let go or a
-        // frame to be rendered whole: compiled again, in full)
-        let draft = self.drafting();
-        let in_full = self.scene.drafts > 0 && !draft && self.in_full_failed != Some((self.doc.version, self.emitters.version));
-        let changed = self.doc.version != self.compiled || self.emitters.version != self.compiled_emit;
-        if !changed && !in_full {
-            return;
+        let doc_changed = self.doc.version != self.compiled;
+        let changed = doc_changed || self.emitters.version != self.compiled_emit;
+        if !self.pointer_at_work {
+            self.pointer_edits = false;
+        } else if doc_changed {
+            self.pointer_edits = true;
         }
-        // (the drag let go: the flames are drawn in full on a thread, and
-        // their drafts show until they are there; what changes meanwhile,
-        // an emitter's copies with every frame, is compiled with the
-        // drafts too)
-        let later = in_full && self.full_later();
-        let waiting = later && !self.full_flames_ready();
-        if waiting && !changed {
-            return;
-        }
-        if in_full && !later {
-            // (a frame to be rendered whole, or drafts turned off: here
-            // and now, with what a thread may have drawn of them already)
-            self.take_full_flames(true);
-        }
-        self.compiled = self.doc.version;
-        self.compiled_emit = self.emitters.version;
-        let compile: fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> = if waiting { Scene::from_value_draft } else { self.compiler() };
-        // the emitters' copies after the document's objects, known by their ids
-        let scene = if self.emitters.particles.is_empty() {
-            compile(&self.doc.v, &mut self.cache)
-        } else {
-            let mut v = self.doc.v.clone();
-            let n = self.doc.objects().len();
-            if let Some(objs) = v.get_mut("objects").and_then(serde_json::Value::as_array_mut) {
-                objs.extend(self.emitters.nodes());
-            }
-            let ids: Vec<usize> = self.emitters.particles.iter().map(|p| p.id).collect();
-            compile(&v, &mut self.cache).map(|mut s| {
-                for o in &mut s.objects {
-                    if o.doc_index >= n {
-                        o.doc_index = ids.get(o.doc_index - n).copied().unwrap_or(usize::MAX);
-                        // without physics they pass through everything
-                        o.ghost |= self.emitters.find(o.doc_index).is_some_and(|p| !p.physics);
+        let allowed = self.drafts_allowed();
+        let versions = (self.doc.version, self.emitters.version);
+        // (drafts are showing, and drawing them in full has not failed)
+        let drafts = self.scene.drafts > 0 && self.in_full_failed != Some(versions);
+        // what the thread has drawn in full goes into the compile cache,
+        // whatever the pointer is doing (a compile with drafts takes a
+        // flame that is there in full). Where the scene is to be in full
+        // now, a frame to be rendered whole or the drafts turned off, the
+        // thread is waited for
+        let failed = self.take_full_flames(drafts && !allowed);
+        // (in full here and now, drawing what is not there: also where the
+        // thread could not draw one, and this then says why)
+        let now = drafts && (!allowed || failed);
+        // (the flames it shows as drafts are all there in full: compiled
+        // again, which takes no time. Not those the pointer is changing)
+        let there = drafts && !now && !self.pointer_edits && self.scene.drafted.iter().all(|(key, _)| self.cache.has_flame(key));
+        if changed || now || there {
+            self.compiled = self.doc.version;
+            self.compiled_emit = self.emitters.version;
+            let compile: fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> = if now { Scene::from_value } else { self.compiler() };
+            // the emitters' copies after the document's objects, known by their ids
+            let scene = if self.emitters.particles.is_empty() {
+                compile(&self.doc.v, &mut self.cache)
+            } else {
+                let mut v = self.doc.v.clone();
+                let n = self.doc.objects().len();
+                if let Some(objs) = v.get_mut("objects").and_then(serde_json::Value::as_array_mut) {
+                    objs.extend(self.emitters.nodes());
+                }
+                let ids: Vec<usize> = self.emitters.particles.iter().map(|p| p.id).collect();
+                compile(&v, &mut self.cache).map(|mut s| {
+                    for o in &mut s.objects {
+                        if o.doc_index >= n {
+                            o.doc_index = ids.get(o.doc_index - n).copied().unwrap_or(usize::MAX);
+                            // without physics they pass through everything
+                            o.ghost |= self.emitters.find(o.doc_index).is_some_and(|p| !p.physics);
+                        }
+                    }
+                    for c in &mut s.volumes {
+                        if c.doc_index >= n {
+                            c.doc_index = ids.get(c.doc_index - n).copied().unwrap_or(usize::MAX);
+                        }
+                    }
+                    s
+                })
+            };
+            match scene {
+                Ok(s) => self.adopt(s),
+                Err(e) => {
+                    self.error = Some(e);
+                    // (the drafts stay, and are not tried in full again
+                    // every frame: when the document next changes)
+                    if now || there {
+                        self.in_full_failed = Some(versions);
                     }
                 }
-                for c in &mut s.volumes {
-                    if c.doc_index >= n {
-                        c.doc_index = ids.get(c.doc_index - n).copied().unwrap_or(usize::MAX);
-                    }
-                }
-                s
-            })
-        };
-        match scene {
-            Ok(s) => self.adopt(s),
-            Err(e) => {
-                self.error = Some(e);
-                // (the draft stays, and is not tried in full again every
-                // frame: when the document next changes)
-                if in_full {
-                    self.in_full_failed = Some((self.doc.version, self.emitters.version));
-                }
             }
+        }
+        // (a thread at flames the scene shows no more, changed again or
+        // drawn here: it stops)
+        if self.full_flames.as_ref().is_some_and(|f| !self.scene.drafted.iter().any(|(key, _)| f.asked.contains(key))) {
+            self.full_flames = None;
+        }
+        // the flames the scene shows as drafts are drawn in full on a
+        // thread, the drafts showing until they are there. (Drawn here,
+        // the window stood still for them as the button of a drag came up:
+        // a tenth of a second for one of the flames scene's.) Not those the
+        // pointer is changing, at every step of a slider another
+        if allowed && !self.pointer_edits && self.scene.drafts > 0 && self.in_full_failed != Some(versions) {
+            self.draw_full_flames();
         }
     }
 
-    /// Whether flames that show as drafts are drawn in full on a thread,
-    /// their drafts showing meanwhile: where the drag was let go. (Drawn
-    /// here, the window stood still for them as the button came up: a
-    /// tenth of a second for one of the flames scene's.) Not where a frame
-    /// is to be rendered whole or the drafts were turned off: those are
-    /// drawn here and now.
-    fn full_later(&self) -> bool {
-        self.config.draft_flames && !self.pointer_at_work && self.steady.is_none() && self.shots.is_empty()
-    }
-
-    /// What the thread drawing flames in full has made, into the compile
-    /// cache; `wait`: until it is done. False while it is still at it.
-    /// The second: whether one of them could not be drawn.
-    fn take_full_flames(&mut self, wait: bool) -> (bool, bool) {
-        let Some(rx) = &self.full_flames else { return (true, false) };
-        let got = if wait { rx.recv().ok() } else {
-            match rx.try_recv() {
-                Ok(g) => Some(g),
-                Err(std::sync::mpsc::TryRecvError::Empty) => return (false, false),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+    /// What the thread drawing flames in full has made so far, into the
+    /// compile cache (`wait`: all it was asked for). True where one could
+    /// not be drawn, or the thread ended without it.
+    fn take_full_flames(&mut self, wait: bool) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(f) = &mut self.full_flames else { return false };
+        let mut failed = false;
+        let ended = loop {
+            match if wait { f.rx.recv().map_err(|_| TryRecvError::Disconnected) } else { f.rx.try_recv() } {
+                Ok(Some((key, grid))) => {
+                    f.got += 1;
+                    self.cache.put_flame(key, grid);
+                }
+                Ok(None) => {
+                    f.got += 1;
+                    failed = true;
+                }
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
         };
-        self.full_flames = None;
-        let (made, failed) = got.unwrap_or((Vec::new(), true));
-        for (spec, grid) in made {
-            self.cache.put_flame(&spec, grid);
+        if ended {
+            failed |= f.got < f.asked.len();
+            self.full_flames = None;
         }
-        (true, failed)
+        failed
     }
 
-    /// The flames the scene shows as drafts, drawn in full on a thread:
-    /// true once they are all in the compile cache (the scene is then
-    /// compiled in full, in no time), or where one could not be drawn
-    /// (compiled in full here, it says why).
-    fn full_flames_ready(&mut self) -> bool {
-        let (done, failed) = self.take_full_flames(false);
-        if !done {
-            return false;
+    /// Has a thread draw in full the flames the scene shows as drafts that
+    /// are not there yet. One at it already that was not asked for them
+    /// all (a flame changed since) stops, and another begins.
+    fn draw_full_flames(&mut self) {
+        let missing: Vec<(String, crate::scene::flame::FlameSpec)> = self.scene.drafted.iter().filter(|(key, _)| !self.cache.has_flame(key)).cloned().collect();
+        if missing.is_empty() || self.full_flames.as_ref().is_some_and(|f| missing.iter().all(|(key, _)| f.asked.contains(key))) {
+            return;
         }
-        let mut missing: Vec<crate::scene::flame::FlameSpec> = Vec::new();
-        for spec in self.cache.drafted() {
-            let key = |s: &crate::scene::flame::FlameSpec| serde_json::to_string(s).unwrap_or_default();
-            if !self.cache.has_flame(spec) && !missing.iter().any(|m| key(m) == key(spec)) {
-                missing.push(spec.clone());
-            }
-        }
-        if failed || missing.is_empty() {
-            return true;
-        }
-        let (tx, rx) = std::sync::mpsc::channel();
-        let ctx = self.ctx.clone();
-        let spawned = std::thread::Builder::new().name("flames".into()).spawn(move || {
-            let (mut made, mut failed) = (Vec::new(), false);
-            for spec in missing {
-                match crate::scene::flame::build(&spec) {
-                    Ok(grid) => made.push((spec, Arc::new(grid))),
-                    Err(_) => failed = true,
-                }
-            }
-            let _ = tx.send((made, failed));
-            ctx.request_repaint();
-        });
-        if spawned.is_err() {
-            return true;
-        }
-        self.full_flames = Some(rx);
-        false
+        self.full_flames = Some(FullFlames::draw(missing, self.ctx.clone()));
     }
 
-    /// Whether what is being changed may be shown as a quick draft now (a
-    /// fractal flame: drawn in full it takes a tenth of a second, at every
-    /// step of a slider): while the pointer is at work on something, and no
-    /// frame is rendered whole (a screenshot, a video: those are of the
-    /// scene in full, and `compile` draws it so before they begin). Not
-    /// with Preferences > Performance > draft flames while dragging off.
-    pub(super) fn drafting(&self) -> bool {
-        self.config.draft_flames && self.pointer_at_work && self.steady.is_none() && self.shots.is_empty()
+    /// Whether a flame may show as a quick draft at all now (drawn in full
+    /// it takes a tenth of a second or more): not where a frame is to be
+    /// rendered whole (a screenshot, a video: those are of the scene in
+    /// full, and `compile` draws it so before they begin), nor with
+    /// Preferences > Performance > draft flames while dragging off.
+    fn drafts_allowed(&self) -> bool {
+        self.config.draft_flames && self.steady.is_none() && self.shots.is_empty()
     }
 
-    /// How a scene is compiled now: with drafts while `drafting`, else in
-    /// full.
+    /// How a scene is compiled now: with drafts, where they are allowed,
+    /// while the pointer is at work on something (a slider: a flame in
+    /// full at every step) and while drafts show already (they are being
+    /// drawn in full on a thread: nothing is drawn here meanwhile); else
+    /// in full.
     pub(super) fn compiler(&self) -> fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> {
-        if self.drafting() { Scene::from_value_draft } else { Scene::from_value }
+        if self.drafts_allowed() && (self.pointer_at_work || self.scene.drafts > 0) { Scene::from_value_draft } else { Scene::from_value }
     }
 
     /// A newly compiled scene becomes the one drawn.
@@ -4893,16 +4936,22 @@ impl eframe::App for App {
         }
         // RAY_TEST_SLIDE (see test_slide): the pointer's own events, so that
         // what egui makes of a drag is what is tested
-        if let Some((_, dx)) = &self.test_slide
+        if let Some((_, dx, again)) = &self.test_slide
             && let Some(rect) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new("test slide")))
         {
             let at = |frame: u32| rect.center() + egui::vec2(dx * (frame.clamp(30, 50) - 30) as f32 / 20.0, 0.0);
+            // (the second time: from the number again, half as far)
+            let then = |frame: u32| rect.center() + egui::vec2(dx * (frame.clamp(64, 74) - 64) as f32 / 20.0, 0.0);
             let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
             match self.frames {
                 29 => raw.events.push(egui::Event::PointerMoved(at(29))),
                 30 => raw.events.push(button(true, at(30))),
                 31..=50 => raw.events.push(egui::Event::PointerMoved(at(self.frames))),
                 60 => raw.events.push(button(false, at(60))),
+                63 if *again => raw.events.push(egui::Event::PointerMoved(then(63))),
+                64 if *again => raw.events.push(button(true, then(64))),
+                65..=74 if *again => raw.events.push(egui::Event::PointerMoved(then(self.frames))),
+                80 if *again => raw.events.push(button(false, then(80))),
                 _ => {}
             }
         }
@@ -5313,11 +5362,20 @@ impl eframe::App for App {
                 eprintln!("test: look from {}: the camera is {:.3} m from the point, toward ({:.3}, {:.3}, {:.3}); yaw {:.1}, pitch {:.1} degrees; gliding {}", v.trim(), far, d[0] / far, d[1] / far, d[2] / far, self.cam.yaw.to_degrees(), self.cam.pitch.to_degrees(), !self.glides.is_empty());
             }
         }
+        // (and the frame at which the flames showing as drafts become
+        // more or fewer: how long a flame let go, or a scene opened, takes
+        // to be there in full)
+        if let Some(was) = self.test_drafts
+            && was != self.scene.drafts
+        {
+            eprintln!("test: flame drafts {was} -> {} at frame {}", self.scene.drafts, self.frames);
+            self.test_drafts = Some(self.scene.drafts);
+        }
         // RAY_TEST_SLIDE: the dragged field's value, the flames showing as
         // drafts and the pointer, before the drag, while the button is
-        // still down after it, and after it is let go
-        if let Some((key, _)) = &self.test_slide
-            && [28, 55, 75].contains(&self.frames)
+        // still down after it, and after it is let go (twice)
+        if let Some((key, _, _)) = &self.test_slide
+            && [28, 55, 75, 100, 190].contains(&self.frames)
             && let Selection::Node { top, sub } = &self.sel
         {
             let value = self.doc.node(*top, sub).and_then(|n| n.get(key.as_str())).cloned().unwrap_or_default();
@@ -5393,13 +5451,18 @@ impl eframe::App for App {
             }
         }
         // RAY_TEST_OPEN_AT=frame:path: that scene opened at that frame, over
-        // whatever is in hand, as the control socket's open does (tests)
+        // whatever is in hand, as File > Open does; and a second later, how
+        // many of its flames still show as drafts (tests)
         if let Ok(v) = std::env::var("RAY_TEST_OPEN_AT")
             && let Some((frame, path)) = v.split_once(':')
-            && frame.trim().parse() == Ok(self.frames)
+            && let Ok(frame) = frame.trim().parse::<u32>()
         {
-            let r = self.open(PathBuf::from(path));
-            eprintln!("test: open: {}", r.map_or_else(|e| e, |_| format!("opened {}", self.path.display())));
+            if frame == self.frames {
+                let r = self.open(PathBuf::from(path));
+                eprintln!("test: open: {} (flame drafts {})", r.map_or_else(|e| e, |_| format!("opened {}", self.path.display())), self.scene.drafts);
+            } else if frame + 60 == self.frames {
+                eprintln!("test: open: a second later, flame drafts {}", self.scene.drafts);
+            }
         }
         // RAY_TEST_VIEWS=1: the view saved at frame 20 (Ctrl+Shift+1), the
         // camera moved and turned at 25, back to the view at 30 (Ctrl+1);

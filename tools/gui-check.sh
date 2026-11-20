@@ -453,6 +453,26 @@ printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "s
 prefs "$tmp/slide-jet"
 run slide-jet "$tmp/flame-jet.json" 90 RAY_TEST_CONFIG="$tmp/slide-jet" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
 if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-jet.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide-jet.log"; then pass "a flame let go beside a running emitter comes in full too"; else fail "a flame let go beside a running emitter: $(grep 'test: slide' "$tmp/slide-jet.log" | tr '\n' ';')"; fi
+# (and the button pressed again within the time the flame takes, on the
+# view this time, and held: the flame comes in full all the same. What the
+# thread had drawn was taken up only with the pointer idle in a first
+# version, and the draft stayed until the button came up)
+prefs "$tmp/slide-hold"
+run slide-hold saves/flames.json 115 RAY_TEST_CONFIG="$tmp/slide-hold" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_TEST_HOLD=lmb:62-110
+if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-hold.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work true" "$tmp/slide-hold.log"; then pass "a flame let go comes in full with the button held on the view meanwhile"; else fail "a flame let go, the button then held on the view: $(grep 'test: slide' "$tmp/slide-hold.log" | tr '\n' ';')"; fi
+# (and a flame that takes over a second, dragged again straight after it is
+# let go, while it is being drawn in full: the window does not wait for that
+# flame, which is given up, and the flame as the second drag left it is
+# there in full a flame's time later. Drawn on the threads the drafts are
+# drawn on, the second drag stood still for a second and a half; played out
+# instead of given up, it kept the one wanted waiting: in full at frames
+# 245 and 257, for 181 to 185)
+printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 300, "resolution": 160, "position": [0, 2, 0] }, { "type": "plane" }] }\n' > "$tmp/flame-big.json"
+prefs "$tmp/slide-again"
+run slide-again "$tmp/flame-big.json" 240 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60,again RAY_PACE=61-100
+longest=$(grep "test: pace frames" "$tmp/slide-again.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 400) }' && [ -n "$full" ] && [ "$full" -lt 215 ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it (its longest frame: $longest ms), and the flame is in full at frame $full"; else fail "a flame dragged again while it is being drawn in full: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')"; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
