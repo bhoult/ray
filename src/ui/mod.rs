@@ -4617,11 +4617,11 @@ impl App {
             // (a still view's passes leave the desktop a share of the time;
             // a view the user moves takes all of it. One that moves only
             // because the scene does goes on for as long as the scene
-            // moves, and leaves the desktop its share too: on the beat its
-            // frames have that time over anyway, but drawn whole one after
-            // the other, with "fast while moving" off, they kept the GPU
-            // busy all the time)
-            load: self.steady.as_ref().map_or(if live && !self.self_moving() { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
+            // moves: on the beat its frames have time over, and take all
+            // of what they need, but drawn whole one after the other, with
+            // no frame rate to hold, they kept the GPU busy all the time,
+            // and leave the desktop its share as a still view does)
+            load: self.steady.as_ref().map_or(if live && (!self.self_moving() || self.motion_budget().is_some()) { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
             live,
             whole: self.steady.is_some(),
         };

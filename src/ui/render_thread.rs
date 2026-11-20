@@ -377,10 +377,14 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         if load < 1.0 && traced {
             let until = Instant::now() + started.elapsed().mul_f32((1.0 - load) / load);
             let mut g = sh.job.lock().unwrap();
-            // (a job of a view the user moves ends the rest; one of a scene
-            // moving by itself, which leaves a share of the time too, waits
-            // it out)
-            while !sh.quit.load(Ordering::Relaxed) && Instant::now() < until && !g.as_ref().is_some_and(|j| j.live && j.load >= 1.0) {
+            // (a moving view's job ends the rest. Not the next frame of a
+            // scene moving by itself that was waiting already as this pass
+            // ended: then whole frames are drawn one after the other, the
+            // renderer behind them all the time, and the rest is what
+            // leaves the desktop its share. One that comes during the rest
+            // is on its beat, and is not kept waiting.)
+            let behind = g.as_ref().is_some_and(|j| j.live && j.load < 1.0);
+            while !sh.quit.load(Ordering::Relaxed) && Instant::now() < until && !g.as_ref().is_some_and(|j| j.live && (j.load >= 1.0 || !behind)) {
                 g = sh.wake.wait_timeout(g, until - Instant::now()).unwrap().0;
             }
         }

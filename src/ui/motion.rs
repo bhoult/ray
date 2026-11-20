@@ -146,7 +146,7 @@ pub fn beats(k: u32, ms: f32, budget: f32) -> u32 {
 /// one at the floor would take, so fewer beats are tried when its time, by
 /// its pixels, says they would hold; where that was wrong (a part of a
 /// frame's time is not its pixels'), it is not tried again until frames
-/// are a good deal quicker.
+/// at as many steps are a good deal quicker than they were then.
 #[derive(Default)]
 pub struct Paced {
     /// the floor holds: frames are drawn at `fraction`, one every `k` beats
@@ -163,11 +163,11 @@ pub struct Paced {
     under: u32,
     /// decisions in a row that found room for more pixels
     room: u32,
-    /// fewer beats are being tried, at the floor: what a frame there was
-    /// reckoned to take (0: not); and what it was reckoned at when they
-    /// last did not hold (0: never)
-    trying: f32,
-    tried: f32,
+    /// fewer beats are being tried, at the floor: from how many steps
+    /// above it, where frames took what (None: not); and the same of the
+    /// last time they were tried and did not hold
+    trying: Option<(u32, f32)>,
+    tried: Option<(u32, f32)>,
 }
 
 impl Paced {
@@ -247,20 +247,20 @@ impl Paced {
             // late above the floor, two frames of the last few: fewer
             // pixels, as many fewer as the time is over
             self.step_to(steps(at * (fits * 0.92 / slow).sqrt()).min(self.up - 1));
-            self.trying = 0.0;
+            self.trying = None;
             return false;
         }
         if middle > fits * LATE {
             // late at the floor: more beats (fewer, if they were being
             // tried, do not hold)
             self.k = beats(self.k, middle, budget);
-            self.tried = if self.trying > 0.0 { self.trying } else { self.tried };
-            (self.trying, self.room) = (0.0, 0);
+            self.tried = self.trying.take().or(self.tried);
+            self.room = 0;
             return false;
         }
         // (fewer beats, tried, hold)
-        if self.trying > 0.0 {
-            (self.trying, self.tried) = (0.0, 0.0);
+        if self.trying.take().is_some() {
+            self.tried = None;
         }
         if self.up == 0 && self.k == 1 && middle < budget * SELF_ROOM {
             *self = Paced::default();
@@ -275,11 +275,15 @@ impl Paced {
             self.room = 0;
             return false;
         }
+        // (not where that was tried and did not hold, until frames at as
+        // many steps or more take a good deal less than they did then: the
+        // reckoning itself falls as the fraction rises, where a part of
+        // the time is not the pixels')
         let reckoned = middle * (floor / at).powi(2) * 1.1;
-        if self.k > 1 && self.up > 0 && reckoned < fewer && (self.tried == 0.0 || reckoned < self.tried * 0.85) {
+        if self.k > 1 && self.up > 0 && reckoned < fewer && self.tried.is_none_or(|(up, ms)| self.up >= up && middle < ms * 0.85) {
+            self.trying = Some((self.up, middle));
             self.k -= 1;
             self.step_to(0);
-            self.trying = reckoned;
             return false;
         }
         // room to spare within the beats, for a few frames now, the slower
@@ -589,22 +593,22 @@ mod tests {
     /// With the floor holding, frames taking what a model of the scene says
     /// they take at the fraction drawn (`fixed` + `pixels` at the floor,
     /// milliseconds): the beats and steps above the floor after `frames`
-    /// of them, how many times the beats changed in the second half, and
-    /// whether the floor was let go.
+    /// of them, how many times fewer beats were tried and did not hold,
+    /// and whether the floor was let go.
     fn settle(fixed: f32, pixels: f32, hz: f32, frames: u32) -> (u32, u32, u32, bool) {
         let budget = 1000.0 / hz * SHARE;
         let mut p = Paced { on: true, k: 2, ..Paced::default() };
-        let (mut changes, mut gone) = (0, false);
-        for i in 0..frames {
-            let k = p.k;
+        let (mut failed, mut gone) = (0, false);
+        for _ in 0..frames {
+            let (k, trying) = (p.k, p.trying.is_some());
             let ms = fixed + pixels * (p.fraction(1.0) / SELF_FLOOR).powi(2);
             if p.frame(ms, budget, 1.0) {
                 gone = true;
                 break;
             }
-            changes += (i >= frames / 2 && p.k != k) as u32;
+            failed += (trying && p.k > k) as u32;
         }
-        (p.k, p.up, changes, gone)
+        (p.k, p.up, failed, gone)
     }
 
     /// The time a frame's beats leave goes to more pixels, a step at a time
@@ -615,6 +619,10 @@ mod tests {
         // showcase in a 4K view at 60: 20.6 ms at the floor. Two beats, and
         // a step more of the resolution in what they leave (24 ms of 31)
         assert_eq!(settle(1.0, 19.6, 60.0, 400), (2, 1, 0, false));
+        // (the same scene twice as quick: by the pixels one beat holds the
+        // floor from a step up, it is tried, it holds, and the floor is
+        // let go)
+        assert!(settle(0.5, 9.8, 60.0, 400).3);
         // the bonsai: 42 ms. Three beats at 60 (48 ms), two at 30 (62),
         // and no room in either for a step more
         assert_eq!(settle(5.0, 37.3, 60.0, 400), (3, 0, 0, false));
@@ -624,9 +632,10 @@ mod tests {
         // a scene whose time is hardly its pixels' (15 ms at the floor, 13
         // of them whatever the size): two beats, and nearly the whole
         // resolution in them. By its pixels one beat would hold the floor;
-        // tried once, it does not, and is not tried again
-        let (k, up, changes, gone) = settle(13.0, 2.0, 60.0, 1200);
-        assert!((k, changes, gone) == (2, 0, false) && up >= 8, "{k} beats, {up} steps, {changes} changes of the beats late on");
+        // tried once, it does not, and is not tried again (the reckoning
+        // falls further with every step up, and would say so each time)
+        let (k, up, failed, gone) = settle(13.0, 2.0, 60.0, 1200);
+        assert!((k, failed, gone) == (2, 1, false) && up >= 8, "{k} beats, {up} steps, fewer beats tried in vain {failed} times");
         // a light one (8 ms at the floor): one beat with room, and the
         // floor is let go
         assert!(settle(0.5, 8.0, 60.0, 400).3);
