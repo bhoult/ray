@@ -352,8 +352,8 @@ pub struct Frame {
     pub ids: Vec<i32>,
     /// cycles spent on each pixel in the last traced frame: there only
     /// while the cost heat map is shown (`heat_plane`), empty otherwise.
-    /// Nothing else reads it, and it is a ninth of a frame's memory (26 MB
-    /// of a 4K view's) that every pass of the CPU's wrote
+    /// Nothing else reads it, and it is a plane of a frame's few (26 MB of
+    /// a 4K view's) that every pass of the CPU's wrote
     pub cost: Vec<f32>,
     /// 0xAARRGGBB, `pw` x `ph`
     pub out: Vec<u32>,
@@ -414,7 +414,7 @@ impl Frame {
 
     /// The pixels' cost plane: made (`on`, the cost heat map is shown) or
     /// let go. True when it was not there and now is: nothing has been
-    /// written into it yet, so the pass at hand traces the image anew.
+    /// written into it yet, so a pass is traced now to fill it.
     fn heat_plane(&mut self, on: bool) -> bool {
         let n = self.pw * self.ph + 8;
         match (on, self.cost.len() == n) {
@@ -847,9 +847,15 @@ fn merge(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool) {
 }
 
 /// From how many pixels on the GPU's rows are written past the cache: about
-/// where their planes outgrow it (36 MB here; at 0.6 megapixels writing past
-/// it took a third longer, at 1.7 a seventh less).
-const STREAM_PIXELS: usize = 1_200_000;
+/// where their planes (16 bytes a pixel) outgrow it (36 MB here). Under
+/// that the post pass finds in the cache what was just written: with the
+/// GPU's rows at 1.9 to 2.1 megapixels (playground and water moving in a
+/// 4K view), merge and post together took the same or a tenth of a
+/// millisecond less written in the cache than past it; at 2.3 and more
+/// they are written past it. (When a pixel was 28 bytes, colours and all,
+/// the place was 1.2 megapixels: at 0.6 writing past the cache took a
+/// third longer, at 1.7 a seventh less.)
+const STREAM_PIXELS: usize = 2_200_000;
 
 /// Whether every plane `merge` writes starts on a 16-byte boundary (the
 /// allocator's do): then so does each of their rows, which are whole lines
@@ -1033,11 +1039,12 @@ impl Renderer {
         let debug = !matches!(s.mode, Mode::Direct | Mode::PathTrace);
         let accumulate = s.accumulate && !debug;
         // (the cost heat map just turned on: its plane has nothing in it,
-        // and the CPU traces the image anew to fill it. It used to show
-        // what the last pass's CPU rows cost, the GPU's rows empty, and a
-        // view that had all its samples stayed so)
+        // and a pass is traced to fill it, the CPU's alone, whether or not
+        // the view had all its samples: one more of them, added to what was
+        // gathered. It used to show what the last pass's CPU rows cost, the
+        // GPU's rows empty, and a view that had all its samples stayed so)
         let heat_new = self.frame.as_mut().unwrap().heat_plane(view.heat);
-        let fresh = !accumulate || self.key.as_ref() != Some(&key) || heat_new;
+        let fresh = !accumulate || self.key.as_ref() != Some(&key);
         // not accumulating, a frame of an unchanged view is the same frame
         // again (the same jitter and seeds): done once it is traced (the
         // debug views ran CPU and GPU flat out redrawing it)
@@ -1049,7 +1056,7 @@ impl Renderer {
         self.stopped = false;
         let frame = self.frame.as_mut().unwrap();
         let spp = s.spp.clamp(1, 64);
-        let converged = done || (accumulate && self.samples >= s.max_samples.max(1));
+        let converged = (done || (accumulate && self.samples >= s.max_samples.max(1))) && !heat_new;
         let t0 = Instant::now();
         let mut steps = 0u64;
         let mut cycles = self.stats.cycles;
@@ -1332,7 +1339,7 @@ struct Planes<'a> {
 }
 
 /// Traces `spp` samples per pixel into the accumulation (`fresh`: replace
-/// it), and the averages into the HDR planes, for the bands it is given
+/// it), for the bands it is given
 /// (`take`, until there is none; `done` counts them as they are taken,
 /// `band_cycles` what each cost; `band_cost`: what each cost a sample the
 /// last time). Returns the march iterations and the cycles spent; adds
@@ -2355,8 +2362,9 @@ mod tests {
     /// The pixels' cost plane is there only while the cost heat map is
     /// shown. Turned on, the map is of a pass traced for it, every pixel's
     /// cost in it, also where the view had all its samples (it stayed as
-    /// it was then, with whatever the plane last held); turned off, the
-    /// plane is let go and the image goes on gathering samples.
+    /// it was then, with whatever the plane last held); the pass is one
+    /// more sample, and what was gathered is kept. Turned off, the plane is
+    /// let go and nothing starts over.
     #[test]
     fn the_cost_plane_is_there_while_the_heat_map_is() {
         let sc = balls_scene(3);
@@ -2374,17 +2382,17 @@ mod tests {
         // two samples, and the view has them all: nothing is traced, and
         // there is no cost plane
         assert_eq!([pass(&mut r, &plain), pass(&mut r, &plain), pass(&mut r, &plain)], [(1, true, 0, 0), (2, true, 0, 0), (2, false, 0, 0)]);
-        // the heat map on: a pass traced for it, anew, with a cost for
-        // every pixel of the picture
+        // the heat map on: a pass traced for it, one more sample on top of
+        // the two gathered, with a cost for every pixel of the picture
         let (samples, traced, len, with_cost) = pass(&mut r, &heat);
         let f = r.frame.as_ref().unwrap();
-        assert_eq!((samples, traced, len), (1, true, f.pw * f.ph + 8));
+        assert_eq!((samples, traced, len), (3, true, f.pw * f.ph + 8));
         assert!(with_cost >= 96 * 54, "{with_cost} pixels with a cost");
-        // it goes on gathering (the plane kept), and stops with its samples
-        assert_eq!([pass(&mut r, &heat).0, pass(&mut r, &heat).0], [2, 2]);
+        // and no more after it (the view has its samples; the plane is kept)
+        assert_eq!([pass(&mut r, &heat).0, pass(&mut r, &heat).0], [3, 3]);
         assert!(!r.stats.traced && r.frame.as_ref().unwrap().cost.len() == len);
         // off: the plane is let go, and nothing is started over
-        assert_eq!(pass(&mut r, &plain), (2, false, 0, 0));
+        assert_eq!(pass(&mut r, &plain), (3, false, 0, 0));
         // and where nothing is gathered (a view of the normals), the map
         // turned on is traced for all the same
         let normals = Settings { mode: Mode::Normals, ..s };
@@ -2568,16 +2576,22 @@ mod tests {
         assert_eq!([pass(&mut r, false, size), pass(&mut r, false, size), pass(&mut r, true, (64, 40)), pass(&mut r, true, (64, 40))], [1, 2, 1, 2]);
         assert_eq!([pass(&mut r, false, size), pass(&mut r, false, size)], [3, 4]);
         assert!(planes(&r) == want, "a still view gone on with after the view moved at another size: not the sums of four still passes");
-        // both devices at once (the viewer's way): three passes, the sums
-        // over three, whichever device had a row
+        // both devices at once (the viewer's way): each has rows of the
+        // first pass, and after three the picture is as bright as after
+        // one, whichever of them had a row in which pass
         let both = Settings { device: Device::Both, ..Settings::default() };
         let mut r = renderer();
-        for _ in 0..3 {
+        let mean = |r: &mut Renderer| {
             r.view_kind(false, 256, 160);
             r.render(&sc, &cam, &both, 256, 160, 1, &View::default(), &Waves::default());
-        }
-        assert!(r.stats.gpu_share > 0.0 && r.stats.gpu_share < 1.0, "both devices should have rows of it");
+            let px = r.frame.as_ref().unwrap().rgba();
+            px.chunks(4).map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum::<f64>() / (px.len() / 4) as f64
+        };
+        let one = mean(&mut r);
+        assert!(r.stats.gpu_share > 0.0 && r.stats.gpu_share < 1.0, "both devices should have rows of the first pass");
+        let three = [mean(&mut r), mean(&mut r)][1];
         assert_eq!((r.stats.samples, r.frame.as_ref().unwrap().inv), (3, 1.0 / 3.0));
+        assert!((three - one).abs() < one * 0.03, "both devices: the picture's mean is {three:.1} after three samples, {one:.1} after one");
     }
 
     /// A pixel's colour is its samples' sum over how many there are,
