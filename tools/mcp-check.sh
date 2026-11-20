@@ -28,6 +28,7 @@ cp saves/playground.json "$tmp/first.json"
 cp saves/cornell.json "$tmp/second.json"
 cp saves/water.json "$tmp/water.json"
 cp saves/showcase.json "$tmp/showcase.json"
+cp saves/flames.json "$tmp/flames.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
 python3 - "$tmp" <<'PY'
@@ -195,6 +196,19 @@ reqs = [
     ("open_scene", {"path": f"{t}/showcase.json"}),
     ("wait", {"seconds": 1}),
     ("screenshot", {"width": 160, "samples": 16, "timeout": 12}),
+    ("viewer_status", {}),
+    # (a scene of flames opened, drafts allowed again: they show as quick
+    # drafts first, a picture at once, and are there in full soon after by
+    # themselves, the pointer at work or not (it has changed nothing in this
+    # scene); opened again once another scene has had them forgotten, a
+    # screenshot asked for straight away is of the flames in full)
+    ("set_preferences", {"set": {"draft_flames": True}}),
+    ("open_scene", {"path": f"{t}/flames.json"}),
+    ("viewer_status", {}),
+    ("wait", {"seconds": 3}),
+    ("open_scene", {"path": f"{t}/water.json"}),
+    ("open_scene", {"path": f"{t}/flames.json"}),
+    ("screenshot", {"width": 160, "samples": 4, "timeout": 12}),
     ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
@@ -457,6 +471,11 @@ m127 = re.search(r"the view drawn at (\d+)x(\d+)\), (\d+) samples", text(127))
 check(125, "the showcase opened, its fountain running", not err(125) and (data(125) or {}).get("file", "").endswith("showcase.json"))
 check(127, f"a screenshot of a scene whose emitter never rests comes at once, of the view whole ({text(127)})", not err(127) and m127 is not None and [int(m127[1]), int(m127[2])] == view and view[0] > 0 and int(m127[3]) <= 2 and "timeout" not in text(127))
 check(128, f"which is otherwise a moving view ({s128.get('moving_size')} of {view}: fewer pixels where the frame rate takes them), the scene said to move by itself (floor_beats {s128.get('floor_beats')})", 0 < (s128.get("moving_size") or [0, 0])[0] * (s128.get("moving_size") or [0, 0])[1] <= view[0] * view[1] and s128.get("scene_moving") is True and isinstance(s128.get("floor_beats"), int) and (data(124) or {}).get("scene_moving") is True and (data(121) or {}).get("scene_moving") is False)
+check(130, "the flames scene opened, drafts allowed", not err(129) and not err(130) and (data(130) or {}).get("file", "").endswith("flames.json"))
+check(131, f"its flames quick drafts at first ({drafts(131)} of them)", (drafts(131) or 0) > 0)
+check(132, f"and in full by themselves soon after ({drafts(132)} drafts left)", not err(132) and drafts(132) == 0)
+check(134, "opened again after another scene", not err(133) and not err(134))
+check(136, f"a screenshot asked for straight away is of the flames in full ({drafts(136)} drafts after it; {text(135)})", not err(135) and drafts(136) == 0)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:

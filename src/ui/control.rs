@@ -376,7 +376,8 @@ impl App {
             "clock": self.now(),
             "gliding": !self.glides.is_empty(),
             // fractal flames showing as quick drafts (one being changed by
-            // a drag: drawn in full when the drag is let go)
+            // a drag: drawn in full when the drag is let go; those of a
+            // scene just opened, for the moments they take)
             "flame_drafts": self.scene.drafts,
             "holding": self.held.iter().map(|h| h.0.clone()).collect::<Vec<_>>(),
             "recording": self.recorder.as_ref().map(|r| json!({

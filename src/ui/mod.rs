@@ -1654,7 +1654,12 @@ impl App {
     pub(super) fn open(&mut self, path: PathBuf) -> Result<(), String> {
         let (mut v, moment) = crate::scene::read_doc(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::scene::json::migrate(&mut v);
-        let scene = Scene::from_value(&v, &mut self.cache).map_err(|e| format!("{}: {e}", path.display()))?;
+        // (its flames show as quick drafts first, a picture at once, and
+        // are drawn in full on a thread as after a drag: the flames scene's
+        // five took half a second here, the window standing still. Not for
+        // a frame to be rendered whole, nor with the drafts turned off)
+        let compile: fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> = if self.drafts_allowed() { Scene::from_value_draft } else { Scene::from_value };
+        let scene = compile(&v, &mut self.cache).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut s = crate::initial_settings(&scene, None)?;
         // (the scene in hand is left with edits not saved: they are kept
         // as they are now, whoever asked for this and however often. The
@@ -1700,7 +1705,9 @@ impl App {
         // passes of the scene before that are still to come back, either)
         self.motion = motion::Motion::unknown();
         self.paced = motion::Paced::default();
+        // (and what the pointer was changing was the scene before)
         self.full_flames = None;
+        self.pointer_edits = false;
         self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
         self.say(format!("opened {}", self.path.display()));

@@ -473,6 +473,15 @@ run slide-again "$tmp/flame-big.json" 240 RAY_TEST_CONFIG="$tmp/slide-again" RAY
 longest=$(grep "test: pace frames" "$tmp/slide-again.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
 full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
 if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 400) }' && [ -n "$full" ] && [ "$full" -lt 215 ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it (its longest frame: $longest ms), and the flame is in full at frame $full"; else fail "a flame dragged again while it is being drawn in full: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')"; fi
+# (and a scene of flames opened over another: its flames show as quick
+# drafts first and are drawn in full on the thread, the window going on
+# meanwhile. Drawn in full as it was opened, the flames scene's five kept
+# the window standing for 591 ms)
+prefs "$tmp/open-flames"
+run open-flames saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TEST_OPEN_AT=30:saves/flames.json RAY_PACE=25-60
+longest=$(grep "test: pace frames" "$tmp/open-flames.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-flames.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
+if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens with drafts, the window going on (its longest frame: $longest ms), and is in full at frame $full"; else fail "a scene of flames opened: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')"; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
