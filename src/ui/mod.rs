@@ -88,6 +88,10 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     }
 }
 
+/// A scene as the viewer opens with it: its document, compiled, the cache
+/// it was compiled with and its render settings.
+type Compiled = (serde_json::Value, Arc<Scene>, TerrainCache, Settings);
+
 /// Opens the window on `backends` (the scene loaded afresh for it).
 fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Config, config_error: Option<String>) -> Result<(), String> {
     let config = config.clone();
@@ -96,15 +100,30 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
     // (a screenshot: the file it came from is the one edited)
     let shot = moment.as_ref().map(|m| (path.to_path_buf(), m.clone()));
     let path = moment.as_ref().map_or_else(|| path.to_path_buf(), |m| still_source(path, m));
-    let mut cache = TerrainCache::default();
-    let scene = Arc::new(Scene::from_value(&v, &mut cache).map_err(|e| format!("ray: {}: {e}", path.display()))?);
-    let settings = crate::initial_settings(&scene, None).map_err(|e| format!("ray: {e}"))?;
-    // (the render device takes the scene up as soon as it is made, while
-    // the window is: FIRST_SCENE is the number the app gives it)
-    // (not one set to the CPU alone: nothing of it is to go to the GPU)
-    if settings.device != crate::settings::Device::Cpu {
-        render_thread::first_scene(scene.clone(), FIRST_SCENE, settings);
+    // the scene is compiled while the window is made, on a thread of its
+    // own: most compile in a few milliseconds, but a scene of fractal
+    // flames takes half a second (and the bonsai's surfaces 60 ms), which
+    // the window then waited for before it was begun. (The file is read
+    // above, so one that is not there or is not a scene says so before any
+    // window; a scene that reads but does not compile says so as the
+    // window comes up, and the viewer ends there.)
+    let compiled = {
+        let at = path.clone();
+        std::thread::Builder::new().name("compile".into()).spawn(move || -> Result<Compiled, String> {
+            let mut cache = TerrainCache::default();
+            let scene = Arc::new(Scene::from_value(&v, &mut cache).map_err(|e| format!("ray: {}: {e}", at.display()))?);
+            let settings = crate::initial_settings(&scene, None).map_err(|e| format!("ray: {e}"))?;
+            // (the render device takes the scene up as soon as it is made,
+            // while the window is: FIRST_SCENE is the number the app gives
+            // it. Not one set to the CPU alone: nothing of it is to go to
+            // the GPU)
+            if settings.device != crate::settings::Device::Cpu {
+                render_thread::first_scene(scene.clone(), FIRST_SCENE, settings);
+            }
+            Ok((v, scene, cache, settings))
+        })
     }
+    .map_err(|e| format!("ray: {e}"))?;
     // (the app id names the window to the desktop, which finds ray.desktop by
     // it: tools/install-desktop.sh; without one GNOME calls it "Unknown")
     // RAY_TEST_WINDOW=WxH: the window's size (tests: a 4K monitor's worth)
@@ -126,6 +145,7 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
         options,
         Box::new(move |cc| {
             eprintln!("ray: window up {} ms after start", since_start());
+            let (v, scene, cache, settings) = compiled.join().unwrap_or_else(|_| Err("ray: the scene could not be compiled".into()))?;
             let mut app = App::new(cc.egui_ctx.clone(), path, v, scene, cache, settings, config);
             if let Some((png, m)) = &shot {
                 app.take_moment(png, m);
@@ -138,7 +158,12 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
             Ok(Box::new(app))
         }),
     )
-    .map_err(|e| e.to_string())
+    // (a scene that did not compile: its own words, as when it was compiled
+    // before the window, without the window's "app creation error" on them)
+    .map_err(|e| {
+        let said = e.to_string();
+        said.rfind("ray: ").map_or(said.clone(), |at| said[at..].to_string())
+    })
 }
 
 /// Why a command is greyed out (its menu entry says so on hover).
