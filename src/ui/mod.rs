@@ -4500,7 +4500,9 @@ impl App {
             let size = if (mw, mh) == (w, h) { format!("{w} × {h}") } else { format!("{mw} × {mh} of {w} × {h}") };
             // (the scene alone is moving: it will not stop by itself, and
             // the picture stays less sharp until it is held still)
-            let own = if self.self_moving() && (mw, mh) != (w, h) { " · the scene moves (Z holds it)" } else { "" };
+            // (where the bar has room for it: in a narrow window the hover
+            // text says it)
+            let own = if self.self_moving() && (mw, mh) != (w, h) && ui.available_width() > 460.0 { " · the scene moves (Z holds it)" } else { "" };
             ui.label(egui::RichText::new(format!("{:.0} fps · {size}{own}", self.view_fps)).color(style::ACCENT)).on_hover_text(
                 "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off; it is not drawn at under a third of the resolution for long, but at fewer images a second.",
             );
