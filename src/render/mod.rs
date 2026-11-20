@@ -2590,6 +2590,20 @@ mod tests {
         let mut r = renderer();
         assert_eq!((0..4).map(|_| pass(&mut r, true, size)).collect::<Vec<_>>(), [1, 2, 3, 4]);
         assert!(planes(&r) == want, "a moving view's job drawn four times: not the sums of four still passes");
+        // both devices at once (the viewer's way): the CPU's rows have
+        // their sums, the GPU's are left out and known; made from the
+        // means, every pixel's sum is its one sample, to the bit
+        let both = Settings { device: Device::Both, ..Settings::default() };
+        let mut r = renderer();
+        r.view_kind(true, 256, 160);
+        r.render(&sc, &cam, &both, 256, 160, 1, &View::default(), &Waves::default());
+        let f = r.frame.as_mut().unwrap();
+        let gpu_bands = f.unsummed.len();
+        assert!(r.stats.gpu_share > 0.0 && r.stats.gpu_share < 1.0 && gpu_bands > 0 && gpu_bands < 160 / TILE, "both devices should have rows of it ({} of {} bands the GPU's)", gpu_bands, 160 / TILE);
+        restore_sums(f, 1);
+        for k in 0..3 {
+            assert!(f.acc[k][..f.pw * f.ph].iter().zip(&f.hdr[k]).all(|(a, h)| a.to_bits() == h.to_bits()), "channel {k}: after one sample a sum is not its mean");
+        }
         // two still passes, the view moving at another size (a frame of
         // its own), still again: the still view's samples waited for it
         let mut r = renderer();

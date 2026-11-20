@@ -456,7 +456,7 @@ view = s128.get("render_size") or [0, 0]
 m127 = re.search(r"the view drawn at (\d+)x(\d+)\), (\d+) samples", text(127))
 check(125, "the showcase opened, its fountain running", not err(125) and (data(125) or {}).get("file", "").endswith("showcase.json"))
 check(127, f"a screenshot of a scene whose emitter never rests comes at once, of the view whole ({text(127)})", not err(127) and m127 is not None and [int(m127[1]), int(m127[2])] == view and view[0] > 0 and int(m127[3]) <= 2 and "timeout" not in text(127))
-check(128, f"which is otherwise a moving view, at fewer pixels ({s128.get('moving_size')} of {view})", 0 < (s128.get("moving_size") or [0, 0])[0] * (s128.get("moving_size") or [0, 0])[1] < view[0] * view[1])
+check(128, f"which is otherwise a moving view ({s128.get('moving_size')} of {view}: fewer pixels where the frame rate takes them)", 0 < (s128.get("moving_size") or [0, 0])[0] * (s128.get("moving_size") or [0, 0])[1] <= view[0] * view[1])
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
