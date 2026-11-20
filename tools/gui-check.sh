@@ -510,6 +510,13 @@ first=$(grep "ray: first frame shown" "$tmp/start-flame.log" | sed -E 's/.*shown
 draft=$(grep "test: flame drafts 0 -> 1 at frame" "$tmp/start-flame.log" | sed -E 's/.*, ([0-9]+) ms after start/\1/')
 whole=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/start-flame.log" | sed -E 's/.*, ([0-9]+) ms after start/\1/')
 if [ -n "$first" ] && [ -n "$draft" ] && [ -n "$whole" ] && [ "$first" -lt "$whole" ] && [ $((whole - first)) -gt 200 ]; then pass "the viewer starts with a draft of a flame that takes longer than its window (the first frame $first ms after start, the flame in full at $whole)"; else fail "the viewer started with a large flame: the first frame ${first:-?} ms after start, a draft at ${draft:-never}, in full at ${whole:-never}"; fi
+# (and a flame that comes with nothing dragged, pasted: a draft too, drawn
+# in full aside. The window drew it itself and stood still: 1.8 s for this
+# one)
+run paste-flame saves/cornell.json 160 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_DRAFTS=1 RAY_PACE=15-60 RAY_TEST_PASTE='{"type": "flame", "preset": "seahorse", "points": 300, "resolution": 160, "position": [0, 1, 0]}'
+longest=$(grep "test: pace frames" "$tmp/paste-flame.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/paste-flame.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
+if grep -q "test: paste: pasted flame" "$tmp/paste-flame.log" && grep -q "test: flame drafts 0 -> 1 at frame" "$tmp/paste-flame.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ]; then pass "a flame pasted shows as a draft, the window going on (its longest frame: $longest ms), and is in full at frame $full"; else fail "a flame pasted: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: paste\|test: flame drafts' "$tmp/paste-flame.log" | tr '\n' ';')"; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60

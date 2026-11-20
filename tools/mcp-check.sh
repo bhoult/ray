@@ -153,9 +153,10 @@ reqs = [
     ("wait", {"timeout": 0.3}),
     ("wait", {"seconds": 0.2}),
     ("wait", {"for": "the paint to dry"}),
-    # (a flame added with nothing dragged in the window: drawn in full)
+    # (a flame added with nothing dragged in the window: a quick draft for
+    # the moment it takes to draw, then in full by itself)
     ("add_object", {"node": {"type": "flame", "name": "check flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0]}}),
-    ("viewer_status", {}),
+    ("wait", {"seconds": 1}),
     # (the second viewer, the pointer at work all the time: a change of its
     # flame is a draft; a screenshot and a video are of the flame in full)
     ("--viewer", {}),
@@ -440,7 +441,7 @@ check(96, f"wait some seconds ({w96.get('waited')} s)", not err(96) and w96.get(
 check(97, "a wait for something else is refused", err(97) and "glide" in text(97))
 drafts = lambda i: (data(i) or {}).get("flame_drafts")
 check(98, "a flame added over the MCP", not err(98))
-check(99, "with nothing dragged in the window, it is drawn in full", drafts(99) == 0)
+check(99, "with nothing dragged in the window, it is in full a moment later by itself", not err(99) and drafts(99) == 0)
 check(101, "the second viewer (the pointer at work all the time) opens its flame in full", (data(101) or {}).get("file", "").endswith("flame.json") and drafts(101) == 0)
 check(102, "its flame changed", not err(102))
 check(103, "shows as a quick draft", drafts(103) == 1)

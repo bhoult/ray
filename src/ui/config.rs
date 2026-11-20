@@ -65,9 +65,10 @@ pub struct Config {
     /// the share of the time a still view's passes may keep the GPU and the
     /// CPU busy (after each pass the renderer rests for the remainder)
     pub still_share: f32,
-    /// a fractal flame changed by a drag shows as a quick draft until the
-    /// drag is let go, and those of a scene just opened until they are
-    /// drawn (off: drawn in full at every step, and before a scene opens)
+    /// a fractal flame that changes shows as a quick draft while it is
+    /// drawn in full aside (one being dragged: until the drag is let go),
+    /// and so do those of a scene just opened (off: the window draws them
+    /// in full itself, at every step, and before a scene opens)
     pub draft_flames: bool,
     /// a scene that moves by itself (an emitter's copies in flight, water
     /// with its waves moving) is drawn as a moving view is: at the frame
@@ -320,7 +321,7 @@ impl App {
                 if style::slider(ui, "busy while still (%)", tip, &mut pct, 25.0..=100.0, false) {
                     c.still_share = (pct / 100.0).clamp(0.25, 1.0);
                 }
-                style::check(ui, "draft flames while dragging", "While a slider or a number of a fractal flame is dragged, the flame is drawn as a quick draft at every step (half its resolution, an eighth of its points: a fifth of the time, and a little out of focus), and in full when the drag is let go. A scene that is opened shows its flames as drafts too for its first moments, while they are drawn in full (as the viewer starts: where they take longer than the window does). Off: in full at every step, a tenth of a second or more each, and a scene opens only once its flames are drawn. Screenshots and videos rendered a frame at a time (steady recordings, a turntable) are of the flame in full either way; a recording of the window shows what the window shows.", &mut c.draft_flames);
+                style::check(ui, "draft flames first", "A fractal flame that changes shows as a quick draft first (half its resolution, an eighth of its points: a fifth of the time, and a little out of focus) while it is drawn in full aside, and sharpens when that is done: at every step of a slider or a number that is dragged, in full once it is let go; after a preset is picked, a value typed, an undo; and a scene that is opened shows its flames as drafts for its first moments (as the viewer starts: where they take longer than the window does). Off: the window draws every flame in full itself and stands still meanwhile, a tenth of a second or more each time. Screenshots and videos rendered a frame at a time (steady recordings, a turntable) are of the flame in full either way; a recording of the window shows what the window shows.", &mut c.draft_flames);
                 style::check(ui, "smooth scene motion", "A scene that moves by itself (a fountain: an emitter's copies in flight; a sea with its waves moving) is drawn as a moving view is: at the frame rate, one sample a frame, and in a large view at as many pixels as fit a frame's time, so it is less sharp there for as long as it moves (Z holds the scene still, and the picture is whole and gathers samples). Not at any price: where the frame rate would leave under a third of the resolution each way, the scene is drawn at two fifths of it and gets fewer pictures a second instead (every second or third frame of the display). Off: always whole, as fast as that comes, which in a 4K view is a few pictures a second. Render > fast while moving, off, has every moving view drawn whole.", &mut c.smooth_scene_motion);
             });
         });

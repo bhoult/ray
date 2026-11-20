@@ -1538,18 +1538,21 @@ impl App {
     /// it takes a tenth of a second or more): not where a frame is to be
     /// rendered whole (a screenshot, a video: those are of the scene in
     /// full, and `compile` draws it so before they begin), nor with
-    /// Preferences > Performance > draft flames while dragging off.
+    /// Preferences > Performance > draft flames first off.
     fn drafts_allowed(&self) -> bool {
         self.config.draft_flames && self.steady.is_none() && self.shots.is_empty()
     }
 
-    /// How a scene is compiled now: with drafts, where they are allowed,
-    /// while the pointer is at work on something (a slider: a flame in
-    /// full at every step) and while drafts show already (they are being
-    /// drawn in full on a thread: nothing is drawn here meanwhile); else
-    /// in full.
+    /// How a scene is compiled now: where drafts are allowed, with a quick
+    /// draft of every flame that is not there in full. The window's
+    /// thread, which compiles, then draws no flame in full: a slider's
+    /// every step waited for one, and so did a preset picked, a value
+    /// typed, an undo, a flame pasted and an edit over the control socket
+    /// (a flame of 300 million points pasted: the window stood for 1.8
+    /// s). They are drawn in full on a thread (`draw_full_flames`) and
+    /// come when they are done. Else in full.
     pub(super) fn compiler(&self) -> fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> {
-        if self.drafts_allowed() && (self.pointer_at_work || self.scene.drafts > 0) { Scene::from_value_draft } else { Scene::from_value }
+        if self.drafts_allowed() { Scene::from_value_draft } else { Scene::from_value }
     }
 
     /// A newly compiled scene becomes the one drawn.
@@ -1740,8 +1743,7 @@ impl App {
         // are drawn in full on a thread as after a drag: the flames scene's
         // five took half a second here, the window standing still. Not for
         // a frame to be rendered whole, nor with the drafts turned off)
-        let compile: fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> = if self.drafts_allowed() { Scene::from_value_draft } else { Scene::from_value };
-        let scene = compile(&v, &mut self.cache).map_err(|e| format!("{}: {e}", path.display()))?;
+        let scene = self.compiler()(&v, &mut self.cache).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut s = crate::initial_settings(&scene, None)?;
         // (the scene in hand is left with edits not saved: they are kept
         // as they are now, whoever asked for this and however often. The
@@ -4726,7 +4728,7 @@ impl App {
         if self.scene.drafts > 0 && self.full_flames.as_ref().is_some_and(|f| f.since.elapsed().as_secs_f32() > 0.4) && ui.available_width() > 460.0 {
             let n = self.scene.drafts;
             ui.label(egui::RichText::new(format!("· drawing {n} flame{}", if n == 1 { "" } else { "s" })).color(style::ACCENT)).on_hover_text(
-                "Fractal flames show as quick drafts (half the resolution, a little out of focus) while they are drawn in full: a scene just opened, a slider let go. They sharpen by themselves when that is done; a screenshot or a video waits for it. Preferences > Performance > draft flames while dragging turns drafts off.",
+                "Fractal flames show as quick drafts (half the resolution, a little out of focus) while they are drawn in full: a scene just opened, a slider let go. They sharpen by themselves when that is done; a screenshot or a video waits for it. Preferences > Performance > draft flames first turns drafts off.",
             );
         }
         if self.active() && self.view_fps > 0.0 {

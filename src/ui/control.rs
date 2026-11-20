@@ -375,9 +375,9 @@ impl App {
             // at a time), and what moves on it
             "clock": self.now(),
             "gliding": !self.glides.is_empty(),
-            // fractal flames showing as quick drafts (one being changed by
-            // a drag: drawn in full when the drag is let go; those of a
-            // scene just opened, for the moments they take)
+            // fractal flames showing as quick drafts (one just changed or
+            // a scene just opened, for the moments they take to draw in
+            // full; one being changed by a drag, until it is let go)
             "flame_drafts": self.scene.drafts,
             "holding": self.held.iter().map(|h| h.0.clone()).collect::<Vec<_>>(),
             "recording": self.recorder.as_ref().map(|r| json!({
@@ -465,8 +465,8 @@ impl App {
         let mut v = self.doc.v.clone();
         f(&mut v)?;
         // refused when it breaks an object (problems already there are not
-        // its fault). (As the window compiles now: an edit that arrives
-        // while something is being dragged there is shown as that is)
+        // its fault). (As the window compiles now: with quick drafts of
+        // the flames that are not there in full, which no edit waits for)
         let s = self.compiler()(&v, &mut self.cache)?;
         if let Some(p) = s.problems.iter().find(|p| !self.scene.problems.contains(p)) {
             return Err(p.clone());
