@@ -849,8 +849,8 @@ pub struct App {
     last_change: Instant,
     /// when the compiled scene last changed, whatever changed it (an
     /// emitter's copies too, which are no edit), and which it was
-    scene_changed: Instant,
-    seen_scene: u64,
+    /// when an emitter's copies last moved, came or went (`restless`)
+    emitter_moved: Instant,
     last_pose: [f32; 18],
     last_version: u64,
     last_trace: Settings,
@@ -1126,8 +1126,7 @@ impl App {
             dolly: [0.0; 3],
             dolly_until: Instant::now(),
             last_change: Instant::now(),
-            scene_changed: Instant::now(),
-            seen_scene: 0,
+            emitter_moved: Instant::now(),
             last_pose: [0.0; 18],
             last_version: 0,
             last_trace: settings.trace_key(),
@@ -2048,10 +2047,21 @@ impl App {
     }
 
     /// Whether the view or the scene is changing now (it changed within the
-    /// last 150 ms): its jobs are `live`, drawn once each at an even pace.
+    /// last 150 ms), or the scene is moving by itself (`restless`, unless
+    /// the preferences have such a scene drawn whole): its jobs are `live`,
+    /// drawn once each at an even pace.
     fn active(&self) -> bool {
         // (a steady recording draws every frame whole)
-        self.steady.is_none() && self.last_change.elapsed().as_secs_f32() < 0.15
+        self.steady.is_none() && (self.last_change.elapsed().as_secs_f32() < 0.15 || (self.config.smooth_scene_motion && self.restless()))
+    }
+
+    /// Whether the scene is moving by itself now: an emitter's copies in
+    /// flight, coming or going (within the last 150 ms), which is no edit
+    /// and no falling body, but starts the image anew with every step. Not
+    /// while the scene is held still; and not for a recompile that is no
+    /// motion (a flame drawn in full when a drag is let go).
+    fn restless(&self) -> bool {
+        self.steady.is_none() && self.paused.is_none() && self.emitter_moved.elapsed().as_secs_f32() < 0.15
     }
 
     /// Whether the view is moving, for "fast while moving" (fewer pixels).
@@ -3955,7 +3965,11 @@ impl App {
     /// copies are compiled at once, so their bodies find their objects.
     fn emit_step(&mut self, dt: f32) {
         // (in step with the physics, which takes a twentieth of a second at most a frame)
+        let before = self.emitters.version;
         let ch = self.emitters.step(&self.doc.v, dt.min(0.05), self.scene.gravity);
+        if self.emitters.version != before {
+            self.emitter_moved = Instant::now();
+        }
         for id in ch.gone {
             if let Some(i) = self.world.find(id) {
                 self.world.bodies.swap_remove(i);
@@ -4452,7 +4466,7 @@ impl App {
             let (mw, mh) = self.job_size();
             let size = if (mw, mh) == (w, h) { format!("{w} × {h}") } else { format!("{mw} × {mh} of {w} × {h}") };
             ui.label(egui::RichText::new(format!("{:.0} fps · {size}", self.view_fps)).color(style::ACCENT)).on_hover_text(
-                "The view is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops.",
+                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off.",
             );
             return;
         }
@@ -4493,12 +4507,6 @@ impl App {
             self.last_version = self.doc.version;
             self.last_trace = trace;
         }
-        // (and a scene that changes by itself: a fountain's drops are no
-        // edit and no falling body, but the image starts anew with each)
-        if self.scene_id != self.seen_scene {
-            self.seen_scene = self.scene_id;
-            self.scene_changed = Instant::now();
-        }
         let mut s = self.settings;
         // a steady recording's frame accumulates its samples and stops there
         // (on, it kept the GPU from the window)
@@ -4517,7 +4525,7 @@ impl App {
         // pixel of path tracing is speckle). Not for a picture asked for
         // over the control socket (that is of the view as it is set), nor
         // a frame rendered whole
-        let restless = self.steady.is_none() && self.paused.is_none() && self.scene_changed.elapsed().as_secs_f32() < 0.15;
+        let restless = self.restless();
         if (self.active() || restless) && s.motion_direct && s.mode == Mode::PathTrace && self.shots.is_empty() {
             s.mode = Mode::Direct;
         }
@@ -5355,7 +5363,9 @@ impl eframe::App for App {
             // Redrawn at the frame rate, the window took the GPU from the
             // render: a video's frames 13-21% longer
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
-        } else if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves || self.dolly != [0.0; 3] {
+        } else if self.gesture.is_some() || self.game.is_some() || !self.glides.is_empty() || !self.held.is_empty() || !self.world.bodies.is_empty() || water_moves || self.dolly != [0.0; 3] || (self.config.smooth_scene_motion && self.restless()) {
+            // (an emitter's copies in flight among them: they move with the
+            // window's frames)
             ctx.request_repaint_after(self.tick().saturating_sub(self.last.elapsed()));
         } else if self.active() {
             // (the view stood still a moment ago: a frame as that moment

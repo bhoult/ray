@@ -89,6 +89,48 @@ run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=
 going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
 if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples ($held; $going with its fountain running)"; else fail "held still: ${held:-?} samples, ${going:-?} with the fountain running"; fi
 
+# a scene that moves by itself (the showcase's fountain: an emitter's copies
+# in flight, which are no edit and no falling body) is drawn as a moving view
+# is: its passes are moving ones, and in a large window at fewer pixels than
+# the view has; with the preference off they are of the view whole. And an
+# emitter with nothing in flight leaves the view still: it gathers samples
+# before a copy comes, moves while it flies, and gathers again after
+prefs "$tmp/jet"
+run jet saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/jet" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+prefs "$tmp/jet-whole" ', "smooth_scene_motion": false'
+run jet-whole saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/jet-whole" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+printf '{ "environment": { "preset": "golden" }, "objects": [ { "type": "plane" }, { "type": "emitter", "position": [0, 0.5, 0], "rate": 1, "lifespan": 0.5, "grow": 0.1, "fade": 0.2, "speed": 3, "spread": 5, "physics": false, "max": 4, "emit": { "type": "sphere", "radius": 0.12 } } ] }\n' > "$tmp/slow-jet.json"
+prefs "$tmp/slow-jet"
+run slow-jet "$tmp/slow-jet.json" 240 RAY_TEST_CONFIG="$tmp/slow-jet" RAY_PASS_LOG=1 RAY_TEST_TIMEOUT=120
+if said=$(python3 - "$tmp/jet.log" "$tmp/jet-whole.log" "$tmp/slow-jet.log" <<'PY'
+import re, sys
+def passes(path):
+    rows = []
+    for line in open(path):
+        m = re.search(r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, samples (\d+) ", line)
+        if m:
+            rows.append((int(m[1]) * int(m[2]), "moving" in m[3], int(m[4])))
+    return rows
+# (after the first passes: a scene's first picture is a moving view's anyway)
+jet, whole, slow = passes(sys.argv[1])[30:], passes(sys.argv[2])[30:], passes(sys.argv[3])
+view = max((r[0] for r in whole), default=0)
+moving = [r for r in jet if r[1]]
+ok = len(jet) > 30 and len(moving) >= 0.9 * len(jet) and max(r[0] for r in moving) < view
+ok = ok and len(whole) > 3 and not any(r[1] for r in whole) and all(r[0] == view for r in whole)
+# the slow jet: still (many samples), moving, still again
+kinds, at = [], 0
+for i in range(1, len(slow) + 1):
+    if i == len(slow) or slow[i][1] != slow[at][1]:
+        kinds.append((slow[at][1], i - at, max(r[2] for r in slow[at:i])))
+        at = i
+# (the first run is the scene's first picture, a moving one)
+runs = [k for k in kinds[1:] if k[0] or k[2] >= 20]
+shape = [k[0] for k in runs[:3]] == [False, True, False] and runs[1][1] >= 5
+print(f"{len(moving)} of {len(jet)} passes moving ones, of {max((r[0] for r in moving), default=0)} pixels at most of the view's {view}; whole with the preference off ({len(whole)} passes); a jet with nothing in flight: {', '.join(('moving ' if k[0] else 'still, samples to ') + str(k[1] if k[0] else k[2]) for k in runs[:3])}")
+sys.exit(0 if ok and shape else 1)
+PY
+); then pass "a scene that moves by itself is drawn as a moving view ($said)"; else fail "a scene that moves by itself: $said"; fi
+
 # the wheel: a notch toward the point in the middle of the view is eased (a
 # part of the step after one frame, all of it a second later), and with the
 # preference off it is taken at once; both come as far
@@ -238,7 +280,7 @@ v = json.load(open('saves/showcase.json')); v.setdefault('render', {})['mode'] =
 json.dump(v, open(sys.argv[1], 'w'))" "$tmp/fountain.json"
 prefs "$tmp/fountain"
 run fountain "$tmp/fountain.json" 130 RAY_TEST_CONFIG="$tmp/fountain" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
-if [ "$(still fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(still fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
+if [ "$(moving fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(moving fountain 'Path traced (GI)')" -eq 0 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(moving fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
 
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
