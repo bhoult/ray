@@ -328,6 +328,39 @@ sys.exit(0 if ok else 1)
 PY
 ); then pass "a scene that moves by itself is not drawn too coarse for it ($said)"; else fail "the floor under a scene that moves by itself: $said"; fi
 
+# the renderer's rest and a scene that moves by itself: frames on the beat
+# take none, whatever share of the time a still view is allowed (at a half,
+# a rest after each of the showcase's 11 ms frames would cost every other
+# beat); frames drawn whole one after the other, with "fast while moving"
+# off, rest between them as a still view's passes do
+prefs "$tmp/rest-beat" ', "still_share": 0.5'
+run rest-beat saves/showcase.json 240 RAY_TEST_CONFIG="$tmp/rest-beat" RAY_PASS_LOG=1 RAY_TEST_TIMEOUT=120
+python3 -c "
+import json, sys
+v = json.load(open('saves/showcase.json')); v.setdefault('render', {})['fast_motion'] = False
+json.dump(v, open(sys.argv[1], 'w'))" "$tmp/whole-frames.json"
+prefs "$tmp/rest-whole"
+run rest-whole "$tmp/whole-frames.json" 150 RAY_TEST_CONFIG="$tmp/rest-whole" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+if said=$(python3 - "$tmp/rest-beat.log" "$tmp/rest-whole.log" <<'PY'
+import re, sys
+def passes(path):
+    rows = []
+    for line in open(path):
+        m = re.search(r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, .*the pass ([\d.]+) ms, ([\d.]+) ms after the last", line)
+        if m and "moving" in m[3]:
+            rows.append((float(m[4]), float(m[5])))
+    return rows[30:]
+med = lambda v: sorted(v)[len(v) // 2] if v else 0.0
+beat, whole = passes(sys.argv[1]), passes(sys.argv[2])
+cycle = med([p + g for p, g in beat])
+gap, took = med([g for p, g in whole]), med([p for p, g in whole])
+# (on the beat: the display's 16.7 ms, not the 20 to 23 of a frame and its rest)
+ok = len(beat) > 60 and 0 < cycle < 18.0 and len(whole) > 10 and took > 25.0 and gap >= took * 0.05
+print(f"on the beat a frame every {cycle:.1f} ms with the still share at a half; whole frames of {took:.0f} ms have {gap:.1f} ms between them")
+sys.exit(0 if ok else 1)
+PY
+); then pass "a scene moving by itself rests only between whole frames ($said)"; else fail "the rest of a scene moving by itself: $said"; fi
+
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
 # on the sky nothing changes
