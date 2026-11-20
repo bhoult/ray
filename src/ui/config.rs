@@ -314,7 +314,7 @@ impl App {
                 if style::slider(ui, "CPU for rendering (%)", tip, &mut pct, 10.0..=100.0, false) {
                     c.cpu_share = (pct / 100.0).clamp(0.1, 1.0);
                 }
-                let tip = "The share of the time a still view may keep the GPU and the CPU busy while it gathers samples: after each pass the renderer rests for the remainder, so the rest of the desktop stays smooth while an image refines (at 100% a long accumulation holds the GPU the whole time). A moving view always gets all of it.";
+                let tip = "The share of the time a still view may keep the GPU and the CPU busy while it gathers samples: after each pass the renderer rests for the remainder, so the rest of the desktop stays smooth while an image refines (at 100% a long accumulation holds the GPU the whole time). A view you move always gets all of it; one that moves only because its scene does (a fountain, a sea) rests like a still one.";
                 let mut pct = c.still_share * 100.0;
                 if style::slider(ui, "busy while still (%)", tip, &mut pct, 25.0..=100.0, false) {
                     c.still_share = (pct / 100.0).clamp(0.25, 1.0);
