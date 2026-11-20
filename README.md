@@ -518,7 +518,7 @@ A light is any object whose material has emission. The scene panel's **+ Light**
 
 | tool | |
 | --- | --- |
-| `viewer_status`, `launch_viewer` | is a viewer running (scene, unsaved edits, and `kept_edits`: unsaved edits an earlier run left of this scene, which `run_command` `recover unsaved edits` brings back; samples; `jobs`: the views sent to the renderer so far, which goes up while anything moves or changes; `flame_drafts`: fractal flames showing as quick drafts because one is being dragged in the window); start one (detached) with a scene |
+| `viewer_status`, `launch_viewer` | is a viewer running (scene, unsaved edits, and `kept_edits`: unsaved edits an earlier run left of this scene, which `run_command` `recover unsaved edits` brings back; samples; `scene_moving`: the scene moves by itself, so the view is a moving one until it is held still, with `floor_beats` above 0 where it is drawn at the least resolution such a scene is allowed, a frame every that many frames of the display; `jobs`: the views sent to the renderer so far, which goes up while anything moves or changes; `flame_drafts`: fractal flames showing as quick drafts because one is being dragged in the window); start one (detached) with a scene |
 | `describe_scene_format` | conventions (metres, y up, rotation order, compound objects as `union`), every shape with its fields and an example, the object and material fields |
 | `list_materials`, `get_scene`, `list_objects` | the materials (scene and library), the whole document with camera and settings, the objects with their world bounds |
 | `add_object`, `update_object`, `delete_object`, `select_object` | edit objects (by index or name); `drop: true` lets it fall and settle |
