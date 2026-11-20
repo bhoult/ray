@@ -8,8 +8,11 @@
 #   every scene generator (tools/generators-check.sh),
 #   the MCP server against a headless viewer (tools/mcp-check.sh),
 #   the interface, headless (tools/gui-check.sh: a few minutes).
-# Exit 1 when any of them failed; each one's output is kept in the folder
-# named at the end. Nothing is written to saves/ or the user's home folders.
+# Exit 1 when any of them failed: then each one's output is kept in the
+# folder named at the end. When all passed the folder is removed (a run's
+# output is some megabytes, the comparison's pictures most of it, and /tmp
+# kept every run's); RAY_KEEP_LOGS=1 keeps it then too. Nothing is written
+# to saves/ or the user's home folders.
 #   tools/test-all.sh [--quick]   (--quick: without the interface's checks)
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -37,5 +40,9 @@ step parity tools/parity.sh "$logs/parity"
 step generators tools/generators-check.sh
 step mcp tools/mcp-check.sh
 [ "${1:-}" = --quick ] || step gui tools/gui-check.sh
-echo "logs: $logs"
+if [ "$failed" -eq 0 ] && [ -z "${RAY_KEEP_LOGS:-}" ]; then
+  rm -rf "$logs"
+else
+  echo "logs: $logs"
+fi
 exit $((failed > 0))
