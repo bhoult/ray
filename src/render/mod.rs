@@ -350,6 +350,11 @@ pub struct Frame {
     /// 0xAARRGGBB, `pw` x `ph`
     pub out: Vec<u32>,
     bloom: post::Bloom,
+    /// the bands whose sums (`acc`) the last pass did not write: the GPU's,
+    /// of a moving view's pass, which nothing is added to as a rule. A pass
+    /// that adds to them after all first makes them from the means
+    /// (`restore_sums`)
+    unsummed: Vec<u32>,
 }
 
 impl Frame {
@@ -371,6 +376,7 @@ impl Frame {
             cost: plane(),
             out: vec![0u32; pw * ph],
             bloom: post::Bloom::new(pw, ph),
+            unsummed: Vec::new(),
         }
     }
 
@@ -398,6 +404,7 @@ impl Frame {
         fit(&mut self.ids, n, 8, -1);
         fit(&mut self.out, pw * ph, 0, 0);
         self.bloom = post::Bloom::new(pw, ph);
+        self.unsummed.clear();
         (self.w, self.h, self.pw, self.ph) = (w, h, pw, ph);
     }
 
@@ -813,9 +820,45 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
 /// megapixels the GPU has of a 5.3 megapixel moving view (cornell, a 4K
 /// window). Under STREAM_PIXELS the planes are in the cache, where the next
 /// stage reads them, and writing past it was slower.
-fn merge(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_n: f32) {
+///
+/// `sums`: false leaves the sums of these rows unwritten, for a pass that
+/// begins them (`fresh`) and that nothing is to be added to: a moving
+/// view's, each of which is drawn once. A megapixel of the GPU's rows then
+/// takes 0.46 to 0.51 ms where it took 0.69 to 0.75. The frame keeps which
+/// bands they are, and a pass that does add to them makes them first
+/// (`restore_sums`).
+fn merge(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_n: f32, sums: bool) {
     let stream = bands.len() * TILE * frame.pw >= STREAM_PIXELS;
-    merge_rows(frame, words, bands, fresh, inv_n, stream);
+    // (sums that are added to are read here: never left out)
+    let sums = sums || !fresh;
+    if !sums {
+        frame.unsummed.extend_from_slice(bands);
+    }
+    merge_rows(frame, words, bands, fresh, inv_n, sums, stream);
+}
+
+/// The sums of the bands a moving view's pass left unwritten, from their
+/// means: the mean is the sum times one over `samples`, so the sum is the
+/// mean times `samples` (to the bit for 1, 2, 4... samples, which a moving
+/// view's pass has; else to the last bit or so).
+fn restore_sums(frame: &mut Frame, samples: u32) {
+    let (pw, n) = (frame.pw, samples as f32);
+    let mut bands = std::mem::take(&mut frame.unsummed);
+    bands.sort_unstable();
+    bands.dedup();
+    let [a0, a1, a2] = &mut frame.acc;
+    let acc = [Shared::new(a0), Shared::new(a1), Shared::new(a2)];
+    let hdr = &frame.hdr;
+    bands.par_iter().for_each(|&band| {
+        let (at, len) = (band as usize * TILE * pw, TILE * pw);
+        for k in 0..3 {
+            // SAFETY: each band's rows are written by its own job only
+            let sums = unsafe { acc[k].slice(at, len) };
+            for (sum, mean) in sums.iter_mut().zip(&hdr[k][at..at + len]) {
+                *sum = mean * n;
+            }
+        }
+    });
 }
 
 /// From how many pixels on the GPU's rows are written past the cache: about
@@ -831,9 +874,9 @@ fn planes_on16(frame: &Frame) -> bool {
 }
 
 /// `merge`, the rows written past the cache if `stream` (and the planes
-/// allow it). The pixels' costs are left as they are: the cost heat map is
-/// of a frame the CPU traced whole.
-fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_n: f32, stream: bool) {
+/// allow it), the sums written if `sums`. The pixels' costs are left as
+/// they are: the cost heat map is of a frame the CPU traced whole.
+fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_n: f32, sums: bool, stream: bool) {
     let pw = frame.pw;
     let stream = stream && planes_on16(frame);
     let [a0, a1, a2] = &mut frame.acc;
@@ -850,7 +893,7 @@ fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_
             // what the crate is built for (.cargo/config.toml); and with
             // `stream` every plane's row starts on a 16-byte boundary
             unsafe {
-                merge_row(src, [acc[0].slice(at, pw), acc[1].slice(at, pw), acc[2].slice(at, pw)], [hdr[0].slice(at, pw), hdr[1].slice(at, pw), hdr[2].slice(at, pw)], ids.slice(at, pw), fresh, inv_n, stream);
+                merge_row(src, [acc[0].slice(at, pw), acc[1].slice(at, pw), acc[2].slice(at, pw)], [hdr[0].slice(at, pw), hdr[1].slice(at, pw), hdr[2].slice(at, pw)], ids.slice(at, pw), fresh, inv_n, sums, stream);
             }
         }
         if stream {
@@ -866,14 +909,17 @@ fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, inv_
 /// pixel) into the planes: the sample added to the sums (`fresh`: the sums
 /// begun with it), their mean (the sum times `inv_n`), and the object.
 /// Eight pixels at a time, and the rest of the row one by one; `stream`:
-/// what is not read here is written past the cache.
+/// what is not read here is written past the cache; `sums` false: the sums
+/// are not written (only when they are begun: `fresh`).
 ///
 /// # Safety
 /// The CPU has AVX2 (the crate is built for it: .cargo/config.toml), and
 /// with `stream` every plane's row starts on a 16-byte boundary.
 #[inline]
-unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], hdr: [&mut [f32]; 3], ids: &mut [i32], fresh: bool, inv_n: f32, stream: bool) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], hdr: [&mut [f32]; 3], ids: &mut [i32], fresh: bool, inv_n: f32, sums: bool, stream: bool) {
     use std::arch::x86_64::*;
+    let sums = sums || !fresh;
     let n = ids.len();
     assert!(src.len() >= n * 2 && acc.iter().chain(&hdr).all(|p| p.len() >= n));
     let [ar, ag, ab] = acc;
@@ -885,7 +931,9 @@ unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], hdr: [&mut [f32]; 3], ids
         // SAFETY: x < n, and every plane's row is n long (above)
         unsafe {
             let (r0, g0, b0) = if fresh { (c[0], c[1], c[2]) } else { (*pr.add(x) + c[0], *pg.add(x) + c[1], *pb.add(x) + c[2]) };
-            (*pr.add(x), *pg.add(x), *pb.add(x)) = (r0, g0, b0);
+            if sums {
+                (*pr.add(x), *pg.add(x), *pb.add(x)) = (r0, g0, b0);
+            }
             (*qr.add(x), *qg.add(x), *qb.add(x)) = (r0 * inv_n, g0 * inv_n, b0 * inv_n);
             *pi.add(x) = src[x * 2 + 1] as i32;
         }
@@ -920,14 +968,16 @@ unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], hdr: [&mut [f32]; 3], ids
                 let m = _mm256_mul_ps(total, inv);
                 if stream {
                     // (a sum that was read is in the cache: written there)
-                    if fresh {
-                        past(sum.add(x), total);
-                    } else {
+                    if !fresh {
                         _mm256_storeu_ps(sum.add(x), total);
+                    } else if sums {
+                        past(sum.add(x), total);
                     }
                     past(mean.add(x), m);
                 } else {
-                    _mm256_storeu_ps(sum.add(x), total);
+                    if sums {
+                        _mm256_storeu_ps(sum.add(x), total);
+                    }
                     _mm256_storeu_ps(mean.add(x), m);
                 }
             }
@@ -1057,6 +1107,19 @@ impl Renderer {
             let base = self.samples;
             let total = base + spp;
             let inv_n = 1.0 / total as f32;
+            // (the sums a moving view's pass left unwritten: made now, if
+            // this pass adds to them; written anew with every other row's,
+            // if it begins the image)
+            if !frame.unsummed.is_empty() {
+                if fresh {
+                    frame.unsummed.clear();
+                } else {
+                    restore_sums(frame, base);
+                }
+            }
+            // a moving view's pass is drawn once, as a rule: the sums of
+            // the GPU's rows are not written for it
+            let sums = !(fresh && self.live);
             // who traces which bands (the heat map measures CPU cycles: CPU only)
             let n_bands = frame.ph / TILE;
             let gpu_ok = match (&mut self.gpu, s.device) {
@@ -1194,7 +1257,7 @@ impl Renderer {
                 gpu_chunks = sent.len() as u32;
                 for (p, bands) in &sent {
                     g_bands += bands.len();
-                    whole &= g.read(p, |words| merge(frame, words, bands, fresh, inv_n)).is_some();
+                    whole &= g.read(p, |words| merge(frame, words, bands, fresh, inv_n, sums)).is_some();
                 }
             }
             let c_bands = cpu_done.load(Ordering::Relaxed);
@@ -2375,7 +2438,9 @@ mod tests {
     /// in the cache or past it, are what merging them one by one gives, bit
     /// for bit: the sums begun or added to, their means, the objects (the
     /// sky's -1 too). Bands in any order; the rows of the other bands and
-    /// every pixel's cost are left as they were.
+    /// every pixel's cost are left as they were. Without the sums (a moving
+    /// view's pass, which begins them) the sums are left as they were too,
+    /// and made from the means afterwards they are the sums.
     #[test]
     fn the_gpus_rows_merge_as_one_by_one() {
         let mut frame = Frame::new(200, 64);
@@ -2400,15 +2465,15 @@ mod tests {
         // (what the planes hold before: the three sums, the three means, the costs)
         let n = pw * ph + 8;
         let before: Vec<Vec<f32>> = (0..7).map(|plane| (0..n).map(|i| ((i * 7 + plane * 13) % 97) as f32 * 0.25 + 0.125).collect()).collect();
-        for fresh in [true, false] {
-            for stream in [false, true] {
+        for (fresh, sums, stream) in [(true, true, false), (true, true, true), (false, true, false), (false, true, true), (true, false, false), (true, false, true), (false, false, false), (false, false, true)] {
+            {
                 for (k, plane) in frame.acc.iter_mut().chain(&mut frame.hdr).enumerate() {
                     plane.copy_from_slice(&before[k]);
                 }
                 frame.cost.copy_from_slice(&before[6]);
                 frame.ids.fill(77);
-                merge_rows(&mut frame, &words, &bands, fresh, 0.25, stream);
-                let what = format!("fresh {fresh}, past the cache {stream}");
+                merge_rows(&mut frame, &words, &bands, fresh, 0.25, sums, stream);
+                let what = format!("fresh {fresh}, the sums written {sums}, past the cache {stream}");
                 assert!(frame.cost.iter().zip(&before[6]).all(|(a, b)| a.to_bits() == b.to_bits()), "{what}: a cost was written");
                 for row in 0..ph {
                     let given = bands.iter().position(|&b| b as usize == row / TILE);
@@ -2424,9 +2489,36 @@ mod tests {
                         let c = gpu::rgb9e5(words[src * 2]);
                         for k in 0..3 {
                             let sum = if fresh { c[k] } else { before[k][at] + c[k] };
-                            assert_eq!((frame.acc[k][at].to_bits(), frame.hdr[k][at].to_bits()), (sum.to_bits(), (sum * 0.25).to_bits()), "{what}: row {row}, pixel {x}, channel {k}");
+                            // (sums that are added to are written whatever is asked)
+                            let kept = if sums || !fresh { sum } else { before[k][at] };
+                            assert_eq!((frame.acc[k][at].to_bits(), frame.hdr[k][at].to_bits()), (kept.to_bits(), (sum * 0.25).to_bits()), "{what}: row {row}, pixel {x}, channel {k}");
                         }
                         assert_eq!(frame.ids[at], words[src * 2 + 1] as i32, "{what}: row {row}, pixel {x}: the object");
+                    }
+                }
+            }
+        }
+        // the sums left out, then made from the means: for 1, 2 and 4
+        // samples the sums themselves, for 3 within a part in a million
+        // (and the frame knows which bands they are, until they are made)
+        for samples in [1u32, 2, 4, 3] {
+            for (k, plane) in frame.acc.iter_mut().enumerate() {
+                plane.copy_from_slice(&before[k]);
+            }
+            merge(&mut frame, &words, &bands, true, 1.0 / samples as f32, false);
+            assert_eq!(frame.unsummed, bands);
+            assert!((0..pw).all(|x| frame.acc[0][x] == before[0][x]), "the sums were written");
+            restore_sums(&mut frame, samples);
+            assert!(frame.unsummed.is_empty());
+            for row in 0..ph {
+                let given = bands.iter().position(|&b| b as usize == row / TILE);
+                for x in 0..pw {
+                    let at = row * pw + x;
+                    for k in 0..3 {
+                        let want = given.map_or(before[k][at], |bi| gpu::rgb9e5(words[((bi * TILE + row % TILE) * pw + x) * 2])[k]);
+                        let got = frame.acc[k][at];
+                        let ok = if samples == 3 && given.is_some() { (got - want).abs() <= want.abs() * 1e-6 } else { got.to_bits() == want.to_bits() };
+                        assert!(ok, "{samples} samples: row {row}, pixel {x}, channel {k}: the sum made from the mean is {got}, not {want}");
                     }
                 }
             }
@@ -2439,7 +2531,7 @@ mod tests {
         {
             let [a0, a1, a2, h0, h1, h2] = &mut planes[..] else { unreachable!() };
             // SAFETY: AVX2 is what the crate is built for; nothing is written past the cache
-            unsafe { merge_row(&src, [&mut a0[..n], &mut a1[..n], &mut a2[..n]], [&mut h0[..n], &mut h1[..n], &mut h2[..n]], &mut ids[..n], false, 0.5, false) };
+            unsafe { merge_row(&src, [&mut a0[..n], &mut a1[..n], &mut a2[..n]], [&mut h0[..n], &mut h1[..n], &mut h2[..n]], &mut ids[..n], false, 0.5, true, false) };
         }
         for x in 0..n + 3 {
             let c = gpu::rgb9e5(src[(x * 2).min(n * 2 - 1)]);
@@ -2449,6 +2541,61 @@ mod tests {
             }
             assert_eq!(ids[x], if x < n { src[x * 2 + 1] as i32 } else { 77 }, "a row of 13: pixel {x}: the object");
         }
+    }
+
+    /// A moving view's pass leaves the sums of the GPU's rows unwritten;
+    /// a pass that adds to it all the same (the view standing still where
+    /// it stopped, in the same frame; or the moving view's own job drawn
+    /// again) has the sums it would have had: after as many passes the
+    /// sums, the means and the picture are those of a view that never
+    /// moved. And a still view's samples wait in its own frame while the
+    /// view moves at another size.
+    #[test]
+    fn sums_left_out_of_a_moving_pass_are_there_when_added_to() {
+        if Gpu::headless().is_err() {
+            eprintln!("no GPU: a moving view's sums are not tried");
+            return;
+        }
+        let sc = balls_scene(3);
+        let cam = Camera::new(Vec3::new(0.0, 1.2, 5.0), 0.0, -0.15, 55.0);
+        let s = Settings { device: Device::Gpu, ..Settings::default() };
+        assert!(s.accumulate && s.spp == 1);
+        let renderer = || Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+        // (one pass, of a moving view or a still one, at a size; the samples after it)
+        let pass = |r: &mut Renderer, live: bool, (w, h): (usize, usize)| {
+            r.view_kind(live, w, h);
+            r.render(&sc, &cam, &s, w, h, 1, &View::default(), &Waves::default());
+            assert!(r.stats.gpu_share > 0.99, "the GPU should draw it all");
+            r.stats.samples
+        };
+        let planes = |r: &Renderer| -> (Vec<u32>, Vec<u8>) {
+            let f = r.frame.as_ref().unwrap();
+            (f.acc.iter().chain(&f.hdr).flat_map(|p| p[..f.pw * f.ph].iter().map(|v| v.to_bits())).collect(), f.rgba())
+        };
+        let size = (96, 54);
+        // a view that never moved: four passes
+        let mut still = renderer();
+        assert_eq!((0..4).map(|_| pass(&mut still, false, size)).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(still.frame.as_ref().unwrap().unsummed.is_empty(), "a still view's sums are all written");
+        let want = planes(&still);
+        // the view moving (a pass, its sums left out), then still where it
+        // stopped: the still passes add to the moving one
+        let mut r = renderer();
+        assert_eq!(pass(&mut r, true, size), 1);
+        assert_eq!(r.frame.as_ref().unwrap().unsummed.len(), 64 / TILE, "a moving pass leaves the sums of the GPU's bands unwritten");
+        assert_eq!((0..3).map(|_| pass(&mut r, false, size)).collect::<Vec<_>>(), [2, 3, 4]);
+        assert!(r.frame.as_ref().unwrap().unsummed.is_empty());
+        assert!(planes(&r) == want, "still passes added to a moving one: not the sums of a view that never moved");
+        // the moving view's own job drawn again and again (nothing new came)
+        let mut r = renderer();
+        assert_eq!((0..4).map(|_| pass(&mut r, true, size)).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert!(planes(&r) == want, "a moving view's job drawn four times: not the sums of four still passes");
+        // two still passes, the view moving at another size (a frame of
+        // its own), still again: the still view's samples waited for it
+        let mut r = renderer();
+        assert_eq!([pass(&mut r, false, size), pass(&mut r, false, size), pass(&mut r, true, (64, 40)), pass(&mut r, true, (64, 40))], [1, 2, 1, 2]);
+        assert_eq!([pass(&mut r, false, size), pass(&mut r, false, size)], [3, 4]);
+        assert!(planes(&r) == want, "a still view gone on with after the view moved at another size: not the sums of four still passes");
     }
 
     /// (a helper, not a check) How long the GPU's rows take to merge into a
@@ -2465,16 +2612,17 @@ mod tests {
         for threads in [0usize, 1, 4] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
             pool.install(|| {
-                for (fresh, stream) in [(true, false), (true, true), (false, false), (false, true)] {
+                for (fresh, sums, stream) in [(true, true, false), (true, true, true), (true, false, false), (true, false, true), (false, true, false), (false, true, true)] {
                     let mut times: Vec<f32> = (0..40)
                         .map(|_| {
                             let t = Instant::now();
-                            merge_rows(&mut frame, &words, &bands, fresh, 0.5, stream);
+                            merge_rows(&mut frame, &words, &bands, fresh, 0.5, sums, stream);
                             t.elapsed().as_secs_f32() * 1000.0
                         })
                         .collect();
                     times.sort_by(f32::total_cmp);
-                    println!("{:2} threads, {}, {}: {:.2} ms ({:.2} megapixels)", rayon::current_num_threads(), if fresh { "sums begun   " } else { "sums added to" }, if stream { "past the cache" } else { "in the cache  " }, times[times.len() / 2], (frame.pw * frame.ph) as f32 / 1e6);
+                    let what = if !fresh { "sums added to   " } else if sums { "sums begun      " } else { "sums not written" };
+                    println!("{:2} threads, {what}, {}: {:.2} ms ({:.2} megapixels)", rayon::current_num_threads(), if stream { "past the cache" } else { "in the cache  " }, times[times.len() / 2], (frame.pw * frame.ph) as f32 / 1e6);
                 }
             });
         }
