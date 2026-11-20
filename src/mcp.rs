@@ -124,7 +124,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "screenshot",
-            "The viewer's current image (the 3D view, without the panels) as a PNG. Waits until the image shows the latest changes and has gathered `samples` samples (or `timeout` seconds pass). While something moves (objects falling, water) it is the picture as it is then, one sample, the view drawn whole for it (a moving view is otherwise drawn at fewer pixels).",
+            "The viewer's current image (the 3D view, without the panels) as a PNG. Waits until the image shows the latest changes and has gathered `samples` samples (or `timeout` seconds pass). While something moves (objects falling, water, an emitter's copies in flight) it is the picture as it is then, one sample, the view drawn whole for it (a moving view is otherwise drawn at fewer pixels); run_command pause holds the scene still, and the picture then gathers its samples.",
             json!({"type": "object", "properties": {"width": {"type": "integer", "description": "Scaled down to this width (default 800)."}, "samples": {"type": "integer", "description": "Wait for this many samples per pixel (default 16)."}, "timeout": {"type": "number", "description": "Seconds to wait at most (default 15)."}}}),
             "screenshot",
         ),

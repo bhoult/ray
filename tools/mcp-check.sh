@@ -27,6 +27,7 @@ printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/qu
 cp saves/playground.json "$tmp/first.json"
 cp saves/cornell.json "$tmp/second.json"
 cp saves/water.json "$tmp/water.json"
+cp saves/showcase.json "$tmp/showcase.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
 python3 - "$tmp" <<'PY'
@@ -188,6 +189,13 @@ reqs = [
     ("open_scene", {"path": f"{t}/water.json"}),
     ("wait", {"seconds": 6}),
     ("wait", {"seconds": 4}),
+    # (a scene whose emitter never rests, the showcase's fountain: a
+    # screenshot is of the picture as it is, at once, and of the view whole;
+    # it used to wait out its time for samples that never came)
+    ("open_scene", {"path": f"{t}/showcase.json"}),
+    ("wait", {"seconds": 1}),
+    ("screenshot", {"width": 160, "samples": 16, "timeout": 12}),
+    ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -229,7 +237,7 @@ dbus-run-session -- bash -c '
   RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" ./target/release/ray "$2/flame.json" > "$2/viewer2.log" 2>&1 &
   app=$!
   for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
-  timeout 150 ./target/release/ray mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  timeout 170 ./target/release/ray mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   kill $shell 2>/dev/null; wait $shell 2>/dev/null || true
 ' _ "$display" "$tmp" >/dev/null 2>&1 || true
@@ -443,6 +451,12 @@ b123, b124 = w123.get("shader_builds"), w124.get("shader_builds")
 check(122, "water opened", not err(122))
 check(123, f"its ducks coming, the GPU's kernels are begun for each set of shape structures ({b123} in the first 6 s, {w123.get('falling_objects')} things moving)", not err(123) and (b123 or 0) >= 4)
 check(124, f"and none again for a set the scene comes back to ({(b124 or 0) - (b123 or 0)} more in the next 4 s, {w124.get('falling_objects')} things moving)", not err(124) and b123 is not None and 0 <= (b124 or 0) - b123 <= 2 and (w124.get("falling_objects") or 0) > (w123.get("falling_objects") or 0))
+s128 = data(128) or {}
+view = s128.get("render_size") or [0, 0]
+m127 = re.search(r"the view drawn at (\d+)x(\d+)\), (\d+) samples", text(127))
+check(125, "the showcase opened, its fountain running", not err(125) and (data(125) or {}).get("file", "").endswith("showcase.json"))
+check(127, f"a screenshot of a scene whose emitter never rests comes at once, of the view whole ({text(127)})", not err(127) and m127 is not None and [int(m127[1]), int(m127[2])] == view and view[0] > 0 and int(m127[3]) <= 2 and "timeout" not in text(127))
+check(128, f"which is otherwise a moving view, at fewer pixels ({s128.get('moving_size')} of {view})", 0 < (s128.get("moving_size") or [0, 0])[0] * (s128.get("moving_size") or [0, 0])[1] < view[0] * view[1])
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
