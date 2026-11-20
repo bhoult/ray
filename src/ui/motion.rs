@@ -83,6 +83,137 @@ pub fn beat(last: std::time::Instant, now: std::time::Instant, tick: std::time::
     Some(if now < due + tick / 2 { due } else { now })
 }
 
+/// The least a scene that moves by itself is drawn at for long, as a
+/// fraction of the resolution each way. A moving view holds the frame rate
+/// at whatever fraction that takes, down to a fifth or a tenth, and for a
+/// view the user is moving that is the right price: it lasts as long as the
+/// movement. A scene that moves by itself (an emitter's copies in flight,
+/// a sea's waves) never stops, and a fifth of the resolution for good was
+/// the wrong price for smooth waves: the bonsai, whose lake moves, stood at
+/// 642 x 391 of a 4K view. So where only the scene moves and the frame rate
+/// would take the view under SELF_UNDER, it is drawn at SELF_FLOOR instead
+/// and given as many beats as a frame at that takes (`beats`): fewer
+/// pictures a second, each of the scene as it is then.
+pub const SELF_FLOOR: f32 = 0.4;
+/// (a little under the floor is let be: a scene that holds the rate at
+/// 0.36 would get half the pictures for a ninth more of the resolution)
+pub const SELF_UNDER: f32 = 0.34;
+/// The most beats a frame at the floor is given (ten pictures a second on
+/// a 60 Hz display; a scene slower than that is as slow as it is).
+pub const SELF_BEATS: u32 = 6;
+/// The share of what fewer beats would allow that a frame must fit in
+/// before it is given fewer.
+const SELF_ROOM: f32 = 0.95;
+
+/// What the render may take of a frame given `k` beats, where one beat
+/// allows it `budget` (SHARE of the beat: the window's part comes once).
+pub fn allowed(k: u32, budget: f32) -> f32 {
+    budget * (1.0 + (k.max(1) - 1) as f32 / SHARE)
+}
+
+/// The beats a frame at the floor fraction is given: `k` now, such a
+/// frame taking `ms` (the middle of the last few), one beat allowing
+/// `budget`. As many more as it takes when frames run late, one fewer when
+/// they would fit that with a little room (SELF_ROOM), so that a time at
+/// the edge does not send it back and forth.
+pub fn beats(k: u32, ms: f32, budget: f32) -> u32 {
+    let mut k = k.clamp(1, SELF_BEATS);
+    if !(ms > 0.0 && budget > 0.0) {
+        return k;
+    }
+    while k < SELF_BEATS && ms > allowed(k, budget) * LATE {
+        k += 1;
+    }
+    if k > 1 && ms < allowed(k - 1, budget) * SELF_ROOM {
+        k -= 1;
+    }
+    k
+}
+
+/// The floor under a scene that moves by itself (SELF_FLOOR): whether it
+/// holds, and the beats its frames are given.
+#[derive(Default)]
+pub struct Paced {
+    /// the floor holds: frames are drawn at the floor fraction, one every
+    /// `k` beats
+    pub on: bool,
+    pub k: u32,
+    /// the last such frames' times (milliseconds), and how many there were
+    /// (the first of them not timed)
+    recent: [f32; 5],
+    n: u32,
+    /// frames in a row, of the scene moving by itself, at a fraction under
+    /// SELF_UNDER
+    under: u32,
+}
+
+impl Paced {
+    /// The floor fraction where the settings allow `most` at the most.
+    pub fn floor(most: f32) -> f32 {
+        SELF_FLOOR.min(most)
+    }
+
+    /// A frame of a scene moving by itself was drawn the usual way, at the
+    /// fraction `scale` the frame rate takes. Under SELF_UNDER (of the
+    /// floor, where the settings allow less) for longer than the fraction
+    /// dips after a late frame (HOLD_FIRST frames), the floor takes over:
+    /// two beats to begin with, and as many more as its frames then take
+    /// (by the pixels it would be more than they need: a part of a frame's
+    /// time is not its pixels').
+    pub fn watch(&mut self, scale: f32, most: f32) {
+        if scale >= Paced::floor(most) * (SELF_UNDER / SELF_FLOOR) {
+            self.under = 0;
+            return;
+        }
+        self.under += 1;
+        if self.under > HOLD_FIRST && !self.on {
+            *self = Paced { on: true, k: 2, ..Paced::default() };
+        }
+    }
+
+    /// The view is moved, or changed (no longer the scene alone): the count
+    /// starts over; and the floor, if it holds, is let go where the frame
+    /// rate's fraction is no longer under it (`scale`: the controller's,
+    /// which such frames steer).
+    pub fn moved(&mut self, scale: f32, most: f32) {
+        self.under = 0;
+        if self.on && scale >= Paced::floor(most) * (SELF_UNDER / SELF_FLOOR) {
+            *self = Paced::default();
+        }
+    }
+
+    /// A frame at the floor fraction took `ms`, one beat allowing `budget`:
+    /// the beats follow the middle of the last few such times (one slow
+    /// frame says nothing). True when frames at the floor fit a single beat
+    /// with room: the floor is let go, and the frame rate's fraction goes
+    /// on from it.
+    pub fn frame(&mut self, ms: f32, budget: f32) -> bool {
+        if !(self.on && ms > 0.0 && budget > 0.0) {
+            return false;
+        }
+        // (the first frame of a size is the first into its buffers)
+        self.n += 1;
+        if self.n == 1 {
+            return false;
+        }
+        let timed = (self.n - 1) as usize;
+        self.recent[(timed - 1) % self.recent.len()] = ms;
+        if timed < 3 {
+            return false;
+        }
+        let mut last = self.recent;
+        let last = &mut last[..timed.min(self.recent.len())];
+        last.sort_by(f32::total_cmp);
+        let middle = last[last.len() / 2];
+        self.k = beats(self.k, middle, budget);
+        if self.k == 1 && middle < budget * SELF_ROOM {
+            *self = Paced::default();
+            return true;
+        }
+        false
+    }
+}
+
 pub struct Motion {
     /// the fraction of the still view's resolution, each way, a moving view
     /// is drawn at
@@ -311,6 +442,16 @@ impl Motion {
         self.fresh = false;
     }
 
+    /// Frames at the fraction `scale` are known to fit their time (they
+    /// were drawn so, for a scene moving by itself: `Paced`): the fraction
+    /// goes on from the step at or under it, with nothing held against
+    /// going up.
+    pub fn go_on_at(&mut self, scale: f32, most: f32) {
+        (self.ceiling, self.hold, self.held, self.retry) = (f32::INFINITY, 0, 0, false);
+        (self.first, self.timed) = (false, true);
+        self.set(self.fit(scale, most));
+    }
+
     fn set(&mut self, scale: f32) {
         self.scale = scale;
         self.n = 0;
@@ -321,6 +462,113 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The beats a frame at the floor is given follow what it takes: as
+    /// many as it needs when it runs late, one fewer only when it would fit
+    /// that with room, so a time near the edge keeps the beats it has; six
+    /// at the most.
+    #[test]
+    fn beats_follow_the_time_and_do_not_flip() {
+        let budget = 1000.0 / 60.0 * SHARE;
+        assert!((allowed(1, budget) - budget).abs() < 1e-3 && (allowed(2, budget) - (budget + 1000.0 / 60.0)).abs() < 1e-3);
+        // showcase at the floor of a 4K view takes 20 ms: two beats, and stays
+        assert_eq!((beats(1, 20.6, budget), beats(2, 20.6, budget), beats(3, 20.6, budget)), (2, 2, 2));
+        // the bonsai 42 ms: three
+        assert_eq!((beats(2, 42.3, budget), beats(3, 42.3, budget), beats(6, 42.3, budget)), (3, 3, 5));
+        assert_eq!(beats(5, 42.3, budget), 4, "one fewer at a time");
+        // near the edge of a beat: neither up from one nor down from two
+        for ms in [13.5, 13.8, 14.1] {
+            assert_eq!((beats(1, ms, budget), beats(2, ms, budget)), (1, 2), "{ms} ms");
+        }
+        assert_eq!((beats(2, 13.0, budget), beats(1, 14.5, budget)), (1, 2));
+        // slower than six beats: six, and as slow as it is
+        assert_eq!((beats(1, 500.0, budget), beats(6, 500.0, budget)), (6, 6));
+        // nothing timed: as it was
+        assert_eq!((beats(3, 0.0, budget), beats(0, 20.0, budget), beats(9, 0.0, budget)), (3, 2, 6));
+    }
+
+    /// The floor takes over when the frame rate's fraction stays under it
+    /// for longer than a dip lasts, not for a dip; its beats then follow
+    /// its frames' times; it is let go when frames at it fit one beat with
+    /// room, or when the view was moved to where the frame rate holds more.
+    #[test]
+    fn the_floor_under_a_scene_that_moves_by_itself() {
+        let budget = 1000.0 / 60.0 * SHARE;
+        let mut p = Paced::default();
+        // a little under the floor is let be, however long
+        for _ in 0..200 {
+            p.watch(0.353, 1.0);
+        }
+        assert!(!p.on);
+        // a dip after a late frame (HOLD_FIRST frames, then back up): no
+        for _ in 0..HOLD_FIRST {
+            p.watch(0.3, 1.0);
+        }
+        p.watch(0.42, 1.0);
+        for _ in 0..HOLD_FIRST {
+            p.watch(0.3, 1.0);
+        }
+        assert!(!p.on, "two dips are not a fraction that stays under");
+        // under for longer: the floor, two beats to begin with
+        p.watch(0.3, 1.0);
+        assert!(p.on && p.k == 2, "k {}", p.k);
+        let mut far = Paced::default();
+        for _ in 0..=HOLD_FIRST {
+            far.watch(0.2, 1.0);
+        }
+        assert!(far.on && far.k == 2);
+        // its frames take 42 ms: three beats after a few of them, and they
+        // stay three
+        for i in 0..20 {
+            assert!(!far.frame(42.3, budget));
+            assert_eq!(far.k, if i < 3 { 2 } else { 3 }, "frame {i}");
+        }
+        // (one slow frame changes nothing, nor two apart)
+        for ms in [70.0, 42.3, 42.3, 90.0, 42.3] {
+            assert!(!far.frame(ms, budget));
+            assert_eq!(far.k, 3);
+        }
+        // slower for good: four; and quicker again: back to three
+        for _ in 0..5 {
+            far.frame(52.0, budget);
+        }
+        assert_eq!(far.k, 4);
+        for _ in 0..5 {
+            far.frame(42.3, budget);
+        }
+        assert_eq!(far.k, 3);
+        // the view moved, and the frame rate's fraction is under still: it
+        // holds; moved to where the rate holds more: let go
+        far.moved(0.25, 1.0);
+        assert!(far.on && far.k == 3);
+        far.moved(0.38, 1.0);
+        assert!(!far.on);
+        // the scene grown light: frames at the floor fit one beat with
+        // room, and the floor says so (the fraction goes on from it)
+        for _ in 0..3 {
+            assert!(!p.frame(20.0, budget));
+        }
+        let mut handed = false;
+        for _ in 0..30 {
+            handed |= p.frame(9.0, budget);
+        }
+        assert!(handed && !p.on);
+        // where the settings allow less than the floor, that is the floor
+        assert_eq!((Paced::floor(1.0), Paced::floor(0.3)), (SELF_FLOOR, 0.3));
+        let mut low = Paced::default();
+        for _ in 0..200 {
+            low.watch(0.27, 0.3);
+        }
+        assert!(!low.on, "0.27 of an allowed 0.3 is a little under");
+        for _ in 0..=HOLD_FIRST {
+            low.watch(0.2, 0.3);
+        }
+        assert!(low.on);
+        // and the frame rate's fraction, handed the floor, goes on from it
+        let mut m = Motion { scale: 0.2, ceiling: 0.25, hold: 100, ..Motion::default() };
+        m.go_on_at(SELF_FLOOR, 1.0);
+        assert!(m.scale <= SELF_FLOOR && m.scale > SELF_FLOOR / STEP && !m.ceiling.is_finite() && m.hold == 0);
+    }
 
     /// Frames a little over the time allowed them (a twentieth; up to a
     /// tenth used to be let be) are late: the fraction comes down a step,

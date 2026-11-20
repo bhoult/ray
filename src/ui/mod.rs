@@ -858,6 +858,10 @@ pub struct App {
     /// hold the frame rate asked for (settings.motion_fps), and the size the
     /// last moving view went out at
     motion: motion::Motion,
+    /// the floor under a scene that moves by itself (motion::Paced), and
+    /// whether the moving job last posted was drawn at it
+    paced: motion::Paced,
+    paced_job: bool,
     /// the jobs up to this one were of the scene open before: what their
     /// passes took says nothing of this scene's frames
     motion_from: u64,
@@ -1131,6 +1135,8 @@ impl App {
             last_version: 0,
             last_trace: settings.trace_key(),
             motion: motion::Motion::unknown(),
+            paced: motion::Paced::default(),
+            paced_job: false,
             motion_from: 0,
             motion_size: (0, 0),
             last_post: Instant::now(),
@@ -1559,6 +1565,7 @@ impl App {
         // (and nothing is known of what its frames take: not from the
         // passes of the scene before that are still to come back, either)
         self.motion = motion::Motion::unknown();
+        self.paced = motion::Paced::default();
         self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
         self.say(format!("opened {}", self.path.display()));
@@ -2102,7 +2109,27 @@ impl App {
     /// (never more than the fixed one).
     fn motion_factor(&self) -> f32 {
         let most = self.settings.motion_scale.clamp(0.1, 1.0);
-        if self.motion_budget().is_some() { self.motion.scale.clamp(self.motion.floor().min(most), most) } else { most }
+        if self.motion_budget().is_none() {
+            return most;
+        }
+        // (a scene moving by itself, where the frame rate would take the
+        // view too far down: the floor, at fewer pictures a second)
+        if self.at_floor() {
+            return motion::Paced::floor(most);
+        }
+        self.motion.scale.clamp(self.motion.floor().min(most), most)
+    }
+
+    /// Whether only the scene is moving, by itself: the view is a moving
+    /// one for that alone (the camera and the document are as they were).
+    fn self_moving(&self) -> bool {
+        self.config.smooth_scene_motion && self.restless() && self.last_change.elapsed().as_secs_f32() >= 0.15
+    }
+
+    /// Whether the moving view is drawn at the floor under a scene that
+    /// moves by itself, one frame every `self.paced.k` beats.
+    fn at_floor(&self) -> bool {
+        self.paced.on && self.motion_budget().is_some() && self.self_moving()
     }
 
     /// The size a moving view is drawn at, for a view of `w` x `h` pixels.
@@ -4596,7 +4623,10 @@ impl App {
             // asked for: each is drawn once, so views posted any faster
             // would only be dropped, and the motion shown would be uneven
             if job.live && anew {
-                let (now, tick) = (Instant::now(), self.tick());
+                // (at the floor under a scene moving by itself: a frame
+                // every so many beats)
+                let floor = self.at_floor();
+                let (now, tick) = (Instant::now(), self.tick() * if floor { self.paced.k.max(1) } else { 1 });
                 // (at once while a screenshot waits: it is of the job posted
                 // in the frame that asked for it, with what was asked before it)
                 match motion::beat(self.last_post, now, tick, !self.shots.is_empty()) {
@@ -4607,6 +4637,7 @@ impl App {
                     }
                 }
                 self.motion_size = (w, h);
+                self.paced_job = floor;
             }
             self.posted += 1;
             if let Some(p) = &mut self.pace {
@@ -4922,7 +4953,22 @@ impl eframe::App for App {
                         self.motion.still(out.pass_ms / out.stats.spp.max(1) as f32);
                     }
                 } else if out.live && out.image.size == [self.motion_size.0.max(8), self.motion_size.1.max(8)] && out.image.size == <[usize; 2]>::from(self.motion_size_of(self.render_size)) {
-                    self.motion.frame(out.pass_ms, budget, most);
+                    if self.paced_job {
+                        // (a frame at the floor under a scene moving by
+                        // itself: its beats follow its time, and the frame
+                        // rate's fraction is left as it was, as it is
+                        // while the view is still)
+                        if self.paced.frame(out.pass_ms, budget) {
+                            self.motion.go_on_at(motion::Paced::floor(most), most);
+                        }
+                    } else {
+                        self.motion.frame(out.pass_ms, budget, most);
+                        if self.self_moving() {
+                            self.paced.watch(self.motion.scale, most);
+                        } else {
+                            self.paced.moved(self.motion.scale, most);
+                        }
+                    }
                 } else if out.live && self.motion.first() && self.render_size.0 * self.render_size.1 > 0 {
                     // (the scene's first moving frame, at another size than
                     // a moving view's: whole, for a screenshot. It says what

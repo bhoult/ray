@@ -70,8 +70,9 @@ pub struct Config {
     pub draft_flames: bool,
     /// a scene that moves by itself (an emitter's copies in flight, water
     /// with its waves moving) is drawn as a moving view is: at the frame
-    /// rate, at as many pixels as fit a frame (off: whole, as fast as that
-    /// comes)
+    /// rate, at as many pixels as fit a frame, though never for long at
+    /// under a third of the resolution each way (motion::Paced); off:
+    /// whole, as fast as that comes
     pub smooth_scene_motion: bool,
     /// the scenes last opened or saved, the latest first (File > Open
     /// recent): their files, whole paths
@@ -319,7 +320,7 @@ impl App {
                     c.still_share = (pct / 100.0).clamp(0.25, 1.0);
                 }
                 style::check(ui, "draft flames while dragging", "While a slider or a number of a fractal flame is dragged, the flame is drawn as a quick draft at every step (half its resolution, an eighth of its points: a fifth of the time, and a little out of focus), and in full when the drag is let go. Off: in full at every step, a tenth of a second or more each. Screenshots and videos rendered a frame at a time (steady recordings, a turntable) are of the flame in full either way; a recording of the window shows what the window shows.", &mut c.draft_flames);
-                style::check(ui, "smooth scene motion", "A scene that moves by itself (a fountain: an emitter's copies in flight; a sea with its waves moving) is drawn as a moving view is: at the frame rate, one sample a frame, and in a large view at as many pixels as fit a frame's time, so it is less sharp there for as long as it moves (Z holds the scene still, and the picture is whole and gathers samples). Off: always whole, as fast as that comes, which in a 4K view is a few pictures a second. Render > fast while moving, off, has every moving view drawn whole.", &mut c.smooth_scene_motion);
+                style::check(ui, "smooth scene motion", "A scene that moves by itself (a fountain: an emitter's copies in flight; a sea with its waves moving) is drawn as a moving view is: at the frame rate, one sample a frame, and in a large view at as many pixels as fit a frame's time, so it is less sharp there for as long as it moves (Z holds the scene still, and the picture is whole and gathers samples). Not at any price: where the frame rate would leave under a third of the resolution each way, the scene is drawn at two fifths of it and gets fewer pictures a second instead (every second or third frame of the display). Off: always whole, as fast as that comes, which in a 4K view is a few pictures a second. Render > fast while moving, off, has every moving view drawn whole.", &mut c.smooth_scene_motion);
             });
         });
         ui.add_space(8.0);

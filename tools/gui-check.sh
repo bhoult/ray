@@ -297,6 +297,37 @@ sea=$(grep "^pass:" "$tmp/sea.log" | tail -n +31 | awk '{ n++; if ($0 ~ /, movin
 set -- $sea
 if [ "$1" -gt 30 ] && [ "$2" -ge $(($1 * 9 / 10)) ] && [ "$3" -gt 0 ] && [ "$3" -lt 2407812 ] && [ "$(moving sea-pt 'Direct (Whitted)')" -gt 20 ] && [ "$(moving sea-pt 'Path traced (GI)')" -eq 0 ] && [ "$(still sea-pt 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/sea-pt.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a sea with its waves moving is drawn as a moving view ($2 of $1 passes moving ones, of $3 pixels at most of the view's 2407812), in direct light where it is path traced ($(moving sea-pt 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/sea-pt.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a sea with its waves moving: $2 of $1 passes moving ones, of $3 pixels at most; path traced: $(moving sea-pt 'Direct (Whitted)') moving direct, $(moving sea-pt 'Path traced (GI)') moving path traced, $(still sea-pt 'Path traced (GI)') still path traced passes"; fi
 
+# the floor under a scene that moves by itself: the bonsai, whose lake's
+# waves move, in a large window is not drawn at under a third of the view's
+# resolution each way for long (its frames are given more beats instead);
+# and with a key held the view is the frame rate's again, a frame every beat
+prefs "$tmp/floor"
+run floor saves/bonsai.json 300 RAY_TEST_CONFIG="$tmp/floor" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+prefs "$tmp/floor-held"
+run floor-held saves/bonsai.json 300 RAY_TEST_CONFIG="$tmp/floor-held" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:60-300 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+if said=$(python3 - "$tmp/floor.log" "$tmp/floor-held.log" <<'PY'
+import re, sys
+def passes(path):
+    t, rows = 0.0, []
+    for line in open(path):
+        m = re.search(r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, .*the pass ([\d.]+) ms, ([\d.]+) ms after the last", line)
+        if m:
+            t += float(m[4]) + float(m[5])
+            rows.append((t / 1000.0, int(m[1]) * int(m[2]), "moving" in m[3], float(m[4]) + float(m[5])))
+    return rows
+# (after the first seconds: the floor takes over once the frame rate's
+# fraction has stayed under it for half a second)
+alone = [r for r in passes(sys.argv[1]) if r[0] >= 2.5 and r[2]]
+held = [r for r in passes(sys.argv[2]) if r[0] >= 2.5 and r[2]]
+view = 2407812
+least = min((r[1] for r in alone), default=0)
+cycle = sorted(r[3] for r in held)[len(held) // 2] if held else 0.0
+ok = len(alone) >= 5 and least >= 0.34 * 0.34 * view and len(held) >= 30 and 0 < cycle < 25.0
+print(f"{len(alone)} frames of the bonsai with nothing held, of {least} pixels at the least ({(least / view) ** 0.5:.2f} of the view each way); a key held, a frame every {cycle:.1f} ms")
+sys.exit(0 if ok else 1)
+PY
+); then pass "a scene that moves by itself is not drawn too coarse for it ($said)"; else fail "the floor under a scene that moves by itself: $said"; fi
+
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
 # on the sky nothing changes
