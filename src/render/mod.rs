@@ -345,7 +345,10 @@ pub struct Frame {
     hdr: [Vec<f32>; 3],
     /// the object each primary ray hit (-1: sky)
     pub ids: Vec<i32>,
-    /// cycles spent on each pixel in the last traced frame
+    /// cycles spent on each pixel in the last traced frame: there only
+    /// while the cost heat map is shown (`heat_plane`), empty otherwise.
+    /// Nothing else reads it, and it is a ninth of a frame's memory (26 MB
+    /// of a 4K view's) that every pass of the CPU's wrote
     pub cost: Vec<f32>,
     /// 0xAARRGGBB, `pw` x `ph`
     pub out: Vec<u32>,
@@ -373,7 +376,7 @@ impl Frame {
             acc: [plane(), plane(), plane()],
             hdr: [plane(), plane(), plane()],
             ids: vec![-1; n],
-            cost: plane(),
+            cost: Vec::new(),
             out: vec![0u32; pw * ph],
             bloom: post::Bloom::new(pw, ph),
             unsummed: Vec::new(),
@@ -398,14 +401,35 @@ impl Frame {
                 v[n - slack..].fill(zero);
             }
         }
-        for plane in self.acc.iter_mut().chain(&mut self.hdr).chain([&mut self.cost]) {
+        for plane in self.acc.iter_mut().chain(&mut self.hdr) {
             fit(plane, n, 8, 0.0);
+        }
+        if !self.cost.is_empty() {
+            fit(&mut self.cost, n, 8, 0.0);
         }
         fit(&mut self.ids, n, 8, -1);
         fit(&mut self.out, pw * ph, 0, 0);
         self.bloom = post::Bloom::new(pw, ph);
         self.unsummed.clear();
         (self.w, self.h, self.pw, self.ph) = (w, h, pw, ph);
+    }
+
+    /// The pixels' cost plane: made (`on`, the cost heat map is shown) or
+    /// let go. True when it was not there and now is: nothing has been
+    /// written into it yet, so the pass at hand traces the image anew.
+    fn heat_plane(&mut self, on: bool) -> bool {
+        let n = self.pw * self.ph + 8;
+        match (on, self.cost.len() == n) {
+            (true, false) => {
+                self.cost = vec![0.0; n];
+                true
+            }
+            (false, _) if !self.cost.is_empty() => {
+                self.cost = Vec::new();
+                false
+            }
+            _ => false,
+        }
     }
 
     /// The visible pixels as RGBA bytes.
@@ -1064,11 +1088,16 @@ impl Renderer {
         let key = Key { pose: cam.pose(), s: s.trace_key(), env: scene.env, w, h, scene_id, waves: waves.clone(), timed: view.heat || view.profile };
         let debug = !matches!(s.mode, Mode::Direct | Mode::PathTrace);
         let accumulate = s.accumulate && !debug;
-        let fresh = !accumulate || self.key.as_ref() != Some(&key);
+        // (the cost heat map just turned on: its plane has nothing in it,
+        // and the CPU traces the image anew to fill it. It used to show
+        // what the last pass's CPU rows cost, the GPU's rows empty, and a
+        // view that had all its samples stayed so)
+        let heat_new = self.frame.as_mut().unwrap().heat_plane(view.heat);
+        let fresh = !accumulate || self.key.as_ref() != Some(&key) || heat_new;
         // not accumulating, a frame of an unchanged view is the same frame
         // again (the same jitter and seeds): done once it is traced (the
         // debug views ran CPU and GPU flat out redrawing it)
-        let done = !accumulate && self.key.as_ref() == Some(&key) && self.samples > 0;
+        let done = !accumulate && self.key.as_ref() == Some(&key) && self.samples > 0 && !heat_new;
         if fresh && !done {
             self.samples = 0;
         }
@@ -1364,7 +1393,9 @@ struct Planes<'a> {
     acc: [Shared<'a, f32>; 3],
     hdr: [Shared<'a, f32>; 3],
     ids: Shared<'a, i32>,
+    /// (only where `heat`: the plane is empty otherwise)
     cost: Shared<'a, f32>,
+    heat: bool,
     pw: usize,
 }
 
@@ -1397,6 +1428,7 @@ fn trace_pass(
         acc: [Shared::new(a0), Shared::new(a1), Shared::new(a2)],
         hdr: [Shared::new(h0), Shared::new(h1), Shared::new(h2)],
         ids: Shared::new(&mut frame.ids),
+        heat: !frame.cost.is_empty(),
         cost: Shared::new(&mut frame.cost),
         pw: frame.pw,
     };
@@ -1525,10 +1557,12 @@ fn render_rows(
             }
             let spent = vm::ticks() - c0;
             cycles += spent;
-            // SAFETY: as above
+            // SAFETY: as above (and the cost plane is there where `heat`)
             unsafe {
                 p.ids.slice(i, 8).copy_from_slice(&ids.to_array());
-                p.cost.slice(i, 8).fill(spent as f32 / 8.0);
+                if p.heat {
+                    p.cost.slice(i, 8).fill(spent as f32 / 8.0);
+                }
             }
             steps += st.to_array().iter().map(|&v| v.max(0) as u64).sum::<u64>();
         }
@@ -2391,6 +2425,49 @@ mod tests {
         assert_eq!(gpu(&kept), (4, 0));
     }
 
+    /// The pixels' cost plane is there only while the cost heat map is
+    /// shown. Turned on, the map is of a pass traced for it, every pixel's
+    /// cost in it, also where the view had all its samples (it stayed as
+    /// it was then, with whatever the plane last held); turned off, the
+    /// plane is let go and the image goes on gathering samples.
+    #[test]
+    fn the_cost_plane_is_there_while_the_heat_map_is() {
+        let sc = balls_scene(3);
+        let cam = Camera::new(Vec3::new(0.0, 1.2, 5.0), 0.0, -0.15, 55.0);
+        let s = Settings { device: Device::Cpu, max_samples: 2, ..Settings::default() };
+        // (each object's cost timed, as the viewer has it: the heat map
+        // then changes nothing in what is traced but who traces it)
+        let (plain, heat) = (View { profile: true, ..View::default() }, View { heat: true, profile: true, ..View::default() });
+        let mut r = Renderer::new();
+        let pass = |r: &mut Renderer, view: &View| {
+            r.render(&sc, &cam, &s, 96, 54, 1, view, &Waves::default());
+            let f = r.frame.as_ref().unwrap();
+            (r.stats.samples, r.stats.traced, f.cost.len(), f.cost.iter().filter(|&&c| c > 0.0).count())
+        };
+        // two samples, and the view has them all: nothing is traced, and
+        // there is no cost plane
+        assert_eq!([pass(&mut r, &plain), pass(&mut r, &plain), pass(&mut r, &plain)], [(1, true, 0, 0), (2, true, 0, 0), (2, false, 0, 0)]);
+        // the heat map on: a pass traced for it, anew, with a cost for
+        // every pixel of the picture
+        let (samples, traced, len, with_cost) = pass(&mut r, &heat);
+        let f = r.frame.as_ref().unwrap();
+        assert_eq!((samples, traced, len), (1, true, f.pw * f.ph + 8));
+        assert!(with_cost >= 96 * 54, "{with_cost} pixels with a cost");
+        // it goes on gathering (the plane kept), and stops with its samples
+        assert_eq!([pass(&mut r, &heat).0, pass(&mut r, &heat).0], [2, 2]);
+        assert!(!r.stats.traced && r.frame.as_ref().unwrap().cost.len() == len);
+        // off: the plane is let go, and nothing is started over
+        assert_eq!(pass(&mut r, &plain), (2, false, 0, 0));
+        // and where nothing is gathered (a view of the normals), the map
+        // turned on is traced for all the same
+        let normals = Settings { mode: Mode::Normals, ..s };
+        r.render(&sc, &cam, &normals, 96, 54, 1, &plain, &Waves::default());
+        r.render(&sc, &cam, &normals, 96, 54, 1, &plain, &Waves::default());
+        assert!(!r.stats.traced, "the same view of the normals again is not traced again");
+        r.render(&sc, &cam, &normals, 96, 54, 1, &heat, &Waves::default());
+        assert!(r.stats.traced && r.frame.as_ref().unwrap().cost.iter().any(|&c| c > 0.0));
+    }
+
     /// A scene too large for a GPU buffer stays refused when a kernel that
     /// was being built for the scene before it is done (put to use, it
     /// would have the GPU draw the large scene from the buffers of the one
@@ -2464,6 +2541,7 @@ mod tests {
         }
         // (what the planes hold before: the three sums, the three means, the costs)
         let n = pw * ph + 8;
+        assert!(frame.cost.is_empty() && frame.heat_plane(true) && frame.cost.len() == n, "the cost plane is made when asked for");
         let before: Vec<Vec<f32>> = (0..7).map(|plane| (0..n).map(|i| ((i * 7 + plane * 13) % 97) as f32 * 0.25 + 0.125).collect()).collect();
         for (fresh, sums, stream) in [(true, true, false), (true, true, true), (false, true, false), (false, true, true), (true, false, false), (true, false, true), (false, false, false), (false, false, true)] {
             {
