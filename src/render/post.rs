@@ -69,36 +69,39 @@ pub(crate) struct Twinkle<'a> {
 
 pub(crate) fn run(s: &Settings, frame: &mut Frame, edge_aa: bool, tw: Option<&Twinkle>) {
     let (w, h) = (frame.pw, frame.ph);
-    let Frame { hdr, out, bloom, ids, .. } = frame;
-    let hdr = [&hdr[0][..], &hdr[1][..], &hdr[2][..]];
+    // (a pixel's colour is its samples' sum times `inv`: multiplied where
+    // it is read, here, instead of kept in planes of its own)
+    let Frame { acc, inv, out, bloom, ids, .. } = frame;
+    let (sums, inv) = ([&acc[0][..], &acc[1][..], &acc[2][..]], *inv);
     if s.bloom {
-        downsample4(&hdr, w, s.bloom_threshold.max(0.0), &mut bloom.l0);
+        downsample4(&sums, inv, w, s.bloom_threshold.max(0.0), &mut bloom.l0);
         blur(&mut bloom.l0);
         downsample2(&mut bloom.l0, &mut bloom.l1);
         blur(&mut bloom.l1);
     }
-    composite(s, &hdr, bloom, w, h, out, edge_aa, ids, tw);
+    composite(s, &sums, inv, bloom, w, h, out, edge_aa, ids, tw);
 }
 
 /// The debug views: the HDR values straight to 8 bits (`gamma`: square root).
 pub(crate) fn plain(frame: &mut Frame, gamma: bool) {
     let w = frame.pw;
-    let Frame { hdr, out, .. } = frame;
+    let Frame { acc, inv, out, .. } = frame;
+    let inv = *inv;
     out.par_chunks_mut(w).enumerate().for_each(|(row, dst)| {
         for (x, d) in dst.iter_mut().enumerate() {
             let i = row * w + x;
-            let f = |v: f32| {
-                let v = v.clamp(0.0, 1.0);
+            let f = |sum: f32| {
+                let v = (sum * inv).clamp(0.0, 1.0);
                 ((if gamma { v.sqrt() } else { v }) * 255.0 + 0.5) as u32
             };
-            *d = 0xff00_0000 | f(hdr[0][i]) << 16 | f(hdr[1][i]) << 8 | f(hdr[2][i]);
+            *d = 0xff00_0000 | f(acc[0][i]) << 16 | f(acc[1][i]) << 8 | f(acc[2][i]);
         }
     });
 }
 
 /// Level 0: the 4 x 4 average of the HDR image, soft-thresholded: what is
 /// brighter than `threshold` (HDR luminance) blooms.
-fn downsample4(hdr: &[&[f32]; 3], w: usize, threshold: f32, l: &mut Level) {
+fn downsample4(sums: &[&[f32]; 3], inv: f32, w: usize, threshold: f32, l: &mut Level) {
     let (stride, lw) = (l.stride, l.w);
     let [c0, c1, c2] = &mut l.c;
     let out = [Shared::new(c0), Shared::new(c1), Shared::new(c2)];
@@ -117,7 +120,7 @@ fn downsample4(hdr: &[&[f32]; 3], w: usize, threshold: f32, l: &mut Level) {
             for (ch, a) in avg.iter_mut().enumerate() {
                 let base = row * 4 * w + oct * 32;
                 let sum = |k: usize| {
-                    let at = |y: usize| F8::load(&hdr[ch][base + y * w + k * 8..]);
+                    let at = |y: usize| F8::load(&sums[ch][base + y * w + k * 8..]) * inv;
                     at(0) + at(1) + at(2) + at(3)
                 };
                 let h1 = sum(0).hadd(sum(1));
@@ -227,7 +230,10 @@ fn lerp_rows(l: &Level, scale: usize, row: usize, buf: &mut [f32]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn composite(s: &Settings, hdr: &[&[f32]; 3], bloom: &Bloom, w: usize, h: usize, out: &mut [u32], edge_aa: bool, ids: &[i32], tw: Option<&Twinkle>) {
+#[allow(clippy::too_many_arguments)]
+fn composite(s: &Settings, sums: &[&[f32]; 3], inv: f32, bloom: &Bloom, w: usize, h: usize, out: &mut [u32], edge_aa: bool, ids: &[i32], tw: Option<&Twinkle>) {
+    // (a pixel's colour: its samples' sum times `inv`)
+    let hdr_at = |p: &[f32], i: isize| load_at(p, i) * inv;
     let (l0, l1) = (&bloom.l0, &bloom.l1);
     let lanes = F8::iota();
     let (i4, j4) = (I8::from_array([0, 0, 1, 1, 1, 1, 2, 2]), I8::from_array([1, 1, 2, 2, 2, 2, 3, 3]));
@@ -263,8 +269,8 @@ fn composite(s: &Settings, hdr: &[&[f32]; 3], bloom: &Bloom, w: usize, h: usize,
             if edge_aa {
                 // ---- edge anti-aliasing on the HDR image
                 let luma = |i: isize| {
-                    let ld = |p: &[f32]| load_at(p, i);
-                    ld(hdr[0]) * 0.3 + ld(hdr[1]) * 0.6 + ld(hdr[2]) * 0.1
+                    let ld = |p: &[f32]| hdr_at(p, i);
+                    ld(sums[0]) * 0.3 + ld(sums[1]) * 0.6 + ld(sums[2]) * 0.1
                 };
                 let l_c = luma(ix as isize);
                 let (l_u, l_d) = (luma(iu as isize), luma(id as isize));
@@ -277,15 +283,15 @@ fn composite(s: &Settings, hdr: &[&[f32]; 3], bloom: &Bloom, w: usize, h: usize,
                 let curve_h = (l_l + l_r - l_c - l_c).abs();
                 let along_x = curve_h.lt(curve_v);
                 for ch in 0..3 {
-                    let c = load_at(hdr[ch], ix as isize);
-                    let ns = load_at(hdr[ch], iu as isize) + load_at(hdr[ch], id as isize);
-                    let ew = load_at(hdr[ch], ix as isize - 1) + load_at(hdr[ch], ix as isize + 1);
+                    let c = hdr_at(sums[ch], ix as isize);
+                    let ns = hdr_at(sums[ch], iu as isize) + hdr_at(sums[ch], id as isize);
+                    let ew = hdr_at(sums[ch], ix as isize - 1) + hdr_at(sums[ch], ix as isize + 1);
                     let avg = F8::select(along_x, ns, ew) * 0.5;
                     col[ch] = (avg - c).mul_add(weight, c);
                 }
             } else {
                 for ch in 0..3 {
-                    col[ch] = F8::load(&hdr[ch][ix..]);
+                    col[ch] = F8::load(&sums[ch][ix..]) * inv;
                 }
             }
             // ---- twinkling stars, where the sky shows
