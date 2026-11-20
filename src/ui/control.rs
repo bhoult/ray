@@ -341,6 +341,12 @@ impl App {
             "moving_size": self.motion_size_of(self.render_size),
             // (and with how many bounces: `motion_bounces` at most)
             "moving_bounces": self.settings.moving_bounces(),
+            // (the scene is moving by itself: an emitter's copies in
+            // flight, water moving; and, where the view is drawn at the
+            // floor under such a scene, how many beats each frame is
+            // given: 0 otherwise, a frame every beat)
+            "scene_moving": self.restless(),
+            "floor_beats": if self.at_floor() { self.paced.k } else { 0 },
             "device": self.settings.device.label(),
             "falling_objects": self.world.bodies.len(),
             "moving": self.world.bodies.iter().map(|b| json!({
