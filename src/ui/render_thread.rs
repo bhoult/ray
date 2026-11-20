@@ -75,8 +75,10 @@ pub struct Output {
     pub scene_id: u64,
     /// the job's serial
     pub serial: u64,
-    /// the GPU's state: its name, and an error when it cannot render
-    pub gpu: Option<(String, Option<String>, f32, bool)>,
+    /// the GPU's state: its name, an error when it cannot render, how long
+    /// its last kernel took to build (ms), whether it waits for one, and
+    /// how many it has begun
+    pub gpu: Option<(String, Option<String>, f32, bool, u32)>,
     /// the job's `live`, and how long its pass took on this thread, all of
     /// it (trace, post, the pixels handed over), milliseconds
     pub live: bool,
@@ -353,7 +355,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
                 prices: renderer.prices.clone(),
                 scene_id: job.scene_id,
                 serial: job.serial,
-                gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling())),
+                gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling(), g.kernel_builds)),
                 live: job.live,
                 pass_ms: started.elapsed().as_secs_f32() * 1000.0,
             };

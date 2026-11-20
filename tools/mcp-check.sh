@@ -13,7 +13,9 @@
 # second viewer in which the pointer counts as at work on something all the
 # time (RAY_TEST_DRAFT), on a scene with a fractal flame: a change of the
 # flame shows as a quick draft, and a screenshot and a video are of the
-# flame in full.
+# flame in full. And water, whose ducks take the scene round three sets of
+# shape structures: the GPU's kernels are built once for each, not at every
+# change.
 # Exit 1 when an answer is wrong.
 #   tools/mcp-check.sh
 set -euo pipefail
@@ -24,6 +26,7 @@ mkdir -p "$tmp/ray"
 printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/quicksave.json" }\n' "$tmp" "$tmp" "$tmp" > "$tmp/ray/config.json"
 cp saves/playground.json "$tmp/first.json"
 cp saves/cornell.json "$tmp/second.json"
+cp saves/water.json "$tmp/water.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
 python3 - "$tmp" <<'PY'
@@ -179,6 +182,12 @@ reqs = [
     ("viewer_status", {}),
     ("set_render_settings", {"set": {"motion_bounces": 0}}),
     ("viewer_status", {}),
+    # (water: a duck comes every 1.25 s, growing in, flying and landing,
+    # each another shape structure. The first seconds see every set there
+    # is; after them no kernel is begun, where two were at every change)
+    ("open_scene", {"path": f"{t}/water.json"}),
+    ("wait", {"seconds": 6}),
+    ("wait", {"seconds": 4}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -220,7 +229,7 @@ dbus-run-session -- bash -c '
   RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" ./target/release/ray "$2/flame.json" > "$2/viewer2.log" 2>&1 &
   app=$!
   for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
-  timeout 120 ./target/release/ray mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  timeout 150 ./target/release/ray mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   kill $shell 2>/dev/null; wait $shell 2>/dev/null || true
 ' _ "$display" "$tmp" >/dev/null 2>&1 || true
@@ -429,6 +438,11 @@ check(115, "drafts over: the flame is drawn in full by itself", drafts(115) == 0
 check(117, "and a change of it is in full at once", not err(116) and drafts(117) == 0)
 check(119, "with 8 bounces set, a moving frame is traced with 4", not err(118) and (data(118) or {}).get("bounces") == 8 and (data(119) or {}).get("moving_bounces") == 4)
 check(121, "and with all 8 when motion_bounces is 0", not err(120) and (data(120) or {}).get("motion_bounces") == 0 and (data(121) or {}).get("moving_bounces") == 8)
+w123, w124 = data(123) or {}, data(124) or {}
+b123, b124 = w123.get("shader_builds"), w124.get("shader_builds")
+check(122, "water opened", not err(122))
+check(123, f"its ducks coming, the GPU's kernels are begun for each set of shape structures ({b123} in the first 6 s, {w123.get('falling_objects')} things moving)", not err(123) and (b123 or 0) >= 4)
+check(124, f"and none again for a set the scene comes back to ({(b124 or 0) - (b123 or 0)} more in the next 4 s, {w124.get('falling_objects')} things moving)", not err(124) and b123 is not None and 0 <= (b124 or 0) - b123 <= 2 and (w124.get("falling_objects") or 0) > (w123.get("falling_objects") or 0))
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:

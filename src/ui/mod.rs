@@ -744,7 +744,7 @@ pub struct App {
     last_job: Option<Job>,
     texture: Option<egui::TextureHandle>,
     /// the GPU's name, error and shader build time, as the render thread last reported
-    gpu_state: Option<(String, Option<String>, f32, bool)>,
+    gpu_state: Option<(String, Option<String>, f32, bool, u32)>,
     /// the last frame shown (for screenshots)
     shown: Option<Arc<egui::ColorImage>>,
     stats: FrameStats,

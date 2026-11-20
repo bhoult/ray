@@ -58,15 +58,15 @@ impl App {
                 style::check(ui, "cost heat map", "Show how many CPU cycles each pixel took instead of the image, with the current lighting mode: bright = expensive (H).", &mut self.heat);
             });
             match &self.gpu_state {
-                Some((name, None, _, true)) => {
+                Some((name, None, _, true, _)) => {
                     style::note(ui, format!("GPU: {name} (building its shader; the CPU renders meanwhile)"))
                         .on_hover_text("The first time a shader is built takes the graphics driver several seconds; it keeps it, so the next time is quick. The shader changes when the scene gains a new kind of shape tree, or with a new build of ray.");
                 }
-                Some((name, None, ms, false)) => {
+                Some((name, None, ms, false, _)) => {
                     style::note(ui, format!("GPU: {name} (shader built in {ms:.0} ms)"))
                         .on_hover_text("The GPU renderer's shader is rebuilt only when the scene gains a new kind of shape tree; changing numbers never rebuilds it.");
                 }
-                Some((name, Some(e), _, _)) => {
+                Some((name, Some(e), _, _, _)) => {
                     ui.colored_label(style::ERROR, format!("GPU ({name}) cannot render this scene: {e}"));
                 }
                 None => {}

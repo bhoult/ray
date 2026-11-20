@@ -52,6 +52,50 @@ pub struct Spec {
 /// where the platform does not bound buffer reads itself they are wgpu's.
 const CHECKS: wgpu::ShaderRuntimeChecks = wgpu::ShaderRuntimeChecks { bounds_checks: true, force_loop_bounding: false };
 
+/// How many shader texts' kernels are kept beside the ones in use. A scene
+/// whose structures go back and forth finds its kernels built: an emitter's
+/// objects growing in (water's ducks go round three texts, three times a
+/// second), an edit undone and redone, an object hidden and shown.
+pub(crate) const KEPT: usize = 8;
+
+/// How many kernels are built at once at most (a build cannot be stopped,
+/// and a cold one takes the driver seconds on a core): past that, a new one
+/// waits for a frame on which fewer run.
+const BUILDS: usize = 16;
+
+/// The kernels built from one generated shader text: the general one, and
+/// the ones built for a mode (None: its build failed, and the general one
+/// draws it).
+#[derive(Default)]
+struct Kernels {
+    general: Option<wgpu::ComputePipeline>,
+    special: std::collections::HashMap<Spec, Option<wgpu::ComputePipeline>>,
+}
+
+impl Kernels {
+    /// Whether any kernel is built.
+    fn any(&self) -> bool {
+        self.general.is_some() || self.special.values().any(Option::is_some)
+    }
+
+    /// The kernel that draws `spec`: its own, else the general one.
+    fn of(&self, spec: Spec) -> Option<&wgpu::ComputePipeline> {
+        self.special.get(&spec).and_then(Option::as_ref).or(self.general.as_ref())
+    }
+
+    fn put(&mut self, spec: Option<Spec>, kernel: wgpu::ComputePipeline) {
+        match spec {
+            None => self.general = Some(kernel),
+            Some(s) => _ = self.special.insert(s, Some(kernel)),
+        }
+    }
+}
+
+/// How many distinct distance-program structures a generated text has.
+fn structures_in(generated: &str) -> usize {
+    generated.matches("_t(p0").count()
+}
+
 /// A pipeline being built on a thread: for which generated shader text and
 /// mode (None: the general kernel), since when, and where it arrives.
 struct Compile {
@@ -79,15 +123,20 @@ pub struct Gpu {
     pub name: String,
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
-    /// the general kernel, and the ones built for a mode (None: its build
-    /// failed, and the general one draws it)
-    pipeline: Option<wgpu::ComputePipeline>,
-    special: std::collections::HashMap<Spec, Option<wgpu::ComputePipeline>>,
-    /// the kernels being built (at most one general and one for a mode),
-    /// the generated text the current scene needs, and the last frame's mode
+    /// the kernels in use: those of `generated`
+    now: Kernels,
+    /// the kernels of other texts, each under its own: the KEPT last in use
+    /// (the last of them last)
+    kept: Vec<(String, Kernels)>,
+    /// the kernels being built (of one text, at most one general and one
+    /// for a mode; those of a text the scene has left are built to the end,
+    /// and kept), the generated text the current scene needs, and the last
+    /// frame's mode
     compiling: Vec<Compile>,
     want: String,
     spec: Option<Spec>,
+    /// how many kernels have been begun
+    pub kernel_builds: u32,
     /// build shaders on a thread and report not ready meanwhile (the viewer
     /// renders on the CPU until then: a cold build takes seconds), then the
     /// kernel for the mode, while the general one draws; off, the build
@@ -96,7 +145,8 @@ pub struct Gpu {
     /// build kernels for the mode (off: the general kernel draws every mode;
     /// RAY_GENERAL_KERNEL in the environment, for comparing the two)
     pub specialize: bool,
-    /// the generated part of the current kernels' shader
+    /// the generated part of the shader of the kernels in use (empty while
+    /// there are none)
     generated: String,
     scene_buf: Option<wgpu::Buffer>,
     terrain_buf: Option<wgpu::Buffer>,
@@ -128,6 +178,8 @@ pub struct Gpu {
     /// edit that leaves them be writes only the first part)
     surfaces: Option<codegen::Surfaces>,
     scene_id: u64,
+    /// the most bytes one buffer may be (the device's limit)
+    max_buffer: usize,
     pub error: Option<String>,
     pub compile_ms: f32,
     /// distinct distance-program structures in the shader
@@ -180,16 +232,18 @@ impl Gpu {
             mapped_at_creation: false,
         });
         Gpu {
+            max_buffer: device.limits().max_storage_buffer_binding_size as usize,
             device,
             queue,
             name,
             layout,
             pipeline_layout,
-            pipeline: None,
-            special: Default::default(),
+            now: Kernels::default(),
+            kept: Vec::new(),
             compiling: Vec::new(),
             want: String::new(),
             spec: None,
+            kernel_builds: 0,
             background: false,
             specialize: std::env::var_os("RAY_GENERAL_KERNEL").is_none(),
             generated: String::new(),
@@ -251,21 +305,32 @@ impl Gpu {
         }
         self.scene_id = scene_id;
         let up = codegen::build(scene, &self.terrains, &self.grids, self.terrain_room, self.surfaces.as_ref());
-        let max = self.device.limits().max_storage_buffer_binding_size as usize;
+        let max = self.max_buffer;
         let words = up.surfaces.end();
         if up.terrain.len() * 4 > max || words * 4 > max {
             // (the bigger of the two is the one that does not fit)
             let mb = (up.terrain.len().max(words) * 4) >> 20;
             self.error = Some(format!("scene too large for one GPU buffer ({mb} MB, at most {} MB)", max >> 20));
-            self.pipeline = None;
-            self.special.clear();
+            // (no kernels are in use, and none is wanted: one still being
+            // built for the scene before is kept when it is done, not put
+            // to use, which would have the GPU draw this scene from the
+            // buffers of that one)
+            self.set_aside();
+            self.want.clear();
             return false;
         }
-        self.want = up.generated.clone();
-        if up.generated != self.generated || self.pipeline.is_none() && self.special.is_empty() {
-            // these structures need kernels of their own: none until one is built
-            self.pipeline = None;
-            self.special.clear();
+        if up.generated != self.want {
+            self.want.clone_from(&up.generated);
+        }
+        if up.generated != self.generated || !self.now.any() {
+            // these structures need kernels of their own: the ones built for
+            // them before, if they are kept still, else none until one is
+            // built (the ones in use are kept under their own text)
+            self.set_aside();
+            if let Some(i) = self.kept.iter().position(|k| k.0 == up.generated) {
+                (self.generated, self.now) = self.kept.remove(i);
+                self.structures = structures_in(&self.generated);
+            }
             self.error = None;
         }
         self.kernels(spec);
@@ -322,7 +387,32 @@ impl Gpu {
 
     /// The kernel that draws `spec`: its own, else the general one.
     fn kernel(&self, spec: Spec) -> Option<&wgpu::ComputePipeline> {
-        self.special.get(&spec).and_then(Option::as_ref).or(self.pipeline.as_ref())
+        self.now.of(spec)
+    }
+
+    /// The kernels in use are no longer the scene's: they are kept under
+    /// their text, for a scene that comes back to these structures (the
+    /// KEPT last in use), and none are in use.
+    fn set_aside(&mut self) {
+        let (text, kernels) = (std::mem::take(&mut self.generated), std::mem::take(&mut self.now));
+        if kernels.any() {
+            self.keep(text).1 = kernels;
+        }
+    }
+
+    /// The place among the kept for the kernels of `text` (the last used:
+    /// with more than KEPT, the one longest unused goes).
+    fn keep(&mut self, text: String) -> &mut (String, Kernels) {
+        if let Some(i) = self.kept.iter().position(|k| k.0 == text) {
+            let k = self.kept.remove(i);
+            self.kept.push(k);
+        } else {
+            if self.kept.len() >= KEPT {
+                self.kept.remove(0);
+            }
+            self.kept.push((text, Kernels::default()));
+        }
+        self.kept.last_mut().unwrap()
     }
 
     /// Builds what `spec` needs and has not got: in the background the
@@ -333,9 +423,9 @@ impl Gpu {
         if self.error.is_some() {
             return;
         }
-        let missing = self.specialize && !self.special.contains_key(&spec);
+        let missing = self.specialize && !self.now.special.contains_key(&spec);
         if self.background {
-            if self.pipeline.is_none() {
+            if self.now.general.is_none() {
                 self.start(None);
             }
             if missing {
@@ -352,16 +442,17 @@ impl Gpu {
     }
 
     /// Starts building the kernel for `spec` (None: the general one) on a
-    /// thread, unless one of its sort is being built already: then the next
-    /// frame asks again.
+    /// thread, unless one of its sort is being built for these structures
+    /// already, or BUILDS are being built: then the next frame asks again.
     fn start(&mut self, spec: Option<Spec>) {
-        // (a build for structures no longer wanted cannot be stopped: its
-        // result is dropped)
+        // (a build for structures the scene has left cannot be stopped: it
+        // runs on, and what it makes is kept for a scene that comes back to
+        // them; `poll`)
         let want = &self.want;
-        self.compiling.retain(|c| c.generated == *want);
-        if self.compiling.iter().any(|c| c.spec.is_some() == spec.is_some()) {
+        if self.compiling.len() >= BUILDS || self.compiling.iter().any(|c| c.generated == *want && c.spec.is_some() == spec.is_some()) {
             return;
         }
+        self.kernel_builds += 1;
         let (device, layout, generated) = (self.device.clone(), self.pipeline_layout.clone(), self.want.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let started = Instant::now();
@@ -392,14 +483,17 @@ impl Gpu {
     /// Builds the kernel for `spec` (None: the general one) and waits for it.
     fn build_now(&mut self, spec: Option<Spec>) {
         self.start(spec);
-        if let Some(i) = self.compiling.iter().position(|c| c.spec == spec) {
+        if let Some(i) = self.compiling.iter().position(|c| c.generated == self.want && c.spec == spec) {
             let c = self.compiling.swap_remove(i);
             let r = c.rx.lock().unwrap().recv().unwrap_or_else(|_| Err("shader build failed".into()));
             self.install(c, r);
         }
     }
 
-    /// Takes the finished background builds the scene still needs.
+    /// Takes the finished background builds: those the scene needs are put
+    /// to use, and those of structures it has left are kept under their
+    /// text (a kernel that was built; one that failed is tried again, and
+    /// says so, when the scene needs it).
     fn poll(&mut self) {
         let mut i = 0;
         while i < self.compiling.len() {
@@ -408,8 +502,11 @@ impl Gpu {
                 Err(std::sync::mpsc::TryRecvError::Empty) => i += 1,
                 r => {
                     let c = self.compiling.swap_remove(i);
+                    let r = r.unwrap_or_else(|_| Err("shader build failed".into()));
                     if c.generated == self.want {
-                        self.install(c, r.unwrap_or_else(|_| Err("shader build failed".into())));
+                        self.install(c, r);
+                    } else if let Ok(kernel) = r {
+                        self.keep(c.generated).1.put(c.spec, kernel);
                     }
                 }
             }
@@ -420,13 +517,10 @@ impl Gpu {
         let ms = c.started.elapsed().as_secs_f32() * 1000.0;
         match (r, c.spec) {
             (Ok(p), spec) => {
-                let first = self.pipeline.is_none() && self.special.values().all(Option::is_none);
-                match spec {
-                    None => self.pipeline = Some(p),
-                    Some(s) => _ = self.special.insert(s, Some(p)),
-                }
+                let first = !self.now.any();
+                self.now.put(spec, p);
                 self.compile_ms = ms;
-                self.structures = c.generated.matches("_t(p0").count();
+                self.structures = structures_in(&c.generated);
                 self.generated = c.generated;
                 self.error = None;
                 let which = if spec.is_some() { "the kernel for this mode and lighting" } else { "the general kernel" };
@@ -439,12 +533,11 @@ impl Gpu {
             (Err(e), Some(s)) => {
                 // (the general kernel draws it)
                 eprintln!("ray: GPU kernel for this mode and lighting not built ({e}); the general one draws it");
-                self.special.insert(s, None);
+                self.now.special.insert(s, None);
             }
             (Err(e), None) => {
                 self.error = Some(e);
-                self.pipeline = None;
-                self.special.clear();
+                self.now = Kernels::default();
                 self.generated.clear();
             }
         }
@@ -454,7 +547,19 @@ impl Gpu {
     /// (else the general one does).
     #[cfg(test)]
     pub fn special_ready(&self) -> bool {
-        self.spec.is_some_and(|s| self.special.get(&s).is_some_and(Option::is_some))
+        self.spec.is_some_and(|s| self.now.special.get(&s).is_some_and(Option::is_some))
+    }
+
+    /// How many kernels are being built.
+    #[cfg(test)]
+    pub fn building(&self) -> usize {
+        self.compiling.len()
+    }
+
+    /// The most bytes one buffer may be: `bytes`, or the device's limit.
+    #[cfg(test)]
+    pub fn limit_buffers(&mut self, bytes: Option<usize>) {
+        self.max_buffer = bytes.unwrap_or(self.device.limits().max_storage_buffer_binding_size as usize);
     }
 
     /// Whether the GPU is waiting for a shader built in the background: it

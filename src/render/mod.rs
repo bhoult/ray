@@ -2117,6 +2117,155 @@ mod tests {
         }
     }
 
+    /// A scene of `balls` balls in one union on a floor: every count is
+    /// another shape structure, so another shader text.
+    fn balls_scene(balls: usize) -> Scene {
+        let children: Vec<serde_json::Value> = (0..balls).map(|i| serde_json::json!({ "type": "sphere", "radius": 0.3, "position": [i as f32 * 0.45 - 2.0, 0.3 + 0.1 * (i % 3) as f32, 0] })).collect();
+        let v = serde_json::json!({ "environment": { "preset": "golden" }, "objects": [{ "type": "plane" }, { "type": "union", "children": children, "material": { "color": [0.8, 0.3, 0.2] } }] });
+        let sc = Scene::from_value(&v, &mut TerrainCache::default()).unwrap();
+        assert!(sc.problems.is_empty(), "{:?}", sc.problems);
+        sc
+    }
+
+    /// One pass of `sc` by `r`, set to the GPU alone (which draws it all,
+    /// or, without a kernel yet, none of it).
+    fn balls_pass(r: &mut Renderer, sc: &Scene, id: u64) {
+        let cam = Camera::new(Vec3::new(0.0, 1.2, 5.0), 0.0, -0.15, 55.0);
+        r.render(sc, &cam, &Settings { device: Device::Gpu, ..Settings::default() }, 96, 54, id, &View::default(), &Waves::default());
+    }
+
+    /// The picture of `balls_scene(balls)` by `r`, which is to be the GPU's.
+    fn balls_picture(r: &mut Renderer, balls: usize, id: u64) -> Vec<u8> {
+        let sc = balls_scene(balls);
+        for _ in 0..2 {
+            balls_pass(r, &sc, id);
+        }
+        assert!(r.stats.gpu_share > 0.99, "{balls} balls: the GPU should draw it all");
+        r.frame.as_ref().unwrap().rgba()
+    }
+
+    /// A scene that comes back to shape structures it had finds the kernels
+    /// built for them (none is built again), and they are the right ones:
+    /// what it draws is what a GPU that has seen nothing else draws. With
+    /// more texts than are kept, the one longest unused is built again.
+    #[test]
+    fn kernels_are_kept_for_structures_come_back_to() {
+        let Ok(g) = Gpu::headless() else {
+            eprintln!("no GPU: kept kernels are not compared");
+            return;
+        };
+        let mut kept = Renderer { gpu: Some(g), ..Renderer::new() };
+        let fresh = |balls: usize| balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, balls, 100);
+        let builds = |r: &Renderer| r.gpu.as_ref().unwrap().kernel_builds;
+        let (one, two) = (fresh(1), fresh(2));
+        assert!(one != two, "another ball changed nothing in the picture");
+        // there and back, twice: two kernels built, each picture its own
+        let mut id = 0;
+        for (round, (balls, want, built)) in [(1, &one, 1), (2, &two, 2), (1, &one, 2), (2, &two, 2), (1, &one, 2)].into_iter().enumerate() {
+            id += 1;
+            assert!(balls_picture(&mut kept, balls, id) == *want, "round {round}: {balls} balls drawn by a kept kernel differ from a fresh GPU's");
+            assert_eq!(builds(&kept), built, "round {round}: kernels built");
+        }
+        // as many other texts as are kept, and one: the first two are let
+        // go, the longest unused first (each of the others is built once)
+        for balls in 3..3 + crate::gpu::KEPT {
+            id += 1;
+            balls_picture(&mut kept, balls, id);
+        }
+        let n = 2 + crate::gpu::KEPT as u32;
+        assert_eq!(builds(&kept), n);
+        // (the last of them still kept; the two balls let go, built again
+        // and still right; one ball, in use before them, kept until then)
+        for (balls, want, built) in [(3 + crate::gpu::KEPT - 2, None, n), (2, Some(&two), n + 1), (1, Some(&one), n + 2), (2, Some(&two), n + 2)] {
+            id += 1;
+            let a = balls_picture(&mut kept, balls, id);
+            assert!(want.is_none_or(|w| a == *w), "{balls} balls after the kept were let go: not a fresh GPU's picture");
+            assert_eq!(builds(&kept), built, "{balls} balls: kernels built");
+        }
+    }
+
+    /// The viewer's way, kernels built on threads: a scene that leaves its
+    /// structures before their kernels are built finds them built when it
+    /// comes back (the builds ran on, and what they made was kept), and
+    /// draws with them what a GPU that has seen nothing else draws.
+    #[test]
+    fn a_kernel_built_for_structures_left_is_kept() {
+        let Ok(mut g) = Gpu::headless() else {
+            eprintln!("no GPU: kept kernels are not compared");
+            return;
+        };
+        g.background = true;
+        let mut kept = Renderer { gpu: Some(g), ..Renderer::new() };
+        let gpu = |r: &Renderer| (r.gpu.as_ref().unwrap().kernel_builds, r.gpu.as_ref().unwrap().building());
+        // four balls, and at once five: the first's two kernels (the general
+        // one and the one for the mode) are being built still, and are no
+        // longer wanted; the second's two are begun
+        let (four, five) = (balls_scene(4), balls_scene(5));
+        balls_pass(&mut kept, &four, 1);
+        assert_eq!((kept.stats.gpu_share, gpu(&kept)), (0.0, (2, 2)), "the CPU draws while the kernels are built");
+        balls_pass(&mut kept, &five, 2);
+        assert_eq!(gpu(&kept).0, 4);
+        // (until all four are built: a cold build takes the driver seconds)
+        let started = std::time::Instant::now();
+        while gpu(&kept).1 > 0 {
+            assert!(started.elapsed().as_secs() < 300, "the kernels were not built in five minutes");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            balls_pass(&mut kept, &five, 2);
+        }
+        // back to four balls: drawn by the GPU at once, by the kernels built
+        // while they were not wanted, and none begun
+        balls_pass(&mut kept, &four, 3);
+        assert!(kept.stats.gpu_share > 0.99, "the GPU should draw the scene come back to at once");
+        assert_eq!(gpu(&kept), (4, 0));
+        let fresh = |balls: usize| balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, balls, 100);
+        assert!(balls_picture(&mut kept, 4, 4) == fresh(4), "four balls drawn by the kept kernel differ from a fresh GPU's");
+        assert!(balls_picture(&mut kept, 5, 5) == fresh(5), "five balls drawn after them differ from a fresh GPU's");
+        assert_eq!(gpu(&kept), (4, 0));
+    }
+
+    /// A scene too large for a GPU buffer stays refused when a kernel that
+    /// was being built for the scene before it is done (put to use, it
+    /// would have the GPU draw the large scene from the buffers of the one
+    /// before); the kernel is kept for a scene of those structures.
+    #[test]
+    fn a_scene_refused_stays_refused_when_a_kernel_is_done() {
+        let Ok(mut g) = Gpu::headless() else {
+            eprintln!("no GPU: a refused scene is not tried");
+            return;
+        };
+        g.background = true;
+        let mut r = Renderer { gpu: Some(g), ..Renderer::new() };
+        let gpu = |r: &Renderer| (r.gpu.as_ref().unwrap().kernel_builds, r.gpu.as_ref().unwrap().building());
+        let (three, six) = (balls_scene(3), balls_scene(6));
+        balls_pass(&mut r, &three, 1);
+        assert_eq!(gpu(&r), (2, 2));
+        // (the next scene is larger than a buffer may be: here, 64 bytes)
+        r.gpu.as_mut().unwrap().limit_buffers(Some(64));
+        let started = std::time::Instant::now();
+        loop {
+            balls_pass(&mut r, &six, 2);
+            let g = r.gpu.as_ref().unwrap();
+            assert!(g.error.as_ref().is_some_and(|e| e.contains("too large")), "{:?}", g.error);
+            assert_eq!((r.stats.gpu_share, g.kernel_builds), (0.0, 2), "the CPU draws the scene the GPU refused, and no kernel is begun for it");
+            if g.building() == 0 {
+                break;
+            }
+            assert!(started.elapsed().as_secs() < 300, "the kernels were not built in five minutes");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // (and once more, the kernels done)
+        balls_pass(&mut r, &six, 2);
+        assert!(r.stats.gpu_share == 0.0 && r.gpu.as_ref().unwrap().error.is_some());
+        // a scene that fits, of the first's structures: drawn by the GPU at
+        // once, with the kernels that were built meanwhile
+        r.gpu.as_mut().unwrap().limit_buffers(None);
+        balls_pass(&mut r, &three, 3);
+        assert!(r.stats.gpu_share > 0.99 && r.gpu.as_ref().unwrap().error.is_none());
+        assert_eq!(gpu(&r), (2, 0));
+        let fresh = balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, 3, 100);
+        assert!(balls_picture(&mut r, 3, 4) == fresh, "three balls after the scene refused differ from a fresh GPU's");
+    }
+
     /// The GPU draws what the CPU does: small scenes of every kind of thing
     /// the renderers handle differently, on both, compared as
     /// tools/parity.sh does (more than 1% of the pixels visibly different

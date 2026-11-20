@@ -358,6 +358,10 @@ impl App {
             "gpu_ms": self.stats.gpu_ms,
             "cpu_ms": self.stats.cpu_ms,
             "gpu_share": self.stats.gpu_share,
+            // (the GPU's kernels begun so far: one or two for every set of
+            // shape structures the scene has had, none for one it comes
+            // back to)
+            "shader_builds": self.gpu_state.as_ref().map_or(0, |g| g.4),
             "frame_traced": self.stats.traced,
             // the scene's clock (seconds: a steady recording moves it a frame
             // at a time), and what moves on it
