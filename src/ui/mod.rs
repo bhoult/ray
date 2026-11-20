@@ -2115,7 +2115,7 @@ impl App {
         // (a scene moving by itself, where the frame rate would take the
         // view too far down: the floor, at fewer pictures a second)
         if self.at_floor() {
-            return motion::Paced::floor(most);
+            return self.paced.fraction(most);
         }
         self.motion.scale.clamp(self.motion.floor().min(most), most)
     }
@@ -4961,7 +4961,7 @@ impl eframe::App for App {
                         // itself: its beats follow its time, and the frame
                         // rate's fraction is left as it was, as it is
                         // while the view is still)
-                        if self.paced.frame(out.pass_ms, budget) {
+                        if self.paced.frame(out.pass_ms, budget, most) {
                             self.motion.go_on_at(motion::Paced::floor(most), most);
                         }
                     } else {

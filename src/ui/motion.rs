@@ -104,6 +104,10 @@ pub const SELF_BEATS: u32 = 6;
 /// The share of what fewer beats would allow that a frame must fit in
 /// before it is given fewer.
 const SELF_ROOM: f32 = 0.95;
+/// The share of its beats under which a frame has room for a step more of
+/// the resolution (a step is a fifth more pixels: from here it takes four
+/// fifths of the time at the most).
+const SELF_SPARE: f32 = 0.68;
 
 /// What the render may take of a frame given `k` beats, where one beat
 /// allows it `budget` (SHARE of the beat: the window's part comes once).
@@ -131,26 +135,49 @@ pub fn beats(k: u32, ms: f32, budget: f32) -> u32 {
 }
 
 /// The floor under a scene that moves by itself (SELF_FLOOR): whether it
-/// holds, and the beats its frames are given.
+/// holds, the beats its frames are given, and the steps above the floor
+/// that those beats leave time for.
+///
+/// Fewer beats come first, then more pixels: a frame at the floor is given
+/// as few beats as it fits (`beats`); what is left of them goes to a larger
+/// fraction, a step at a time while frames have room to spare, and back
+/// when they run late. Drawn above the floor, a frame no longer says what
+/// one at the floor would take, so fewer beats are tried when its time, by
+/// its pixels, says they would hold; where that was wrong (a part of a
+/// frame's time is not its pixels'), it is not tried again until frames
+/// are a good deal quicker.
 #[derive(Default)]
 pub struct Paced {
-    /// the floor holds: frames are drawn at the floor fraction, one every
-    /// `k` beats
+    /// the floor holds: frames are drawn at `fraction`, one every `k` beats
     pub on: bool,
     pub k: u32,
-    /// the last such frames' times (milliseconds), and how many there were
-    /// (the first of them not timed)
+    /// steps of the fraction above the floor
+    pub up: u32,
+    /// the last such frames' times at this fraction (milliseconds), and how
+    /// many there were (the first of them not timed)
     recent: [f32; 5],
     n: u32,
     /// frames in a row, of the scene moving by itself, at a fraction under
     /// SELF_UNDER
     under: u32,
+    /// decisions in a row that found room for more pixels
+    room: u32,
+    /// fewer beats are being tried, at the floor: what a frame there was
+    /// reckoned to take (0: not); and what it was reckoned at when they
+    /// last did not hold (0: never)
+    trying: f32,
+    tried: f32,
 }
 
 impl Paced {
     /// The floor fraction where the settings allow `most` at the most.
     pub fn floor(most: f32) -> f32 {
         SELF_FLOOR.min(most)
+    }
+
+    /// The fraction its frames are drawn at: the floor and `up` steps.
+    pub fn fraction(&self, most: f32) -> f32 {
+        (Paced::floor(most) * STEP.powi(self.up as i32)).min(most)
     }
 
     /// A frame of a scene moving by itself was drawn the usual way, at the
@@ -182,16 +209,21 @@ impl Paced {
         }
     }
 
-    /// A frame at the floor fraction took `ms`, one beat allowing `budget`:
-    /// the beats follow the middle of the last few such times (one slow
-    /// frame says nothing). True when frames at the floor fit a single beat
-    /// with room: the floor is let go, and the frame rate's fraction goes
-    /// on from it.
-    pub fn frame(&mut self, ms: f32, budget: f32) -> bool {
+    /// The steps above the floor, another fraction (a frame of a new size
+    /// is the first into its buffers: the times start over).
+    fn step_to(&mut self, up: u32) {
+        (self.up, self.n, self.room) = (up, 0, 0);
+    }
+
+    /// A frame at `fraction` took `ms`, one beat allowing `budget`: the
+    /// beats and the fraction follow the middle of the last few such times
+    /// (one slow frame says nothing). True when frames at the floor fit a
+    /// single beat with room: the floor is let go, and the frame rate's
+    /// fraction goes on from it.
+    pub fn frame(&mut self, ms: f32, budget: f32, most: f32) -> bool {
         if !(self.on && ms > 0.0 && budget > 0.0) {
             return false;
         }
-        // (the first frame of a size is the first into its buffers)
         self.n += 1;
         if self.n == 1 {
             return false;
@@ -204,11 +236,65 @@ impl Paced {
         let mut last = self.recent;
         let last = &mut last[..timed.min(self.recent.len())];
         last.sort_by(f32::total_cmp);
-        let middle = last[last.len() / 2];
-        self.k = beats(self.k, middle, budget);
-        if self.k == 1 && middle < budget * SELF_ROOM {
+        // (the middle of them; and the slowest but one, which is over the
+        // time when two of the last five were: one slow frame is none)
+        let (middle, slow) = (last[last.len() / 2], last[last.len().saturating_sub(2)]);
+        let (floor, at, fits) = (Paced::floor(most), self.fraction(most), allowed(self.k, budget));
+        // (the steps that make `fraction` or less)
+        let steps = |fraction: f32| ((fraction / floor).max(1.0).ln() / STEP.ln() + 1e-3).floor() as u32;
+        if self.up > 0 && slow > fits * LATE {
+            // late above the floor, two frames of the last few: fewer
+            // pixels, as many fewer as the time is over
+            self.step_to(steps(at * (fits * 0.92 / slow).sqrt()).min(self.up - 1));
+            self.trying = 0.0;
+            return false;
+        }
+        if middle > fits * LATE {
+            // late at the floor: more beats (fewer, if they were being
+            // tried, do not hold)
+            self.k = beats(self.k, middle, budget);
+            self.tried = if self.trying > 0.0 { self.trying } else { self.tried };
+            (self.trying, self.room) = (0.0, 0);
+            return false;
+        }
+        // (fewer beats, tried, hold)
+        if self.trying > 0.0 {
+            (self.trying, self.tried) = (0.0, 0.0);
+        }
+        if self.up == 0 && self.k == 1 && middle < budget * SELF_ROOM {
             *self = Paced::default();
             return true;
+        }
+        // fewer beats come before more pixels: at the floor, by what its
+        // frames take; above it, by what one there would take by its pixels
+        // (and a tenth, the part of a frame's time that is not its pixels')
+        let fewer = allowed(self.k.max(2) - 1, budget) * SELF_ROOM;
+        if self.k > 1 && self.up == 0 && middle < fewer {
+            self.k -= 1;
+            self.room = 0;
+            return false;
+        }
+        let reckoned = middle * (floor / at).powi(2) * 1.1;
+        if self.k > 1 && self.up > 0 && reckoned < fewer && (self.tried == 0.0 || reckoned < self.tried * 0.85) {
+            self.k -= 1;
+            self.step_to(0);
+            self.trying = reckoned;
+            return false;
+        }
+        // room to spare within the beats, for a few frames now, the slower
+        // of them too: more pixels, to where those should take four fifths
+        // of the time. (A frame every few beats has no later one to hide
+        // behind, and a scene's frames differ: the bonsai's take 35 to 45
+        // ms at the floor from one to the next. Stepped up by the middle
+        // of them to nine tenths, one in twenty missed its beat.)
+        if slow < fits * SELF_SPARE && at < most {
+            self.room += 1;
+            let to = steps((at * (fits * 0.82 / slow).sqrt()).min(most));
+            if self.room >= UP_AFTER && to > self.up {
+                self.step_to(to);
+            }
+        } else {
+            self.room = 0;
         }
         false
     }
@@ -487,6 +573,54 @@ mod tests {
         assert_eq!((beats(3, 0.0, budget), beats(0, 20.0, budget), beats(9, 0.0, budget)), (3, 2, 6));
     }
 
+    /// With the floor holding, frames taking what a model of the scene says
+    /// they take at the fraction drawn (`fixed` + `pixels` at the floor,
+    /// milliseconds): the beats and steps above the floor after `frames`
+    /// of them, how many times the beats changed in the second half, and
+    /// whether the floor was let go.
+    fn settle(fixed: f32, pixels: f32, hz: f32, frames: u32) -> (u32, u32, u32, bool) {
+        let budget = 1000.0 / hz * SHARE;
+        let mut p = Paced { on: true, k: 2, ..Paced::default() };
+        let (mut changes, mut gone) = (0, false);
+        for i in 0..frames {
+            let k = p.k;
+            let ms = fixed + pixels * (p.fraction(1.0) / SELF_FLOOR).powi(2);
+            if p.frame(ms, budget, 1.0) {
+                gone = true;
+                break;
+            }
+            changes += (i >= frames / 2 && p.k != k) as u32;
+        }
+        (p.k, p.up, changes, gone)
+    }
+
+    /// The time a frame's beats leave goes to more pixels, a step at a time
+    /// and no further than fits; fewer beats come first, and where they
+    /// were tried by the pixels and did not hold, they are not tried again.
+    #[test]
+    fn the_floors_beats_and_what_they_leave() {
+        // showcase in a 4K view at 60: 20.6 ms at the floor. Two beats, and
+        // a step more of the resolution in what they leave (24 ms of 31)
+        assert_eq!(settle(1.0, 19.6, 60.0, 400), (2, 1, 0, false));
+        // the bonsai: 42 ms. Three beats at 60 (48 ms), two at 30 (62),
+        // and no room in either for a step more
+        assert_eq!(settle(5.0, 37.3, 60.0, 400), (3, 0, 0, false));
+        assert_eq!(settle(5.0, 37.3, 30.0, 400), (2, 0, 0, false));
+        // night's sparks, 16 ms at the floor: two beats, and two steps
+        assert_eq!(settle(1.0, 15.2, 60.0, 400), (2, 2, 0, false));
+        // a scene whose time is hardly its pixels' (15 ms at the floor, 13
+        // of them whatever the size): two beats, and nearly the whole
+        // resolution in them. By its pixels one beat would hold the floor;
+        // tried once, it does not, and is not tried again
+        let (k, up, changes, gone) = settle(13.0, 2.0, 60.0, 1200);
+        assert!((k, changes, gone) == (2, 0, false) && up >= 8, "{k} beats, {up} steps, {changes} changes of the beats late on");
+        // a light one (8 ms at the floor): one beat with room, and the
+        // floor is let go
+        assert!(settle(0.5, 8.0, 60.0, 400).3);
+        // slower than six beats at the floor: six, at the floor
+        assert_eq!(settle(20.0, 200.0, 60.0, 400), (6, 0, 0, false));
+    }
+
     /// The floor takes over when the frame rate's fraction stays under it
     /// for longer than a dip lasts, not for a dip; its beats then follow
     /// its frames' times; it is let go when frames at it fit one beat with
@@ -518,25 +652,25 @@ mod tests {
         }
         assert!(far.on && far.k == 2);
         // its frames take 42 ms: three beats after a few of them, and they
-        // stay three
+        // stay three, at the floor (no room in three beats for more)
         for i in 0..20 {
-            assert!(!far.frame(42.3, budget));
-            assert_eq!(far.k, if i < 3 { 2 } else { 3 }, "frame {i}");
+            assert!(!far.frame(42.3, budget, 1.0));
+            assert_eq!((far.k, far.up), (if i < 3 { 2 } else { 3 }, 0), "frame {i}");
         }
         // (one slow frame changes nothing, nor two apart)
         for ms in [70.0, 42.3, 42.3, 90.0, 42.3] {
-            assert!(!far.frame(ms, budget));
+            assert!(!far.frame(ms, budget, 1.0));
             assert_eq!(far.k, 3);
         }
         // slower for good: four; and quicker again: back to three
         for _ in 0..5 {
-            far.frame(52.0, budget);
+            far.frame(52.0, budget, 1.0);
         }
         assert_eq!(far.k, 4);
         for _ in 0..5 {
-            far.frame(42.3, budget);
+            far.frame(42.3, budget, 1.0);
         }
-        assert_eq!(far.k, 3);
+        assert_eq!((far.k, far.up), (3, 0));
         // the view moved, and the frame rate's fraction is under still: it
         // holds; moved to where the rate holds more: let go
         far.moved(0.25, 1.0);
@@ -546,11 +680,11 @@ mod tests {
         // the scene grown light: frames at the floor fit one beat with
         // room, and the floor says so (the fraction goes on from it)
         for _ in 0..3 {
-            assert!(!p.frame(20.0, budget));
+            assert!(!p.frame(20.0, budget, 1.0));
         }
         let mut handed = false;
         for _ in 0..30 {
-            handed |= p.frame(9.0, budget);
+            handed |= p.frame(9.0, budget, 1.0);
         }
         assert!(handed && !p.on);
         // where the settings allow less than the floor, that is the floor
