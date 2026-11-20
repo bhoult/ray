@@ -88,6 +88,9 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     }
 }
 
+/// A flame drawn in full on a thread: what it is of, and its grid.
+type FullFlame = (crate::scene::flame::FlameSpec, Arc<crate::scene::flame::FlameGrid>);
+
 /// A scene as the viewer opens with it: its document, compiled, the cache
 /// it was compiled with and its render settings.
 type Compiled = (serde_json::Value, Arc<Scene>, TerrainCache, Settings);
@@ -858,6 +861,9 @@ pub struct App {
     /// hold the frame rate asked for (settings.motion_fps), and the size the
     /// last moving view went out at
     motion: motion::Motion,
+    /// flames being drawn in full on a thread while their drafts show
+    /// (`full_flames_ready`): what it made, and whether one failed
+    full_flames: Option<std::sync::mpsc::Receiver<(Vec<FullFlame>, bool)>>,
     /// the floor under a scene that moves by itself (motion::Paced), and
     /// whether the moving job last posted was drawn at it
     paced: motion::Paced,
@@ -1135,6 +1141,7 @@ impl App {
             last_version: 0,
             last_trace: settings.trace_key(),
             motion: motion::Motion::unknown(),
+            full_flames: None,
             paced: motion::Paced::default(),
             paced_job: false,
             motion_from: 0,
@@ -1275,12 +1282,27 @@ impl App {
         // frame to be rendered whole: compiled again, in full)
         let draft = self.drafting();
         let in_full = self.scene.drafts > 0 && !draft && self.in_full_failed != Some((self.doc.version, self.emitters.version));
-        if self.doc.version == self.compiled && self.emitters.version == self.compiled_emit && !in_full {
+        let changed = self.doc.version != self.compiled || self.emitters.version != self.compiled_emit;
+        if !changed && !in_full {
             return;
+        }
+        // (the drag let go: the flames are drawn in full on a thread, and
+        // their drafts show until they are there; what changes meanwhile,
+        // an emitter's copies with every frame, is compiled with the
+        // drafts too)
+        let later = in_full && self.full_later();
+        let waiting = later && !self.full_flames_ready();
+        if waiting && !changed {
+            return;
+        }
+        if in_full && !later {
+            // (a frame to be rendered whole, or drafts turned off: here
+            // and now, with what a thread may have drawn of them already)
+            self.take_full_flames(true);
         }
         self.compiled = self.doc.version;
         self.compiled_emit = self.emitters.version;
-        let compile = self.compiler();
+        let compile: fn(&serde_json::Value, &mut crate::scene::TerrainCache) -> Result<Scene, String> = if waiting { Scene::from_value_draft } else { self.compiler() };
         // the emitters' copies after the document's objects, known by their ids
         let scene = if self.emitters.particles.is_empty() {
             compile(&self.doc.v, &mut self.cache)
@@ -1318,6 +1340,75 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Whether flames that show as drafts are drawn in full on a thread,
+    /// their drafts showing meanwhile: where the drag was let go. (Drawn
+    /// here, the window stood still for them as the button came up: a
+    /// tenth of a second for one of the flames scene's.) Not where a frame
+    /// is to be rendered whole or the drafts were turned off: those are
+    /// drawn here and now.
+    fn full_later(&self) -> bool {
+        self.config.draft_flames && !self.pointer_at_work && self.steady.is_none() && self.shots.is_empty()
+    }
+
+    /// What the thread drawing flames in full has made, into the compile
+    /// cache; `wait`: until it is done. False while it is still at it.
+    /// The second: whether one of them could not be drawn.
+    fn take_full_flames(&mut self, wait: bool) -> (bool, bool) {
+        let Some(rx) = &self.full_flames else { return (true, false) };
+        let got = if wait { rx.recv().ok() } else {
+            match rx.try_recv() {
+                Ok(g) => Some(g),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return (false, false),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+            }
+        };
+        self.full_flames = None;
+        let (made, failed) = got.unwrap_or((Vec::new(), true));
+        for (spec, grid) in made {
+            self.cache.put_flame(&spec, grid);
+        }
+        (true, failed)
+    }
+
+    /// The flames the scene shows as drafts, drawn in full on a thread:
+    /// true once they are all in the compile cache (the scene is then
+    /// compiled in full, in no time), or where one could not be drawn
+    /// (compiled in full here, it says why).
+    fn full_flames_ready(&mut self) -> bool {
+        let (done, failed) = self.take_full_flames(false);
+        if !done {
+            return false;
+        }
+        let mut missing: Vec<crate::scene::flame::FlameSpec> = Vec::new();
+        for spec in self.cache.drafted() {
+            let key = |s: &crate::scene::flame::FlameSpec| serde_json::to_string(s).unwrap_or_default();
+            if !self.cache.has_flame(spec) && !missing.iter().any(|m| key(m) == key(spec)) {
+                missing.push(spec.clone());
+            }
+        }
+        if failed || missing.is_empty() {
+            return true;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        let spawned = std::thread::Builder::new().name("flames".into()).spawn(move || {
+            let (mut made, mut failed) = (Vec::new(), false);
+            for spec in missing {
+                match crate::scene::flame::build(&spec) {
+                    Ok(grid) => made.push((spec, Arc::new(grid))),
+                    Err(_) => failed = true,
+                }
+            }
+            let _ = tx.send((made, failed));
+            ctx.request_repaint();
+        });
+        if spawned.is_err() {
+            return true;
+        }
+        self.full_flames = Some(rx);
+        false
     }
 
     /// Whether what is being changed may be shown as a quick draft now (a
@@ -1566,6 +1657,7 @@ impl App {
         // passes of the scene before that are still to come back, either)
         self.motion = motion::Motion::unknown();
         self.paced = motion::Paced::default();
+        self.full_flames = None;
         self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
         self.say(format!("opened {}", self.path.display()));

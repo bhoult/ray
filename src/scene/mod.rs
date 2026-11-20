@@ -656,6 +656,9 @@ pub struct TerrainCache {
     /// a flame not drawn yet may be drawn as a quick draft: only within
     /// `Scene::from_value_draft` (never left on)
     draft: bool,
+    /// the flames the last compile showed as drafts: what is to be drawn
+    /// in full for them (`drafted`)
+    drafted: Vec<flame::FlameSpec>,
     /// each top-level object's typed definition, by its place in the
     /// document, beside the JSON it was read from: an object that is as it
     /// was at the last compile is not read again. (Reading the JSON was nine
@@ -707,6 +710,9 @@ impl TerrainCache {
             self.used_flames.push(key);
             return Ok((g.clone(), false));
         }
+        if self.draft {
+            self.drafted.push(spec.clone());
+        }
         let (key, spec, quick) = if self.draft { (format!("{key} (draft)"), std::borrow::Cow::Owned(spec.draft()), true) } else { (key, std::borrow::Cow::Borrowed(spec), false) };
         self.used_flames.push(key.clone());
         if let Some(g) = self.flames.get(&key) {
@@ -715,6 +721,23 @@ impl TerrainCache {
         let g = Arc::new(flame::build(&spec)?);
         self.flames.insert(key, g.clone());
         Ok((g, quick))
+    }
+
+    /// The flames the last compile showed as quick drafts: what would be
+    /// drawn for them in full (each once).
+    pub fn drafted(&self) -> &[flame::FlameSpec] {
+        &self.drafted
+    }
+
+    /// Whether the flame of `spec` is there drawn in full.
+    pub fn has_flame(&self, spec: &flame::FlameSpec) -> bool {
+        self.flames.contains_key(&serde_json::to_string(spec).unwrap_or_default())
+    }
+
+    /// The flame of `spec`, drawn in full elsewhere (on a thread, while its
+    /// draft showed): the next compile takes it as its own.
+    pub fn put_flame(&mut self, spec: &flame::FlameSpec, grid: Arc<flame::FlameGrid>) {
+        self.flames.insert(serde_json::to_string(spec).unwrap_or_default(), grid);
     }
 
     /// Forgets the maps, surfaces and flames the last compile did not use.
@@ -900,6 +923,7 @@ impl Scene {
         // (whether the compile before this one failed; and this one has,
         // until it ends well)
         let all = std::mem::replace(&mut cache.failed, true);
+        cache.drafted.clear();
         let env = compile_env(def)?;
         let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new() };
         let default = MaterialDef::default();
@@ -1735,6 +1759,24 @@ mod tests {
         // nothing left switched on: the next compile is in full
         let next = Scene::from_value(&flame(3.0), &mut cache).unwrap();
         assert_eq!(next.drafts, 0);
+        // a draft's flame drawn in full elsewhere (the viewer's thread,
+        // while the draft shows) and handed in: the cache says which flames
+        // it showed as drafts, and the next compile in full takes the one
+        // handed in, drawing nothing
+        let quick = Scene::from_value_draft(&flame(3.5), &mut cache).unwrap();
+        assert_eq!((quick.drafts, cache.drafted().len()), (1, 1));
+        let spec = cache.drafted()[0].clone();
+        assert!(!cache.has_flame(&spec));
+        let made = Arc::new(super::flame::build(&spec).unwrap());
+        cache.put_flame(&spec, made.clone());
+        assert!(cache.has_flame(&spec));
+        let whole = Scene::from_value(&flame(3.5), &mut cache).unwrap();
+        assert!(whole.drafts == 0 && Arc::ptr_eq(&grid(&whole), &made) && cache.drafted().is_empty());
+        let never = Scene::from_value(&flame(3.5), &mut TerrainCache::default()).unwrap();
+        assert!(grid(&never).data == made.data, "the flame handed in is the one a scene never drafted has");
+        // (a flame in full already is not on the list)
+        Scene::from_value_draft(&flame(3.5), &mut cache).unwrap();
+        assert!(cache.drafted().is_empty());
     }
 
     /// A group or a boolean moved, turned, renamed or given another

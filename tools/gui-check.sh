@@ -439,6 +439,20 @@ printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "s
 prefs "$tmp/slide"
 run slide "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
 if grep -q "test: slide frame 28: seed = 3, flame drafts 0, the pointer at work false" "$tmp/slide.log" && grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide.log"; then pass "a flame's seed dragged: a draft while the button is down, in full when let go"; else fail "a flame's seed dragged: $(grep 'test: slide' "$tmp/slide.log" | tr '\n' ';')"; fi
+# (and the flames scene's own, a tenth of a second to draw in full: the
+# window does not stand still for it when the drag is let go, the flame is
+# drawn in full on a thread while its draft shows)
+prefs "$tmp/slide-go"
+run slide-go saves/flames.json 100 RAY_TEST_CONFIG="$tmp/slide-go" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_PACE=52-80
+longest=$(grep "test: pace frames" "$tmp/slide-go.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-go.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work false" "$tmp/slide-go.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 70) }'; then pass "a flame let go is drawn in full without the window standing still (its longest frame around the release: $longest ms)"; else fail "a flame let go: the longest frame around the release ${longest:-?} ms; $(grep 'test: slide' "$tmp/slide-go.log" | tr '\n' ';')"; fi
+# (and in a scene that changes with every frame, an emitter running beside
+# the flame: the flame let go still comes in full; the scene compiled anew
+# each frame meanwhile kept it a draft for good in a first version)
+printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 2, "resolution": 64, "position": [0, 2, 0] }, { "type": "plane" }, { "type": "emitter", "position": [2, 0.5, 0], "rate": 6, "lifespan": 1, "physics": false, "max": 20, "emit": { "type": "sphere", "radius": 0.08 } }] }\n' > "$tmp/flame-jet.json"
+prefs "$tmp/slide-jet"
+run slide-jet "$tmp/flame-jet.json" 90 RAY_TEST_CONFIG="$tmp/slide-jet" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-jet.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide-jet.log"; then pass "a flame let go beside a running emitter comes in full too"; else fail "a flame let go beside a running emitter: $(grep 'test: slide' "$tmp/slide-jet.log" | tr '\n' ';')"; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
