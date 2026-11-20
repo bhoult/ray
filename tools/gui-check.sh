@@ -282,6 +282,21 @@ prefs "$tmp/fountain"
 run fountain "$tmp/fountain.json" 130 RAY_TEST_CONFIG="$tmp/fountain" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
 if [ "$(moving fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(moving fountain 'Path traced (GI)')" -eq 0 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(moving fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
 
+# and a sea with its waves moving (the island): a moving view too, at fewer
+# pixels than the view in a large window; path traced, it is drawn in direct
+# light while the waves move and path traced once it is held still
+prefs "$tmp/sea"
+run sea saves/island.json 150 RAY_TEST_CONFIG="$tmp/sea" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+python3 -c "
+import json, sys
+v = json.load(open('saves/island.json')); v.setdefault('render', {})['mode'] = 'path_trace'
+json.dump(v, open(sys.argv[1], 'w'))" "$tmp/sea-pt.json"
+prefs "$tmp/sea-pt"
+run sea-pt "$tmp/sea-pt.json" 130 RAY_TEST_CONFIG="$tmp/sea-pt" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
+sea=$(grep "^pass:" "$tmp/sea.log" | tail -n +31 | awk '{ n++; if ($0 ~ /, moving,/) { m++; split($4, wh, "x"); if (wh[1] * wh[2] > most) most = wh[1] * wh[2] } } END { print n + 0, m + 0, most + 0 }')
+set -- $sea
+if [ "$1" -gt 30 ] && [ "$2" -ge $(($1 * 9 / 10)) ] && [ "$3" -gt 0 ] && [ "$3" -lt 2407812 ] && [ "$(moving sea-pt 'Direct (Whitted)')" -gt 20 ] && [ "$(moving sea-pt 'Path traced (GI)')" -eq 0 ] && [ "$(still sea-pt 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/sea-pt.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a sea with its waves moving is drawn as a moving view ($2 of $1 passes moving ones, of $3 pixels at most of the view's 2407812), in direct light where it is path traced ($(moving sea-pt 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/sea-pt.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a sea with its waves moving: $2 of $1 passes moving ones, of $3 pixels at most; path traced: $(moving sea-pt 'Direct (Whitted)') moving direct, $(moving sea-pt 'Path traced (GI)') moving path traced, $(still sea-pt 'Path traced (GI)') still path traced passes"; fi
+
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
 # on the sky nothing changes

@@ -2056,12 +2056,18 @@ impl App {
     }
 
     /// Whether the scene is moving by itself now: an emitter's copies in
-    /// flight, coming or going (within the last 150 ms), which is no edit
-    /// and no falling body, but starts the image anew with every step. Not
-    /// while the scene is held still; and not for a recompile that is no
-    /// motion (a flame drawn in full when a drag is let go).
+    /// flight, coming or going (within the last 150 ms), or the water
+    /// moving, which are no edit and no falling body, but start the image
+    /// anew with every step. Not while the scene is held still; and not
+    /// for a recompile that is no motion (a flame drawn in full when a drag
+    /// is let go).
     fn restless(&self) -> bool {
-        self.steady.is_none() && self.paused.is_none() && self.emitter_moved.elapsed().as_secs_f32() < 0.15
+        self.steady.is_none() && self.paused.is_none() && (self.emitter_moved.elapsed().as_secs_f32() < 0.15 || self.water_moving())
+    }
+
+    /// Whether the water is moving: its waves, or ripples spreading on it.
+    fn water_moving(&self) -> bool {
+        self.waves_moving() || (self.scene.water.is_some() && !self.world.ripples.is_empty())
     }
 
     /// Whether the view is moving, for "fast while moving" (fewer pixels).
@@ -4466,7 +4472,7 @@ impl App {
             let (mw, mh) = self.job_size();
             let size = if (mw, mh) == (w, h) { format!("{w} × {h}") } else { format!("{mw} × {mh} of {w} × {h}") };
             ui.label(egui::RichText::new(format!("{:.0} fps · {size}", self.view_fps)).color(style::ACCENT)).on_hover_text(
-                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off.",
+                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off.",
             );
             return;
         }
@@ -5355,7 +5361,7 @@ impl eframe::App for App {
         // asked for; an accumulating image wakes the window itself (the
         // render thread asks for a frame with each image), so it is not
         // redrawn for nothing meanwhile
-        let water_moves = self.waves_moving() || (self.scene.water.is_some() && !self.world.ripples.is_empty());
+        let water_moves = self.water_moving();
         if self.steady.is_some() {
             // a frame rendered whole (a steady recording, a screenshot): the
             // scene holds still until it is done, so there is nothing to
