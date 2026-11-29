@@ -342,7 +342,13 @@ impl Gpu {
         // bonsai 17 ms, beside the 23 of building its words.)
         let size = (words * 4) as u64;
         match (&up.surface_words, &self.scene_buf) {
-            (None, Some(buf)) if buf.size() == size => self.queue.write_buffer(buf, 0, bytemuck_words(&up.scene)),
+            (None, Some(buf)) if buf.size() == size => {
+                self.queue.write_buffer(buf, 0, bytemuck_words(&up.scene));
+                // (surfaces that changed in place, the others as they were)
+                for (at, words) in &up.surface_patches {
+                    self.queue.write_buffer(buf, (up.surfaces.at as u64 + *at as u64) * 4, bytemuck_words(words));
+                }
+            }
             (part, _) => {
                 let buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ray scene"), size, usage: storage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
                 self.queue.write_buffer(&buf, 0, bytemuck_words(&up.scene));

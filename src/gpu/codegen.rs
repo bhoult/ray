@@ -52,6 +52,12 @@ pub struct Upload {
     /// and building and uploading them again took 40 ms of every edit)
     pub surfaces: Surfaces,
     pub surface_words: Option<Vec<u32>>,
+    /// surfaces that changed where the others did not, each still fitting
+    /// the room of the one it takes the place of (a control point moved):
+    /// their words and where in the part they go, over the old ones. One
+    /// of the bonsai's 348 changed had all 55 MB built and sent again, 20
+    /// ms and a new buffer for every step of the change
+    pub surface_patches: Vec<(u32, Vec<u32>)>,
     pub terrain: Vec<u32>,
     pub layout: Layout,
     /// per object, where its anchor table's header word is in `scene` (0:
@@ -120,8 +126,12 @@ pub struct Surfaces {
     /// the surfaces, and whether each has its grid with it
     pub list: Vec<(Arc<crate::scene::nurbs::Nurbs>, bool)>,
     /// where each one's patches, pieces, nodes and grid (0: none) begin,
-    /// from the part's start
+    /// from the part's start; and the room it has there, in words from its
+    /// patches on: a quarter more than its patches, pieces and nodes took
+    /// when the part was laid out (a surface is cut into more or fewer
+    /// flat pieces as it bends: one that changes mostly still fits)
     offsets: Vec<[u32; 4]>,
+    room: Vec<u32>,
     pub at: usize,
     pub len: usize,
 }
@@ -132,32 +142,99 @@ impl Surfaces {
         self.list.len() == list.len() && self.list.iter().zip(list).all(|(a, b)| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1)
     }
 
-    /// The part's words for `list`, and where each surface is in them.
-    fn words(list: &[(Arc<crate::scene::nurbs::Nurbs>, bool)]) -> (Vec<u32>, Vec<[u32; 4]>) {
+    /// One surface's words into `s` (its patches on a multiple of 4 words),
+    /// with its distance grid (lib.wgsl nb_sdf) where it has one: where its
+    /// patches, pieces, nodes and grid (0: none) begin.
+    fn put(s: &mut Vec<u32>, sf: &crate::scene::nurbs::Nurbs, grid: bool) -> [u32; 4] {
+        let (off_p, off_pc, off_n) = put_surface(s, sf);
+        let off_g = if grid {
+            let g = crate::render::nurbs::grid(sf);
+            let at = s.len() as u32;
+            s.extend([f(g.lo.x), f(g.lo.y), f(g.lo.z), g.n as u32, f(g.cell.x), f(g.cell.y), f(g.cell.z), f(g.slack)]);
+            s.extend(g.values.iter().map(|&v| f(v)));
+            at
+        } else {
+            0
+        };
+        [off_p, off_pc, off_n, off_g]
+    }
+
+    /// The part's words for `list`, where each surface is in them, and the
+    /// room each has (words not taken are 0).
+    fn words(list: &[(Arc<crate::scene::nurbs::Nurbs>, bool)]) -> (Vec<u32>, Vec<[u32; 4]>, Vec<u32>) {
         let mut s = Vec::new();
         let mut offsets = Vec::with_capacity(list.len());
+        let mut room = Vec::with_capacity(list.len());
         for (sf, grid) in list {
-            let (off_p, off_pc, off_n) = put_surface(&mut s, sf);
-            // its distance grid (lib.wgsl nb_sdf)
-            let off_g = if *grid {
-                let g = crate::render::nurbs::grid(sf);
-                let at = s.len() as u32;
-                s.extend([f(g.lo.x), f(g.lo.y), f(g.lo.z), g.n as u32, f(g.cell.x), f(g.cell.y), f(g.cell.z), f(g.slack)]);
-                s.extend(g.values.iter().map(|&v| f(v)));
-                at
-            } else {
-                0
-            };
-            offsets.push([off_p, off_pc, off_n, off_g]);
+            let at = Surfaces::put(&mut s, sf, *grid);
+            let len = s.len() as u32 - at[0];
+            // (the grid is as large whatever the surface does)
+            let fixed = if *grid { s.len() as u32 - at[3] } else { 0 };
+            let has = ((len - fixed) * 5 / 4 + 16 + fixed).next_multiple_of(4);
+            s.resize((at[0] + has) as usize, 0);
+            offsets.push(at);
+            room.push(has);
         }
         // (whole vec4s: lib.wgsl S4 reads the last block's last words)
         s.resize(s.len().next_multiple_of(4), 0);
-        (s, offsets)
+        (s, offsets, room)
     }
 
-    /// The part's words anew (a buffer made again for surfaces it had).
+    /// One surface's words alone, filling `room` (the rest 0), and where its
+    /// patches, pieces, nodes and grid begin in them; None where it does
+    /// not fit.
+    fn alone(sf: &crate::scene::nurbs::Nurbs, grid: bool, room: u32) -> Option<(Vec<u32>, [u32; 4])> {
+        let mut w = Vec::new();
+        let at = Surfaces::put(&mut w, sf, grid);
+        (w.len() as u32 <= room).then(|| {
+            w.resize(room as usize, 0);
+            (w, at)
+        })
+    }
+
+    /// `list` against these surfaces: where it is the same surfaces but for
+    /// some that are others and still fit the room of the ones they take
+    /// the place of (a control point moved), those ones' words and where
+    /// they go in the part, and where every surface's patches, pieces,
+    /// nodes and grid now begin. None where it is other surfaces in number,
+    /// in order or in grids, or one has outgrown its room: the part is
+    /// then laid out anew.
+    #[allow(clippy::type_complexity)]
+    fn patched(&self, list: &[(Arc<crate::scene::nurbs::Nurbs>, bool)]) -> Option<(Vec<(u32, Vec<u32>)>, Vec<[u32; 4]>)> {
+        if self.list.len() != list.len() || self.list.iter().zip(list).any(|(a, b)| a.1 != b.1) {
+            return None;
+        }
+        let mut patches = Vec::new();
+        let mut offsets = self.offsets.clone();
+        for (i, (sf, grid)) in list.iter().enumerate() {
+            if Arc::ptr_eq(&self.list[i].0, sf) {
+                continue;
+            }
+            let start = self.offsets[i][0];
+            let (w, at) = Surfaces::alone(sf, *grid, self.room[i])?;
+            offsets[i] = [start, start + at[1], start + at[2], if *grid { start + at[3] } else { 0 }];
+            patches.push((start, w));
+        }
+        Some((patches, offsets))
+    }
+
+    /// The part's `len` words for `list` as it is laid out: each surface
+    /// where `offsets` has it, in its `room`.
+    fn laid_out(list: &[(Arc<crate::scene::nurbs::Nurbs>, bool)], offsets: &[[u32; 4]], room: &[u32], len: usize) -> Vec<u32> {
+        let mut s = vec![0u32; len];
+        for (i, (sf, grid)) in list.iter().enumerate() {
+            let start = offsets[i][0] as usize;
+            if let Some((w, _)) = Surfaces::alone(sf, *grid, room[i]) {
+                s[start..start + w.len()].copy_from_slice(&w);
+            }
+        }
+        s
+    }
+
+    /// The part's words anew, each surface where it is (a buffer made
+    /// again for surfaces it had).
     pub fn rebuild(&self) -> Vec<u32> {
-        Surfaces::words(&self.list).0
+        Surfaces::laid_out(&self.list, &self.offsets, &self.room, self.len)
     }
 
     /// The scene buffer's length with this part, in words.
@@ -629,11 +706,19 @@ pub fn build(
         }
     }
     let kept = held_surfaces.is_some_and(|h| h.holds(&list));
-    let (mut surface_words, offsets) = match held_surfaces {
-        Some(h) if kept => (None, h.offsets.clone()),
+    // (not the same surfaces, but all where they were and as large: the
+    // changed ones are written over the old)
+    let patched = match held_surfaces {
+        Some(h) if !kept => h.patched(&list),
+        _ => None,
+    };
+    let kept = kept || patched.is_some();
+    let (mut surface_words, offsets, surface_room, mut surface_patches) = match (held_surfaces, patched) {
+        (Some(h), Some((patches, offsets))) => (None, offsets, h.room.clone(), patches),
+        (Some(h), None) if kept => (None, h.offsets.clone(), h.room.clone(), Vec::new()),
         _ => {
-            let (w, o) = Surfaces::words(&list);
-            (Some(w), o)
+            let (w, o, r) = Surfaces::words(&list);
+            (Some(w), o, r, Vec::new())
         }
     };
     // (where a surface's offsets are written in the first part: they are
@@ -887,8 +972,11 @@ pub fn build(
     let at = match held_surfaces {
         Some(h) if kept && h.at >= s.len() => h.at,
         _ => {
+            // (the part moves, laid out as it is: where its surfaces are
+            // in it is in the first part's words already)
             if surface_words.is_none() {
-                surface_words = Some(Surfaces::words(&list).0);
+                surface_words = Some(Surfaces::laid_out(&list, &offsets, &surface_room, len));
+                surface_patches.clear();
             }
             (s.len() + s.len() / 2 + 1024).next_multiple_of(4)
         }
@@ -896,7 +984,7 @@ pub fn build(
     for i in fix {
         s[i] += at as u32;
     }
-    Upload { generated, scene: s, surfaces: Surfaces { list, offsets, at, len }, surface_words, terrain: t, layout: lay, tables, terrains, terrain_same, grids, grid_writes, terrain_room }
+    Upload { generated, scene: s, surfaces: Surfaces { list, offsets, room: surface_room, at, len }, surface_words, surface_patches, terrain: t, layout: lay, tables, terrains, terrain_same, grids, grid_writes, terrain_room }
 }
 
 /// A matrix as three vec4 rows, `w` carrying the translation.
@@ -982,6 +1070,58 @@ mod tests {
         let again = build(&scene(serde_json::json!([{ "type": "box", "position": [1, 0, 0] }])), &[], &[], 0, Some(&plain.surfaces));
         assert!(again.surface_words.is_none() && again.surfaces.at == plain.surfaces.at);
     }
+
+    /// One surface changed where the others did not, and as large as it
+    /// was (a control point moved): its words alone go up, over the old
+    /// ones, and the part is then what it would be made anew. One that
+    /// changes in size (a point more in its profile) has the part made
+    /// anew, as do surfaces in another order or number.
+    #[test]
+    fn a_changed_surface_goes_up_alone() {
+        let vase = |x: f32, belly: f32, extra: bool| {
+            let mut profile = vec![serde_json::json!([0.0, -0.6]), serde_json::json!([belly, -0.6]), serde_json::json!([belly, 0.0]), serde_json::json!([0.3, 0.6])];
+            if extra {
+                profile.push(serde_json::json!([0.2, 0.9]));
+                profile.push(serde_json::json!([0.4, 1.2]));
+            }
+            serde_json::json!({ "type": "revolve", "position": [x, 0, 0], "profile": profile, "degree": 2 })
+        };
+        // (three surfaces, the last one also measured by a distance program: it has its grid)
+        let cut = |belly: f32| serde_json::json!({ "type": "difference", "position": [0, 0, 3], "children": [{ "type": "box", "size": [1, 1, 1] }, vase(0.0, belly, false)] });
+        let mut cache = TerrainCache::default();
+        let mut scene = |objects: serde_json::Value| Scene::from_value(&serde_json::json!({ "objects": objects }), &mut cache).unwrap();
+        let first = build(&scene(serde_json::json!([vase(0.0, 0.5, false), vase(2.0, 0.7, false), cut(0.9)])), &[], &[], 0, None);
+        assert_eq!(first.surfaces.list.len(), 3);
+        let part = first.surface_words.clone().expect("the surfaces go up with the first upload");
+        // the buffer after an upload: the part as it was, the patches over it
+        let after = |held: &[u32], up: &Upload| {
+            let mut words = held.to_vec();
+            for (at, w) in &up.surface_patches {
+                words[*at as usize..*at as usize + w.len()].copy_from_slice(w);
+            }
+            words
+        };
+        // (the second's belly: other control points, as many of them)
+        let moved = build(&scene(serde_json::json!([vase(0.0, 0.5, false), vase(2.0, 0.75, false), cut(0.9)])), &[], &[], 0, Some(&first.surfaces));
+        assert!(moved.surface_words.is_none() && moved.surface_patches.len() == 1, "{} patches, the part sent again: {}", moved.surface_patches.len(), moved.surface_words.is_some());
+        assert!(moved.surface_patches[0].1.len() * 3 < part.len(), "the one surface, not the part");
+        let now = after(&part, &moved);
+        assert!(now != part && now == moved.surfaces.rebuild(), "the part with the patch over it is the part made anew");
+        assert_eq!((moved.surfaces.at, moved.surfaces.len), (first.surfaces.at, first.surfaces.len));
+        // (the one with a grid, its grid with it; and nothing changed: nothing goes up)
+        let grid = build(&scene(serde_json::json!([vase(0.0, 0.5, false), vase(2.0, 0.75, false), cut(0.8)])), &[], &[], 0, Some(&moved.surfaces));
+        assert!(grid.surface_words.is_none() && grid.surface_patches.len() == 1);
+        assert!(after(&now, &grid) == grid.surfaces.rebuild());
+        let same = build(&scene(serde_json::json!([vase(0.0, 0.5, false), vase(2.0, 0.75, false), cut(0.8)])), &[], &[], 0, Some(&grid.surfaces));
+        assert!(same.surface_words.is_none() && same.surface_patches.is_empty());
+        // (two points more in a profile: another size; one surface fewer:
+        // another number. The part anew, no patches)
+        for other in [serde_json::json!([vase(0.0, 0.5, true), vase(2.0, 0.75, false), cut(0.8)]), serde_json::json!([vase(0.0, 0.5, false), cut(0.8)])] {
+            let anew = build(&scene(other), &[], &[], 0, Some(&grid.surfaces));
+            assert!(anew.surface_words.is_some() && anew.surface_patches.is_empty());
+        }
+    }
+
 
     /// A flame that changes goes into the terrain buffer alone: the maps
     /// and the other flames' grids stay where they are, and its grid is

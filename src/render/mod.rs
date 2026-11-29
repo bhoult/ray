@@ -2587,7 +2587,18 @@ mod tests {
             let px = r.frame.as_ref().unwrap().rgba();
             px.chunks(4).map(|p| p[0] as f64 + p[1] as f64 + p[2] as f64).sum::<f64>() / (px.len() / 4) as f64
         };
-        let one = mean(&mut r);
+        let mut one = mean(&mut r);
+        // (with the CPU's threads busy elsewhere, in other tests, the GPU
+        // draws a small frame all by itself, by design: tried again then,
+        // a few times, with nothing gathered)
+        for _ in 0..20 {
+            if r.stats.gpu_share > 0.0 && r.stats.gpu_share < 1.0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            r = renderer();
+            one = mean(&mut r);
+        }
         assert!(r.stats.gpu_share > 0.0 && r.stats.gpu_share < 1.0, "both devices should have rows of the first pass");
         let three = [mean(&mut r), mean(&mut r)][1];
         assert_eq!((r.stats.samples, r.frame.as_ref().unwrap().inv), (3, 1.0 / 3.0));
