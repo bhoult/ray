@@ -576,8 +576,9 @@ pub struct World {
     parts: HashMap<usize, Vec<u32>>,
     /// the time a step may take (the viewer's: a frame of its window waits
     /// for it); when it is up, what is left of the step is let go, and the
-    /// simulation runs slow, as it does beyond `MAX_STEPS`. None: the
-    /// whole step whatever it takes (the same every time: tests, --drop)
+    /// simulation runs slow. None: the whole step whatever it takes (the
+    /// same every time: tests, --drop, and the viewer's frames rendered
+    /// whole, a video's)
     pub budget: Option<std::time::Duration>,
     /// how much of the last step was let go, seconds (0: it kept up)
     pub let_go: f32,
@@ -643,6 +644,10 @@ impl World {
             }
         });
         self.let_go = left.max(0.0);
+        // (what a body has lived, and lain still, is what was simulated:
+        // counted by the frame's time, a slow body fell asleep in the air
+        // while the simulation ran slow)
+        let dt = (dt.min(0.05) - self.let_go).max(0.0);
         for b in &mut self.bodies {
             if b.held {
                 continue;
@@ -1208,6 +1213,19 @@ mod tests {
         assert_eq!(none_let_go, 0.0);
         assert!((50.0 - whole - 0.5).abs() < 0.02, "a sixtieth of a second at 30 m/s: fell {} m", 50.0 - whole);
         assert!(let_go > 0.01 && 50.0 - part < 0.1, "one small step: fell {} m, {let_go} s let go", 50.0 - part);
+        // (and a body has lain still for as long as was simulated, not for
+        // the frame's time: one hanging in the air, a frame of a sixtieth
+        // of a second of which a 240th was stepped)
+        let hang = |budget: Option<std::time::Duration>| {
+            let (scene, mut w) = world(serde_json::json!([{ "type": "plane" }, { "type": "sphere", "radius": 0.05, "position": [0, 50, 0], "gravity": false }]), serde_json::json!({}), &[1]);
+            w.budget = budget;
+            w.step(&scene, &Settings::default(), 1.0 / 60.0, &mut |_| None);
+            (w.bodies[0].rest, w.bodies[0].age)
+        };
+        let (rest, age) = hang(None);
+        assert!((rest - 1.0 / 60.0).abs() < 1e-5 && (age - 1.0 / 60.0).abs() < 1e-5, "rest {rest}, age {age}");
+        let (rest, age) = hang(Some(std::time::Duration::ZERO));
+        assert!((rest - DT).abs() < 1e-5 && (age - DT).abs() < 1e-5, "rest {rest}, age {age}: one step of {DT}");
     }
 
     /// The scene's gravity: on the Moon a box falls slower.

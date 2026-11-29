@@ -950,6 +950,9 @@ pub struct App {
     posted: u64,
     shown_serial: u64,
     world: physics::World,
+    /// how far the physics has fallen behind since the scene was opened,
+    /// seconds: the time its steps let go (`physics::World::budget`)
+    pub(super) physics_behind: f32,
     /// the scene as opened (Reset scene goes back to it), and whether the
     /// file still holds it (no save since)
     original: serde_json::Value,
@@ -1131,6 +1134,11 @@ pub struct App {
     ctx: egui::Context,
 }
 
+/// The time the physics may take of a frame of the window: beyond it the
+/// simulation runs slow and the window keeps its rate. Not of a frame
+/// rendered whole (a video's): those take their physics whole.
+const PHYSICS_A_FRAME: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// The least time between two frames of the window (about 170 a second at most),
 /// and under test (a 60 Hz display's).
 const MIN_FRAME: std::time::Duration = std::time::Duration::from_millis(6);
@@ -1279,7 +1287,8 @@ impl App {
             shown_serial: 0,
             // (a frame of the window waits for the physics: no more than
             // this of it, the simulation running slow beyond)
-            world: physics::World::within(std::time::Duration::from_millis(10)),
+            world: physics::World::within(PHYSICS_A_FRAME),
+            physics_behind: 0.0,
             charge: None,
             dolly: [0.0; 3],
             dolly_until: Instant::now(),
@@ -1584,6 +1593,7 @@ impl App {
                 self.emitters.clear();
                 self.world.bodies.clear();
                 self.world.ripples.clear();
+                self.physics_behind = 0.0;
                 self.placed.0.clear();
                 self.gesture = None;
                 if let Selection::Node { top, sub } = &self.sel
@@ -1771,6 +1781,7 @@ impl App {
         self.emitters.clear();
         self.world.bodies.clear();
         self.world.ripples.clear();
+        self.physics_behind = 0.0;
         self.placed.0.clear();
         self.gesture = None;
         self.charge = None;
@@ -3242,6 +3253,10 @@ impl App {
             self.world.bodies[i].obj = self.object_of(top);
         }
         self.world.bodies.retain(|b| b.obj.is_some());
+        // (a frame rendered whole, a video's, moves the scene by exactly its
+        // time however long that takes: slowed, the video showed the
+        // scene in slow motion)
+        self.world.budget = self.steady.is_none().then_some(PHYSICS_A_FRAME);
         let App { world, doc, scene, settings, placed, emitters, .. } = self;
         let scene = scene.clone();
         // a hit sets an object moving (a placed one too, which is then dropped)
@@ -3258,6 +3273,10 @@ impl App {
             placed.0.remove(&top);
             Self::body_for(doc, &scene, o)
         });
+        self.physics_behind += self.world.let_go;
+        if self.steady.is_some() && self.world.let_go > 0.0 {
+            eprintln!("ray: the physics let {:.4} s go in a frame rendered whole", self.world.let_go);
+        }
         self.place_all();
         for b in self.world.bodies.iter().filter(|b| b.asleep() && b.top >= emitter::BASE) {
             self.emitters.rest(b.top);
@@ -4252,6 +4271,7 @@ impl App {
         self.emitters.clear();
         self.world.bodies.clear();
         self.world.ripples.clear();
+        self.physics_behind = 0.0;
         self.placed.0.clear();
         self.gesture = None;
         self.charge = None;

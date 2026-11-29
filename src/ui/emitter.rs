@@ -142,6 +142,10 @@ pub struct Emitters {
     /// and its seed)
     owed: HashMap<usize, f32>,
     sent: HashMap<usize, u64>,
+    /// each emitter's object as last made solid, and that body's bounding
+    /// radius: whether the nozzle is clear is known before a body is made
+    /// (a duck's takes its three hundred points and its mass)
+    reach: HashMap<usize, (Value, f32)>,
     /// each emitter's node as last seen, by index, and the object count then:
     /// how copies find their emitter again when objects before it come and go
     seen: HashMap<usize, u64>,
@@ -173,6 +177,7 @@ impl Emitters {
         }
         self.owed.clear();
         self.sent.clear();
+        self.reach.clear();
         self.seen.clear();
     }
 
@@ -314,9 +319,13 @@ impl Emitters {
                         ch.bodies.extend(body);
                         ch.spawned = true;
                     }
-                    // (the nozzle is not clear: the rest are owed still)
+                    // (the nozzle is not clear: one is owed still. Not
+                    // all that came due meanwhile: after five seconds
+                    // with a copy lying on it, an emitter of two a second
+                    // would send out ten in ten frames)
                     Err(Blocked) => {
-                        *self.owed.entry(i).or_insert(0.0) += (wanted - k) as f32;
+                        let owed = self.owed.entry(i).or_insert(0.0);
+                        *owed = (*owed + (wanted - k) as f32).min(1.0);
                         break;
                     }
                 }
@@ -401,13 +410,21 @@ impl Emitters {
             grow: s.grow,
             fade: s.fade,
         };
-        let body = if s.physics { self.body(doc, &p) } else { None };
         // (a solid copy is not born while another of this emitter's is
-        // still at the nozzle: see CLEAR)
-        if let Some(b) = &body {
-            let near = b.radius * CLEAR;
-            let at_nozzle = |q: &Particle| q.emitter == emitter && q.physics && q.node.get("position").and_then(super::doc::as_vec3).is_some_and(|a| (Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32) - at).length() < near);
-            if self.particles.iter().any(at_nozzle) {
+        // still at the nozzle: see CLEAR. Known before its body is made,
+        // where one of this object has been made before)
+        let in_the_way = |particles: &[Particle], radius: f32| {
+            let near = radius * CLEAR;
+            particles.iter().any(|q| q.emitter == emitter && q.physics && q.node.get("position").and_then(super::doc::as_vec3).is_some_and(|a| (Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32) - at).length() < near))
+        };
+        let known = self.reach.get(&emitter).filter(|(emit, _)| s.physics && *emit == s.emit).map(|r| r.1);
+        if known.is_some_and(|radius| in_the_way(&self.particles, radius)) {
+            return Err(Blocked);
+        }
+        let body = if s.physics { self.body(doc, &p) } else { None };
+        if let (Some(b), None) = (&body, known) {
+            self.reach.insert(emitter, (s.emit.clone(), b.radius));
+            if in_the_way(&self.particles, b.radius) {
                 return Err(Blocked);
             }
         }
@@ -532,6 +549,29 @@ mod tests {
         }
         let ch = e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
         assert_eq!((e.particles.len(), ch.bodies.len(), ch.gone), (3, 1, vec![first]));
+        // what came due while the nozzle was not clear is not made up for:
+        // two a second, a copy lying on the tip for five seconds, then
+        // gone from it: one at once and one more in the next half second,
+        // not ten in ten steps
+        let doc = json!({ "objects": [
+            { "type": "plane" },
+            { "type": "emitter", "rate": 2, "lifespan": 0, "physics": true, "max": 40, "position": [0, 1, 0], "emit": { "type": "sphere", "radius": 0.1 } }
+        ]});
+        let mut e = Emitters::default();
+        let mut born = 0;
+        for _ in 0..110 {
+            born += e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY).bodies.len();
+        }
+        assert_eq!(born, 1, "the first lies on the tip: no other in five seconds");
+        e.place(e.particles[0].id, [0.0, 3.0, 0.0], [0.0; 3]);
+        let mut then = 0;
+        for _ in 0..10 {
+            then += e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY).bodies.len();
+            for id in e.particles.iter().map(|p| p.id).collect::<Vec<_>>() {
+                e.place(id, [0.0, 3.0, 0.0], [0.0; 3]);
+            }
+        }
+        assert!((1..=2).contains(&then), "{then} born in the half second after it cleared");
     }
 
     #[test]

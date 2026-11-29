@@ -411,7 +411,8 @@ mod tests {
     }
 
     /// Every value a scene holds set, one at a time, to each of `values`:
-    /// the scene compiled and a small frame traced on the CPU. First every
+    /// the scene compiled, packed for the GPU (no device: nothing is run
+    /// there) and a small frame traced on the CPU. First every
     /// shape type's fields (and a node's own: position, rotation, scale,
     /// material, name), on what Add makes of it; then what the shipped
     /// scenes say outside their objects (camera, environment, render
@@ -432,6 +433,9 @@ mod tests {
             let wrong = went_wrong(
                 move || {
                     let Ok(scene) = crate::scene::Scene::from_value(&doc, &mut crate::scene::TerrainCache::default()) else { return };
+                    // (what the GPU would be handed: its programs written
+                    // and the scene packed, which needs no device)
+                    let _ = crate::gpu::codegen::build(&scene, &[], &[], 0, None);
                     let draw = |cam: &crate::camera::Camera, set: Settings| {
                         let mut r = Renderer::new();
                         for id in 1..3 {

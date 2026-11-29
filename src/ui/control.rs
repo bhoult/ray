@@ -327,7 +327,7 @@ impl App {
     }
 
     fn status(&self) -> Value {
-        json!({
+        let mut status = json!({
             "file": self.path.display().to_string(),
             "unsaved_edits": self.doc.dirty,
             // unsaved edits an earlier run kept of this scene (File >
@@ -402,7 +402,14 @@ impl App {
             "paused": self.paused.is_some(),
             // game mode's walker (null: editing)
             "game": self.game.as_ref().map(|g| json!({ "height_m": g.height, "grounded": g.grounded, "feet": g.feet_world(), "up": g.up(), "in_water": g.wet, "diving": g.diving })),
-        })
+        });
+        // (added here: the macro above is as deep as it goes)
+        // how far the physics has fallen behind since the scene was
+        // opened, seconds (it has 10 ms of a frame: with hundreds of
+        // bodies in motion the simulation runs slow; not in a video
+        // rendered a frame at a time)
+        status["physics_behind"] = json!((self.physics_behind as f64 * 1000.0).round() / 1000.0);
+        status
     }
 
     fn camera_json(&self) -> Value {

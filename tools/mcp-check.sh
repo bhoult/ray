@@ -29,6 +29,7 @@ cp saves/cornell.json "$tmp/second.json"
 cp saves/water.json "$tmp/water.json"
 cp saves/showcase.json "$tmp/showcase.json"
 cp saves/flames.json "$tmp/flames.json"
+printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
 python3 - "$tmp" <<'PY'
@@ -210,6 +211,15 @@ reqs = [
     ("open_scene", {"path": f"{t}/water.json"}),
     ("open_scene", {"path": f"{t}/flames.json"}),
     ("screenshot", {"width": 160, "samples": 4, "timeout": 12}),
+    ("viewer_status", {}),
+    # (an emitter of 120 small solid copies a second: with hundreds in
+    # motion the physics, which has 10 ms of each frame of the window, lets
+    # time go and says how much. A video rendered a frame at a time takes
+    # every step all the same: the viewer says so on its log if one did not)
+    ("open_scene", {"path": f"{t}/emit-solid.json"}),
+    ("wait", {"seconds": 6}),
+    ("render_video", {"seconds": 0.3, "width": 160, "height": 90, "samples": 1}),
+    ("wait", {"for": "recording", "timeout": 60}),
     ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
@@ -477,6 +487,11 @@ check(131, f"its flames quick drafts at first ({drafts(131)} of them)", (drafts(
 check(132, f"and in full by themselves soon after ({drafts(132)} drafts left)", not err(132) and drafts(132) == 0)
 check(134, "opened again after another scene", not err(133) and not err(134))
 check(136, f"a screenshot asked for straight away is of the flames in full ({drafts(136)} drafts after it; {text(135)})", not err(135) and drafts(136) == 0)
+s138 = data(138) or {}
+log2 = open(f"{t}/viewer2.log", errors="replace").read()
+check(138, f"an emitter of 120 solid copies a second: {s138.get('falling_objects')} in motion after 6 s, the window's physics {s138.get('physics_behind')} s behind", not err(137) and not err(138) and (s138.get("falling_objects") or 0) > 100 and (s138.get("physics_behind") or 0) > 0)
+check(140, "a video of it rendered a frame at a time", not err(139) and not err(140) and (data(140) or {}).get("timed_out") is False)
+check(141, "took its physics whole (nothing let go in a frame rendered whole)", not err(141) and "let" not in "".join(l for l in log2.splitlines() if "the physics let" in l))
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
