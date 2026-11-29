@@ -1277,7 +1277,9 @@ impl App {
             last_still: None,
             posted: 0,
             shown_serial: 0,
-            world: physics::World::default(),
+            // (a frame of the window waits for the physics: no more than
+            // this of it, the simulation running slow beyond)
+            world: physics::World::within(std::time::Duration::from_millis(10)),
             charge: None,
             dolly: [0.0; 3],
             dolly_until: Instant::now(),

@@ -157,8 +157,8 @@ pub const SHAPES: &[ShapeInfo] = &[
             ("fade", "Seconds a copy takes to shrink away at the end of its life."),
             ("speed", "Launch speed in metres a second, along the emitter's +y."),
             ("spread", "How far from straight the copies may fly, in degrees (0 = all the same way, 180 = every way)."),
-            ("physics", "Copies are solid: they bounce, roll and pile up (with the emitted object's mass, friction and bounce). Off: they fly through everything, under gravity unless the emitted object says gravity off."),
-            ("max", "The most copies at once: when there are more, the oldest goes."),
+            ("physics", "Copies are solid: they bounce, roll and pile up (with the emitted object's mass, friction and bounce). A solid copy is born once the last has moved off the nozzle, so a high rate sends out as many as fit through. Off: they fly through everything, under gravity unless the emitted object says gravity off."),
+            ("max", "The most copies at once: when there are more, the oldest goes. No more than 5000, whatever it says."),
             ("visible", "Show the emitter itself (a small glowing nozzle). Hidden, it still emits; select it in the object list."),
             ("seed", "Random seed of the directions."),
             ("emit", "The object sent out: any shape, with its own material, size, mass and gravity (select it below the emitter to edit it)."),
@@ -392,6 +392,159 @@ mod tests {
             let doc = serde_json::json!({ "objects": [node] });
             let scene = crate::scene::Scene::from_value(&doc, &mut crate::scene::TerrainCache::default()).unwrap();
             assert!(scene.problems.is_empty(), "{}: {:?}", s.ty, scene.problems);
+        }
+    }
+
+    /// What went wrong with `case`, run on a thread of its own: it
+    /// panicked (and with what), or did not end within `secs`.
+    fn went_wrong(case: impl FnOnce() + Send + std::panic::UnwindSafe + 'static, secs: f32) -> Option<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let r = std::panic::catch_unwind(case);
+            let _ = tx.send(r.map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|m| m.to_string())).unwrap_or_default()));
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs_f32(secs)) {
+            Ok(Ok(())) => None,
+            Ok(Err(why)) => Some(format!("panicked: {why}")),
+            Err(_) => Some(format!("did not end in {secs} s")),
+        }
+    }
+
+    /// Every value a scene holds set, one at a time, to each of `values`:
+    /// the scene compiled and a small frame traced on the CPU. First every
+    /// shape type's fields (and a node's own: position, rotation, scale,
+    /// material, name), on what Add makes of it; then what the shipped
+    /// scenes say outside their objects (camera, environment, render
+    /// settings, materials: each value once, a material's field once for
+    /// all materials), over a few spheres that wear the materials, drawn
+    /// with the scene's own settings from its own camera. How many cases,
+    /// and those that went wrong.
+    fn sweep(values: &[Value]) -> (usize, Vec<String>) {
+        use crate::render::{Renderer, View, Waves};
+        use crate::settings::{Device, Mode, Settings};
+        let verbose = std::env::var_os("RAY_FUZZ_VERBOSE").is_some();
+        let (mut cases, mut bad) = (0, Vec::new());
+        let mut run = |label: String, doc: Value, own: bool| {
+            if verbose {
+                eprintln!("case {label}");
+            }
+            cases += 1;
+            let wrong = went_wrong(
+                move || {
+                    let Ok(scene) = crate::scene::Scene::from_value(&doc, &mut crate::scene::TerrainCache::default()) else { return };
+                    let draw = |cam: &crate::camera::Camera, set: Settings| {
+                        let mut r = Renderer::new();
+                        for id in 1..3 {
+                            r.render(&scene, cam, &Settings { device: Device::Cpu, ..set }, 32, 16, id, &View::default(), &Waves::default());
+                        }
+                    };
+                    if own {
+                        let Ok(set) = crate::initial_settings(&scene, None) else { return };
+                        draw(&crate::start_camera(&scene), set);
+                    } else {
+                        let cam = crate::camera::Camera::new(crate::math::Vec3::new(0.0, 1.2, 5.0), 0.0, -0.15, 55.0);
+                        draw(&cam, Settings::default());
+                        draw(&cam, Settings { mode: Mode::PathTrace, ..Settings::default() });
+                    }
+                },
+                20.0,
+            );
+            if let Some(why) = wrong {
+                bad.push(format!("{label}: {why}"));
+            }
+        };
+        for s in shapes() {
+            let node: Value = serde_json::from_str(s.new).unwrap();
+            let mut keys: Vec<String> = s.fields.iter().map(|f| f.0.to_string()).collect();
+            for k in node.as_object().unwrap().keys().map(String::as_str).chain(["position", "rotation", "scale", "material", "name"]) {
+                if k != "type" && !keys.iter().any(|have| have == k) {
+                    keys.push(k.to_string());
+                }
+            }
+            for key in &keys {
+                for v in values {
+                    let mut n = node.clone();
+                    n[key.as_str()] = v.clone();
+                    run(format!("{} {key} = {v}", s.ty), serde_json::json!({ "objects": [n, { "type": "plane", "offset": -1.5 }] }), false);
+                }
+            }
+        }
+        fn walk(v: &Value, at: String, out: &mut Vec<String>) {
+            match v {
+                Value::Object(m) => m.iter().for_each(|(k, x)| walk(x, format!("{at}/{k}"), out)),
+                Value::Array(a) => {
+                    out.push(at.clone());
+                    a.iter().enumerate().for_each(|(i, x)| walk(x, format!("{at}/{i}"), out));
+                }
+                _ => out.push(at),
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut files: Vec<_> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/saves")).unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+        files.sort();
+        for file in files {
+            let mut base: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            let names: Vec<String> = base.get("materials").and_then(Value::as_object).map(|m| m.keys().take(8).cloned().collect()).unwrap_or_default();
+            let mut objects = vec![serde_json::json!({ "type": "plane", "offset": -1.5 })];
+            for (i, name) in names.iter().enumerate() {
+                objects.push(serde_json::json!({ "type": "sphere", "radius": 0.4, "position": [i as f32 - 3.5, 0, 0], "material": name }));
+            }
+            base["objects"] = Value::Array(objects);
+            let mut leaves = Vec::new();
+            for (k, x) in base.as_object().unwrap() {
+                if k != "objects" && k != "description" {
+                    walk(x, format!("/{k}"), &mut leaves);
+                }
+            }
+            for at in leaves {
+                let parts: Vec<&str> = at.split('/').collect();
+                let sig = if parts.get(1) == Some(&"materials") && parts.len() > 3 { format!("/materials/*/{}", parts[3..].join("/")) } else { at.clone() };
+                if !seen.insert(sig) {
+                    continue;
+                }
+                for v in values {
+                    let mut doc = base.clone();
+                    *doc.pointer_mut(&at).unwrap() = v.clone();
+                    run(format!("{} {at} = {v}", file.file_name().unwrap().to_string_lossy()), doc, true);
+                }
+            }
+        }
+        (cases, bad)
+    }
+
+    /// No value a scene can hold ends the viewer: every field of every
+    /// shape type, and the camera, environment, render settings and
+    /// materials of the shipped scenes, set to nothing, an empty list, and
+    /// numbers far out of any range (the largest becomes infinite as an
+    /// f32), compile or are refused, and what compiles is traced, without
+    /// a panic and in good time. A scene file, a paste and an edit over
+    /// the MCP can carry any of them. (And the way this is told works: a
+    /// case that panics and one that does not end are told as such.)
+    #[test]
+    fn fields_at_extremes() {
+        assert!(went_wrong(|| panic!("this one does"), 5.0).is_some_and(|w| w.contains("this one does")));
+        assert!(went_wrong(|| std::thread::sleep(std::time::Duration::from_millis(300)), 0.05).is_some_and(|w| w.contains("did not end")));
+        assert_eq!(went_wrong(|| {}, 5.0), None);
+        let values: Vec<Value> = serde_json::from_str("[0, -1e9, 1e39, null, []]").unwrap();
+        let (cases, bad) = sweep(&values);
+        assert!(cases > 4000, "{cases} cases");
+        assert!(bad.is_empty(), "{} of {cases} went wrong:\n{}", bad.len(), bad.join("\n"));
+    }
+
+    /// (helper, not a check) As `fields_at_extremes` with four times the
+    /// values (small, negative, of another kind, lists of the wrong
+    /// length): half a minute.
+    ///   cargo test --release fields_out_of_range -- --ignored --nocapture
+    /// (RAY_FUZZ_VERBOSE=1 names each case as it begins: the last one named
+    /// is the one that ended the process, where one does.)
+    #[test]
+    #[ignore]
+    fn fields_out_of_range() {
+        let values: Vec<Value> = serde_json::from_str(r#"[0, -1, 1, 0.5, 1e-9, -1e-9, 1e9, -1e9, 1e30, 1e39, 7, 1000, null, "", "x", true, [], [0, 0, 0], [1e9, -1e9, 0], [1, 1], {}]"#).unwrap();
+        let (cases, bad) = sweep(&values);
+        eprintln!("{cases} cases, {} went wrong", bad.len());
+        for b in &bad {
+            eprintln!("{b}");
         }
     }
 

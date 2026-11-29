@@ -522,6 +522,19 @@ prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
 if grep -q "test: slide frame 55: seed = 8, flame drafts 0, the pointer at work true" "$tmp/slide-full.log"; then pass "with draft flames off, the dragged flame is in full at every step"; else fail "draft flames off: $(grep 'test: slide' "$tmp/slide-full.log" | tr '\n' ';')"; fi
 
+# an emitter asked for 120 small solid copies a second, four times what the
+# inspector's rate goes to: the window keeps its rate. (Two were born in one
+# step, in the same place and so in one another, and flew on as one, every
+# point of each touching the other: at a hundred copies a frame took half a
+# second, and 30 frames 17 s. A solid copy now waits for the last to leave
+# the nozzle, and a frame's physics takes 10 ms at most)
+printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
+prefs "$tmp/emit-solid"
+run emit-solid "$tmp/emit-solid.json" 300 RAY_TEST_CONFIG="$tmp/emit-solid" RAY_PACE=20-290 RAY_TEST_TIMEOUT=60
+longest=$(grep "test: pace frames" "$tmp/emit-solid.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+moving=$(grep -E "^test: frame [0-9]+ at" "$tmp/emit-solid.log" | tail -1 | sed -E 's/.*bodies ([0-9]+).*/\1/')
+if [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 100) }' && [ -n "$moving" ] && [ "$moving" -gt 150 ]; then pass "120 solid copies a second from an emitter: the window keeps its rate (its longest frame: $longest ms, $moving copies in motion at the end)"; else fail "120 solid copies a second from an emitter: the longest frame ${longest:-none: it did not get through 300 frames in a minute} ms, ${moving:-?} copies in motion"; fi
+
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
   exit 1

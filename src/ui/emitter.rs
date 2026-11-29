@@ -16,6 +16,25 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 /// Emitted objects' ids start here (documents never have this many objects).
 pub const BASE: usize = 1 << 24;
 
+/// The most copies an emitter has at once, whatever its `max` says. Each
+/// is an object of the scene, compiled again at every frame it moves in:
+/// the inspector's field stops at 300, but a scene file or an edit over the
+/// MCP can say anything, and with a rate to match, the first step of a
+/// thousand million made copies until the memory was gone.
+pub const MOST: usize = 5000;
+
+/// How far the last solid copy must be from the nozzle's tip before the
+/// next is born, in the copy's own bounding radii. Two solid copies born
+/// in the same place (two in one step: 120 a second, or 30 a second in a
+/// slow frame) lay exactly in one another, every point of each on the
+/// other's surface: the physics did not part them, they flew on as one,
+/// and a couple of hundred such pairs took its step from a millisecond to
+/// a tenth of a second and more. A quarter of the radius is enough for the
+/// physics to push the two apart, and holds back few births: 30 a second
+/// of a sphere 24 cm across sent out at 1 m/s still come at 28 a second
+/// (the whole radius: at 7).
+const CLEAR: f32 = 0.25;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
     /// flying on its own (no physics: it passes through things)
@@ -105,7 +124,7 @@ fn settings(node: &Value) -> Option<Settings> {
         speed,
         spread: spread.clamp(0.0, 180.0),
         physics,
-        max: max.max(1) as usize,
+        max: (max as usize).clamp(1, MOST),
         seed: seed as u64,
         emit,
         pos: def.position.map(Vec3::from_array).unwrap_or(Vec3::ZERO),
@@ -141,6 +160,10 @@ pub struct Changes {
     pub gone: Vec<usize>,
     pub spawned: bool,
 }
+
+/// Why a copy that was to be born was not: the nozzle is not clear of the
+/// last solid copy (`CLEAR`).
+struct Blocked;
 
 impl Emitters {
     pub fn clear(&mut self) {
@@ -284,10 +307,26 @@ impl Emitters {
             *owed = (*owed + s.rate * dt).min(s.max as f32);
             let n = owed.floor() as usize;
             *owed -= n as f32;
-            // the oldest go first when there are too many (also when the
-            // maximum was lowered)
+            let wanted = n.min(s.max);
+            for k in 0..wanted {
+                match self.spawn(doc, i, &s, now) {
+                    Ok(body) => {
+                        ch.bodies.extend(body);
+                        ch.spawned = true;
+                    }
+                    // (the nozzle is not clear: the rest are owed still)
+                    Err(Blocked) => {
+                        *self.owed.entry(i).or_insert(0.0) += (wanted - k) as f32;
+                        break;
+                    }
+                }
+            }
+            // the oldest go when there are too many (also when the maximum
+            // was lowered): after the births, for as many as were born,
+            // not as many as were owed (a nozzle that is not clear holds
+            // births back, and what is there stays)
             let mine = self.particles.iter().filter(|p| p.emitter == i).count();
-            let over = (mine + n).saturating_sub(s.max);
+            let over = mine.saturating_sub(s.max);
             if over > 0 {
                 let mut k = 0;
                 let gone = &mut ch.gone;
@@ -302,12 +341,6 @@ impl Emitters {
                     !old
                 });
                 changed = true;
-            }
-            for _ in 0..n.min(s.max) {
-                if let Some(b) = self.spawn(doc, i, &s, now) {
-                    ch.bodies.push(b);
-                }
-                ch.spawned = true;
             }
         }
         // the flying fly
@@ -334,11 +367,11 @@ impl Emitters {
         ch
     }
 
-    fn spawn(&mut self, doc: &Value, emitter: usize, s: &Settings, now: f32) -> Option<Body> {
+    /// A copy of emitter `emitter`'s object, sent out now: with its body
+    /// where it is solid.
+    fn spawn(&mut self, doc: &Value, emitter: usize, s: &Settings, now: f32) -> Result<Option<Body>, Blocked> {
         // a direction in the cone about the emitter's +y
-        let sent = self.sent.entry(emitter).or_insert(0);
-        let n = *sent;
-        *sent += 1;
+        let n = *self.sent.entry(emitter).or_insert(0);
         let (u1, u2) = (Self::random(s.seed, emitter, n, 1), Self::random(s.seed, emitter, n, 2));
         let theta = s.spread.to_radians() * u1.sqrt();
         let phi = u2 * std::f32::consts::TAU;
@@ -354,7 +387,6 @@ impl Emitters {
         }
         let gravity = node.get("gravity").and_then(Value::as_bool).unwrap_or(true);
         let id = BASE + self.next;
-        self.next += 1;
         let mut p = Particle {
             id,
             emitter,
@@ -370,6 +402,17 @@ impl Emitters {
             fade: s.fade,
         };
         let body = if s.physics { self.body(doc, &p) } else { None };
+        // (a solid copy is not born while another of this emitter's is
+        // still at the nozzle: see CLEAR)
+        if let Some(b) = &body {
+            let near = b.radius * CLEAR;
+            let at_nozzle = |q: &Particle| q.emitter == emitter && q.physics && q.node.get("position").and_then(super::doc::as_vec3).is_some_and(|a| (Vec3::new(a[0] as f32, a[1] as f32, a[2] as f32) - at).length() < near);
+            if self.particles.iter().any(at_nozzle) {
+                return Err(Blocked);
+            }
+        }
+        *self.sent.entry(emitter).or_insert(0) += 1;
+        self.next += 1;
         let body = body.map(|mut b| {
             b.v = p.vel;
             b
@@ -378,7 +421,7 @@ impl Emitters {
             p.state = State::Body;
         }
         self.particles.push(p);
-        body
+        Ok(body)
     }
 
     fn body(&self, doc: &Value, p: &Particle) -> Option<Body> {
@@ -433,6 +476,63 @@ impl Emitters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An emitter told to send out a thousand million copies a second, up
+    /// to four thousand million at once (a scene file or an edit over the
+    /// MCP can say so; the inspector's fields stop at 30 and 300), has
+    /// `MOST` at once, and its first step is over in good time.
+    #[test]
+    fn the_most_copies_at_once() {
+        let doc = json!({ "objects": [
+            { "type": "plane" },
+            { "type": "emitter", "rate": 1e9, "lifespan": 0, "physics": false, "max": 4_000_000_000u32, "position": [0, 1, 0] }
+        ]});
+        let mut e = Emitters::default();
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
+        }
+        assert_eq!(e.particles.len(), MOST);
+        assert!(t.elapsed().as_secs_f32() < 5.0, "three steps took {:?}", t.elapsed());
+    }
+
+    /// A solid copy is not born while the last is still at the nozzle: of
+    /// two owed in one step one is born and the other stays owed, until
+    /// the first has moved off (here: put a radius away, as the physics
+    /// does). And what is owed and not born pushes no older copy out: the
+    /// emitter keeps what it has.
+    #[test]
+    fn a_solid_copy_waits_for_the_nozzle_to_clear() {
+        let doc = json!({ "objects": [
+            { "type": "plane" },
+            { "type": "emitter", "rate": 1e9, "lifespan": 0, "physics": true, "max": 3, "position": [0, 1, 0], "emit": { "type": "sphere", "radius": 0.1 } }
+        ]});
+        let mut e = Emitters::default();
+        let ch = e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
+        assert_eq!((e.particles.len(), ch.bodies.len()), (1, 1), "three owed, one born");
+        // (still there: none born, and the one there is not pushed out)
+        let ch = e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
+        assert_eq!((e.particles.len(), ch.bodies.len(), ch.gone.len()), (1, 0, 0));
+        let first = e.particles[0].id;
+        let at = e.particles[0].node["position"].clone();
+        let at: Vec<f32> = at.as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+        // (a tenth of its radius off: still in the way; a whole radius: clear)
+        e.place(first, [at[0], at[1] + 0.01, at[2]], [0.0; 3]);
+        assert_eq!(e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY).bodies.len(), 0);
+        e.place(first, [at[0], at[1] + 0.1, at[2]], [0.0; 3]);
+        let ch = e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
+        assert_eq!((e.particles.len(), ch.bodies.len()), (2, 1));
+        // (the most at once: the oldest goes for the fourth, one at a time)
+        for id in e.particles.iter().map(|p| p.id).collect::<Vec<_>>() {
+            e.place(id, [at[0], at[1] + 1.0, at[2]], [0.0; 3]);
+        }
+        e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
+        for id in e.particles.iter().map(|p| p.id).collect::<Vec<_>>() {
+            e.place(id, [at[0], at[1] + 1.0, at[2]], [0.0; 3]);
+        }
+        let ch = e.step(&doc, 0.05, crate::scene::EARTH_GRAVITY);
+        assert_eq!((e.particles.len(), ch.bodies.len(), ch.gone), (3, 1, vec![first]));
+    }
 
     #[test]
     fn emits_ages_and_lets_go() {

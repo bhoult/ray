@@ -574,9 +574,21 @@ pub struct World {
     /// the compiled objects of each group (by its index in the document): a
     /// group moves as one body, none of whose members is fixed scene to it
     parts: HashMap<usize, Vec<u32>>,
+    /// the time a step may take (the viewer's: a frame of its window waits
+    /// for it); when it is up, what is left of the step is let go, and the
+    /// simulation runs slow, as it does beyond `MAX_STEPS`. None: the
+    /// whole step whatever it takes (the same every time: tests, --drop)
+    pub budget: Option<std::time::Duration>,
+    /// how much of the last step was let go, seconds (0: it kept up)
+    pub let_go: f32,
 }
 
 impl World {
+    /// A world whose steps take `budget` at most (see there).
+    pub fn within(budget: std::time::Duration) -> World {
+        World { budget: Some(budget), ..Default::default() }
+    }
+
     /// Adds a ripple; when there are as many as the renderer takes, it
     /// replaces the faintest.
     fn ripple(&mut self, r: Ripple) {
@@ -611,9 +623,13 @@ impl World {
                 self.parts.entry(o.doc_index).or_default().push(i as u32);
             }
         }
+        let began = std::time::Instant::now();
         crate::render::query(scene, s, |ctx, regs| {
             let mut steps = 0;
-            while left > 1e-6 && steps < MAX_STEPS {
+            // (many small bodies thrown apart, copies of an emitter born
+            // inside one another, each take the shortest step there is: a
+            // hundred of them, and a frame's steps took half a second)
+            while left > 1e-6 && steps < MAX_STEPS && (steps == 0 || self.budget.is_none_or(|most| began.elapsed() < most)) {
                 let fastest = self
                     .bodies
                     .iter()
@@ -626,6 +642,7 @@ impl World {
                 self.substep(ctx, regs, h, wake);
             }
         });
+        self.let_go = left.max(0.0);
         for b in &mut self.bodies {
             if b.held {
                 continue;
@@ -1170,6 +1187,27 @@ mod tests {
         let (x, slept) = run(&scene, &mut w, 4.0)[0];
         assert!(slept, "should come to rest");
         assert!((x.y - 0.25).abs() < 0.01, "should rest on the floor: y {}", x.y);
+    }
+
+    /// A step given no time (the viewer's has ten milliseconds a frame)
+    /// takes one of its small steps and lets the rest go: the simulation
+    /// runs slow, the body less far along than one stepped in full, and
+    /// says how much it let go. With no limit, all of the step is taken.
+    #[test]
+    fn a_step_out_of_time_lets_the_rest_go() {
+        let fall = |budget: Option<std::time::Duration>| {
+            let (scene, mut w) = world(serde_json::json!([{ "type": "plane" }, { "type": "sphere", "radius": 0.05, "position": [0, 50, 0] }]), serde_json::json!({}), &[1]);
+            w.budget = budget;
+            // (thrown down at 30 m/s: many small steps a frame)
+            w.bodies[0].v = Vec3::new(0.0, -30.0, 0.0);
+            w.step(&scene, &Settings::default(), 1.0 / 60.0, &mut |_| None);
+            (w.bodies[0].placement().0[1], w.let_go)
+        };
+        let (whole, none_let_go) = fall(None);
+        let (part, let_go) = fall(Some(std::time::Duration::ZERO));
+        assert_eq!(none_let_go, 0.0);
+        assert!((50.0 - whole - 0.5).abs() < 0.02, "a sixtieth of a second at 30 m/s: fell {} m", 50.0 - whole);
+        assert!(let_go > 0.01 && 50.0 - part < 0.1, "one small step: fell {} m, {let_go} s let go", 50.0 - part);
     }
 
     /// The scene's gravity: on the Moon a box falls slower.
