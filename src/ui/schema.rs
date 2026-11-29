@@ -516,6 +516,74 @@ mod tests {
         (cases, bad)
     }
 
+    /// As `sweep`, for things in motion: every shape type that can move,
+    /// each of its fields set to each of `values`, dropped from a metre and
+    /// a half onto a plane and stepped `frames` frames of the physics, the
+    /// scene compiled anew from where it is after every frame, as the
+    /// viewer does. How many cases, and those that went wrong.
+    fn falls(values: &[Value], frames: usize) -> (usize, Vec<String>) {
+        use super::super::physics::{World, body_of};
+        let (mut cases, mut bad) = (0, Vec::new());
+        for s in shapes() {
+            let node: Value = serde_json::from_str(s.new).unwrap();
+            let mut keys: Vec<String> = s.fields.iter().map(|f| f.0.to_string()).collect();
+            for k in node.as_object().unwrap().keys().map(String::as_str).chain(["position", "rotation", "scale", "mass", "friction", "bounce", "material"]) {
+                if k != "type" && !keys.iter().any(|have| have == k) {
+                    keys.push(k.to_string());
+                }
+            }
+            for key in &keys {
+                for v in values {
+                    let mut n = node.clone();
+                    if key != "position" {
+                        n["position"] = serde_json::json!([0.0, 1.5, 0.0]);
+                    }
+                    n[key.as_str()] = v.clone();
+                    let mut doc = serde_json::json!({ "objects": [n, { "type": "plane" }, { "type": "box", "size": [0.4, 0.4, 0.4], "position": [0.1, 0.2, 0.05] }] });
+                    let label = format!("{} {key} = {v}, falling", s.ty);
+                    if std::env::var_os("RAY_FUZZ_VERBOSE").is_some() {
+                        eprintln!("case {label}");
+                    }
+                    let wrong = went_wrong(
+                        move || {
+                            let mut cache = crate::scene::TerrainCache::default();
+                            let Ok(mut scene) = crate::scene::Scene::from_value(&doc, &mut cache) else { return };
+                            let Some(body) = body_of(&doc, 0) else { return };
+                            let mut world = World::default();
+                            world.bodies.push(body);
+                            let settings = crate::settings::Settings::default();
+                            for f in 0..frames {
+                                for b in &mut world.bodies {
+                                    b.obj = scene.objects.iter().position(|o| o.doc_index == b.top).map(|i| i as u32);
+                                }
+                                world.time = f as f32 / 60.0;
+                                // (what it hits joins in: the box beside it)
+                                world.step(&scene, &settings, 1.0 / 60.0, &mut |o| body_of(&doc, scene.objects.get(o as usize)?.doc_index));
+                                for b in &world.bodies {
+                                    let (pos, rot) = b.placement();
+                                    if let Some(node) = doc["objects"].get_mut(b.top) {
+                                        node["position"] = serde_json::json!(pos);
+                                        node["rotation"] = serde_json::json!(rot);
+                                    }
+                                }
+                                match crate::scene::Scene::from_value(&doc, &mut cache) {
+                                    Ok(s) => scene = s,
+                                    Err(_) => return,
+                                }
+                            }
+                        },
+                        20.0,
+                    );
+                    cases += 1;
+                    if let Some(why) = wrong {
+                        bad.push(format!("{label}: {why}"));
+                    }
+                }
+            }
+        }
+        (cases, bad)
+    }
+
     /// No value a scene can hold ends the viewer: every field of every
     /// shape type, and the camera, environment, render settings and
     /// materials of the shipped scenes, set to nothing, an empty list, and
@@ -544,9 +612,14 @@ mod tests {
     #[test]
     #[ignore]
     fn fields_out_of_range() {
-        let values: Vec<Value> = serde_json::from_str(r#"[0, -1, 1, 0.5, 1e-9, -1e-9, 1e9, -1e9, 1e30, 1e39, 7, 1000, null, "", "x", true, [], [0, 0, 0], [1e9, -1e9, 0], [1, 1], {}]"#).unwrap();
+        let values: Vec<Value> = serde_json::from_str(r#"[0, -1, 1, 0.5, 1e-9, -1e-9, 1e9, -1e9, 1e20, 1e30, 1e39, 7, 1000, null, "", "x", true, [], [0, 0, 0], [1e9, -1e9, 0], [1, 1], {}]"#).unwrap();
         let (cases, bad) = sweep(&values);
         eprintln!("{cases} cases, {} went wrong", bad.len());
+        for b in &bad {
+            eprintln!("{b}");
+        }
+        let (cases, bad) = falls(&values, 30);
+        eprintln!("{cases} cases of things falling, {} went wrong", bad.len());
         for b in &bad {
             eprintln!("{b}");
         }

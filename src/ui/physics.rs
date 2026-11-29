@@ -30,6 +30,13 @@ use crate::settings::Settings;
 use crate::simd::{F8, M8, V8};
 
 /// (the scene's gravity: Scene::gravity)
+/// The largest thing that is a body, metres across: a thousand kilometres.
+/// Beyond that the numbers give out (positions are single precision), and
+/// what a scene file or an edit over the MCP can say has no end: a NURBS
+/// surface scaled by 1e30 took 23 s to be found unfit, the window standing
+/// still, and one scaled by 1e20 became a body with a radius of infinity.
+pub const MOST_SIZE: f32 = 1e6;
+
 /// Default density (kg per cubic metre of bounding box, half filled).
 pub const DENSITY: f32 = 300.0;
 /// Simulation step (seconds).
@@ -280,7 +287,8 @@ impl Body {
             }
             Err(_) => return None,
         };
-        if !bound.is_finite() || bound.is_empty() {
+        // (and not what is larger than `MOST_SIZE`: it cannot move)
+        if !bound.is_finite() || bound.is_empty() || bound.size().max_comp() > MOST_SIZE {
             return None;
         }
         let points = sample_surface(&form, bound);
@@ -1272,6 +1280,31 @@ mod tests {
             for (w, g) in was.iter().zip(&now) {
                 assert!(w.t.a == g.t.a && w.t.b == g.t.b && w.n == g.n && w.pts == g.pts && w.t.mu == g.t.mu && w.t.e == g.t.e && w.t.p == g.t.p);
             }
+        }
+    }
+
+    /// What is larger than a thousand kilometres is no body, and is found
+    /// so at once (a NURBS surface scaled by 1e30 took 23 s; by 1e20 a
+    /// sphere became a body with a radius of infinity); at a thousand
+    /// metres it is one, with a radius to match.
+    #[test]
+    fn what_is_too_large_is_no_body() {
+        let body = |node: serde_json::Value, scale: f64| {
+            let mut node = node;
+            node["scale"] = serde_json::json!(scale);
+            let t = std::time::Instant::now();
+            let b = body_of(&serde_json::json!({ "objects": [node] }), 0);
+            (b.map(|b| b.radius), t.elapsed().as_secs_f32())
+        };
+        let revolve = serde_json::json!({ "type": "revolve", "profile": [[0, -0.6], [0.5, -0.6], [0.5, 0.0], [0.3, 0.6]], "degree": 2 });
+        let sphere = serde_json::json!({ "type": "sphere", "radius": 0.5 });
+        for (node, name) in [(revolve, "a surface of revolution"), (sphere, "a sphere")] {
+            for scale in [1e7, 1e20, 1e30] {
+                let (radius, secs) = body(node.clone(), scale);
+                assert!(radius.is_none() && secs < 1.0, "{name} scaled {scale:e}: radius {radius:?}, found in {secs} s");
+            }
+            let (radius, _) = body(node.clone(), 1e3);
+            assert!(radius.is_some_and(|r| r.is_finite() && r > 300.0 && r < 3000.0), "{name} scaled 1000: radius {radius:?}");
         }
     }
 
