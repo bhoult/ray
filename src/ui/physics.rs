@@ -925,6 +925,65 @@ fn world_points(b: &Body, r: Mat3, chunk: &[Vec3]) -> (V8, usize) {
     (V8::new(F8::from_array(a[0]), F8::from_array(a[1]), F8::from_array(a[2])), chunk.len())
 }
 
+/// The touches of one pair of sides on one surface: the first's sides (with
+/// the most friction and bounce of them all), the sum of their normals, and
+/// each one's point and depth.
+struct Group {
+    t: Touch,
+    n: Vec3,
+    pts: Vec<(Vec3, f32)>,
+}
+
+/// Normals within this of a group's (the cosine of 25 degrees) are on its
+/// surface.
+fn same_surface() -> f32 {
+    25f32.to_radians().cos()
+}
+
+/// The touches in groups, a pair of sides and a surface each, in the order
+/// each group's first touch came: a touch joins the first group of its
+/// pair whose normal it is within 25 degrees of. It is looked for among its
+/// own pair's groups, and the pair looked up once for each run of its
+/// touches (they come a pair at a time): looked for among every group
+/// there is, merging was an eighth of the step of a pile of 288 bodies
+/// (695 ms of 5.5 s; now 289 of 5.0, the pile ending where it did to the
+/// bit).
+fn grouped(touches: &[Touch]) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::new();
+    let mut of_pair: HashMap<(usize, Option<usize>), usize> = HashMap::new();
+    let mut lists: Vec<Vec<usize>> = Vec::new();
+    let mut last: Option<((usize, Option<usize>), usize)> = None;
+    let cos_max = same_surface();
+    for t in touches {
+        let pair = (t.a, t.b);
+        let at = match last {
+            Some((p, at)) if p == pair => at,
+            _ => {
+                let at = *of_pair.entry(pair).or_insert_with(|| {
+                    lists.push(Vec::new());
+                    lists.len() - 1
+                });
+                last = Some((pair, at));
+                at
+            }
+        };
+        match lists[at].iter().copied().find(|&g| groups[g].n.normalize().dot(t.n) > cos_max) {
+            Some(g) => {
+                let g = &mut groups[g];
+                g.n += t.n;
+                g.pts.push((t.p, t.depth));
+                g.t.mu = g.t.mu.max(t.mu);
+                g.t.e = g.t.e.max(t.e);
+            }
+            None => {
+                lists[at].push(groups.len());
+                groups.push(Group { t: *t, n: t.n, pts: vec![(t.p, t.depth)] });
+            }
+        }
+    }
+    groups
+}
+
 /// Merges touches per pair of sides and surface (normals within 25 degrees)
 /// into up to four points spread over the touching patch: the deepest, the
 /// one farthest from it, and the farthest on either side of the line between
@@ -933,26 +992,8 @@ fn world_points(b: &Body, r: Mat3, chunk: &[Vec3]) -> (V8, usize) {
 /// columns, rocked until they fell.) The deepest point carries the push out
 /// of penetration, once per patch.
 fn merge(touches: &[Touch]) -> Vec<Contact> {
-    struct Group {
-        t: Touch,
-        n: Vec3,
-        pts: Vec<(Vec3, f32)>,
-    }
-    let cos_max = 25f32.to_radians().cos();
-    let mut groups: Vec<Group> = Vec::new();
-    for t in touches {
-        match groups.iter_mut().find(|g| g.t.a == t.a && g.t.b == t.b && g.n.normalize().dot(t.n) > cos_max) {
-            Some(g) => {
-                g.n += t.n;
-                g.pts.push((t.p, t.depth));
-                g.t.mu = g.t.mu.max(t.mu);
-                g.t.e = g.t.e.max(t.e);
-            }
-            None => groups.push(Group { t: *t, n: t.n, pts: vec![(t.p, t.depth)] }),
-        }
-    }
     let mut out = Vec::new();
-    for g in groups {
+    for g in grouped(touches) {
         let n = g.n.normalize();
         let count = g.pts.len() as f32;
         let centre = g.pts.iter().fold(Vec3::ZERO, |s, p| s + p.0) / count;
@@ -1179,6 +1220,59 @@ mod tests {
             out[index[k]] = Some((Vec3::from_array(b.placement().0), false));
         }
         out.into_iter().map(Option::unwrap).collect()
+    }
+
+    /// Touches are grouped as when each was looked for among every group
+    /// there is (the first group of its pair of sides within 25 degrees):
+    /// the same groups in the same order with the same members, for touches
+    /// that come a pair at a time and for touches in any order.
+    #[test]
+    fn touches_are_grouped_as_ever() {
+        let cos_max = same_surface();
+        let slow = |touches: &[Touch]| {
+            let mut groups: Vec<Group> = Vec::new();
+            for t in touches {
+                match groups.iter_mut().find(|g| g.t.a == t.a && g.t.b == t.b && g.n.normalize().dot(t.n) > cos_max) {
+                    Some(g) => {
+                        g.n += t.n;
+                        g.pts.push((t.p, t.depth));
+                        g.t.mu = g.t.mu.max(t.mu);
+                        g.t.e = g.t.e.max(t.e);
+                    }
+                    None => groups.push(Group { t: *t, n: t.n, pts: vec![(t.p, t.depth)] }),
+                }
+            }
+            groups
+        };
+        let mut seed = 12345u64;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for shuffled in [false, true] {
+            let mut touches = Vec::new();
+            for a in 0..12usize {
+                for b in [None, Some((a + 1) % 12), Some((a + 5) % 12)] {
+                    for _ in 0..40 {
+                        // (normals about three axes: three surfaces a pair, and strays)
+                        let axis = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)][(rnd() * 3.0) as usize % 3];
+                        let n = (axis + Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.7).normalize();
+                        touches.push(Touch { a, b, p: Vec3::new(rnd(), rnd(), rnd()), n, depth: rnd() * 0.01 - 0.005, mu: rnd(), e: rnd() });
+                    }
+                }
+            }
+            if shuffled {
+                for i in (1..touches.len()).rev() {
+                    touches.swap(i, (rnd() * (i + 1) as f32) as usize % (i + 1));
+                }
+            }
+            let (was, now) = (slow(&touches), grouped(&touches));
+            assert_eq!(was.len(), now.len());
+            assert!(was.len() > 36 * 3, "{} groups", was.len());
+            for (w, g) in was.iter().zip(&now) {
+                assert!(w.t.a == g.t.a && w.t.b == g.t.b && w.n == g.n && w.pts == g.pts && w.t.mu == g.t.mu && w.t.e == g.t.e && w.t.p == g.t.p);
+            }
+        }
     }
 
     /// A box dropped onto the floor comes to rest on it, flat, and sleeps.
