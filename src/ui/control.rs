@@ -409,6 +409,14 @@ impl App {
         // bodies in motion the simulation runs slow; not in a video
         // rendered a frame at a time)
         status["physics_behind"] = json!((self.physics_behind as f64 * 1000.0).round() / 1000.0);
+        // what is selected (null: nothing), and whether its outline shows
+        // in the view (not in game mode, nor with View > Selection outline
+        // off)
+        status["selected"] = match &self.sel {
+            Selection::Node { top, .. } => self.doc.objects().get(*top).map_or(Value::Null, |o| json!(doc::label(o))),
+            Selection::None => Value::Null,
+        };
+        status["selection_outline"] = json!(self.outline_shows());
         status
     }
 

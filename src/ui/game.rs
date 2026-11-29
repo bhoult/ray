@@ -38,6 +38,14 @@ pub const MIN_HEIGHT: f64 = 1e-8;
 pub const MAX_HEIGHT: f64 = 1e4;
 /// Walking and running (m/s for a person).
 const WALK: f64 = 2.5;
+/// Standing on the ground with nothing asked of it, the walker is at rest
+/// under this speed (its heights a second: 1.8 mm/s for a person), and a
+/// step that moves it less than `REST_MOVE` of its height moves it not at
+/// all (two micrometres for a person, where its body keeps everything a
+/// fifth of its height away: no pixel shows it. On a Menger sponge the
+/// steps were up to 1.3 ten-millionths of its height).
+const REST_SPEED: f64 = 1e-3;
+const REST_MOVE: f64 = 1e-6;
 const RUN: f64 = 6.5;
 /// Earth's gravity (m/s²): the rocket's push and a jump are a person's on
 /// Earth, so where the scene's gravity is weaker they go further.
@@ -422,7 +430,31 @@ impl Game {
     /// the scene's; a body of another size feels it scaled with it), with
     /// `water`'s surface height at (x, z) when the scene has water. Yaw and
     /// pitch are in its frame, the keys walk in it, and gravity pulls down it.
-    pub fn step(&mut self, probe: &mut Probe, (yaw, pitch): (f32, f32), input: &Input, dt: f64, gravity: f64, water: Option<&dyn Fn(f64, f64) -> f64>) {
+    pub fn step(&mut self, probe: &mut Probe, look: (f32, f32), input: &Input, dt: f64, gravity: f64, water: Option<&dyn Fn(f64, f64) -> f64>) {
+        let before = self.feet;
+        self.advance(probe, look, input, dt, gravity, water);
+        // Standing with nothing asked of it, it comes to rest, exactly:
+        // - its speed across the ground only ever halved toward nothing (a
+        //   twelfth of a second at a time), and the eye crept on for 2.6 s
+        //   after the keys were let go: under `REST_SPEED` it is none;
+        // - on a fractal the distance to the ground is an estimate, and
+        //   pushed out of it by a different hair's breadth at every step
+        //   (nanometres) the eye never held still at all.
+        // A view that moves, by however little, is drawn as a moving one:
+        // coarse, and it stayed so for as long as the walker stood there.
+        let asked = input.forward != 0.0 || input.right != 0.0 || input.jump || input.jet || input.grow != 0.0;
+        if !asked && self.grounded {
+            if len(self.vel) < REST_SPEED * self.height {
+                self.vel = [0.0; 3];
+            }
+            if self.vel == [0.0; 3] && len(sub(self.feet, before)) < REST_MOVE * self.height {
+                self.feet = before;
+            }
+        }
+    }
+
+    /// What `step` does, but for coming to rest.
+    fn advance(&mut self, probe: &mut Probe, (yaw, pitch): (f32, f32), input: &Input, dt: f64, gravity: f64, water: Option<&dyn Fn(f64, f64) -> f64>) {
         probe.frame = self.frame;
         if self.turning(probe, input, dt) {
             return;
@@ -965,6 +997,44 @@ mod tests {
     }
 
     const IDLE: Input = Input { forward: 0.0, right: 0.0, run: false, jet: false, jump: false, grow: 0.0, fast: false };
+
+    /// Standing with nothing held, the walker's eye holds still, exactly:
+    /// on a fractal too (the sunbeams scene's Menger sponge, entered from
+    /// beside it: it drops onto it, half a hand tall, and its eye then
+    /// moved a few nanometres at every step for good, so the view never
+    /// stood still and stayed coarse), and soon after a walk (the eye crept
+    /// on for 2.6 s after the key was let go).
+    #[test]
+    fn standing_it_holds_still() {
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/saves/sunbeams.json")).unwrap()).unwrap();
+        let sc = Scene::from_value(&v, &mut TerrainCache::default()).unwrap();
+        let s = Settings::default();
+        // (when its eye last moved, in seconds of 60 Hz frames: `walk`
+        // seconds of W first, then nothing)
+        let last_moved = |from: D3, walk: f64| {
+            let mut g = spawn(&sc, from);
+            let dt = 1.0 / 60.0;
+            let (mut eye, mut last) = (g.eye(), 0.0);
+            for k in 0..600 {
+                let t = k as f64 * dt;
+                let input = if t < walk { Input { forward: 1.0, ..IDLE } } else { IDLE };
+                let cam = camera(g.eye(), 0.647);
+                crate::render::view_query(&sc, &cam, &s, |ctx, regs| g.step(&mut Probe::new(ctx, regs), (0.647, 0.19), &input, dt, G, None));
+                if g.eye() != eye {
+                    (eye, last) = (g.eye(), t + dt);
+                }
+            }
+            assert!(g.grounded, "it should be standing");
+            (last, g)
+        };
+        // (beside the sponge: it falls a few centimetres onto it)
+        let (last, g) = last_moved([-0.47953152402492094, 3.965069025767366, -9.466911602448818], 0.0);
+        assert!(g.height < 0.5 && g.feet[1] > 3.0, "on the sponge, small: {} tall at {:?}", g.height, g.feet);
+        assert!(last < 1.0, "standing on the sponge, the eye still moved at {last:.2} s");
+        // (on the floor, from the scene's own camera: a second's walk)
+        let (last, g) = last_moved([4.0, 1.6, -2.5], 1.0);
+        assert!(g.feet[1] < 0.01 && (1.0..1.8).contains(&last), "after a second's walk, the eye last moved at {last:.2} s");
+    }
 
     /// The middle button's new floor: from the ground onto a wall (it turns
     /// and lands where it aimed, its up the wall's normal), walking up the

@@ -53,6 +53,9 @@ pub struct Config {
     /// the axes in the view's corner (which way x, y and z point; a click
     /// on one looks from that side)
     pub show_axes: bool,
+    /// the outline round what is selected, in the view (View > Selection
+    /// outline, U): off, the selection stays and only its outline goes
+    pub show_outline: bool,
     /// the inspector shows a long description whole (off: its first
     /// sentence, with "more…" for the rest; that link and "less" set this)
     pub whole_descriptions: bool,
@@ -105,6 +108,7 @@ impl Default for Config {
             ui_scale: 1.0,
             auto_reload: true,
             show_axes: true,
+            show_outline: true,
             whole_descriptions: false,
             keep_edits: true,
             cpu_share: 0.9,

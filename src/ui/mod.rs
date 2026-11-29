@@ -311,6 +311,7 @@ fn why_not(act: Act) -> &'static str {
         Act::Undo => "Nothing to undo.",
         Act::Redo => "Nothing to redo.",
         Act::Duplicate | Act::Delete | Act::Copy | Act::Cut => "Select an object first.",
+        Act::Deselect => "Nothing is selected.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
         Act::Recover => "No unsaved edits were kept for this scene.",
         Act::RecordAround => "Not while recording, nor in game mode.",
@@ -3924,7 +3925,7 @@ impl App {
             // (the walker's keys are read by game_frame; of the commands only
             // these make sense with the interface gone)
             for act in actions::pressed(ctx) {
-                if matches!(act, Act::Game | Act::Headlight | Act::Screenshot | Act::QuickSave | Act::QuickLoad | Act::Record | Act::GetOut | Act::Pause) {
+                if matches!(act, Act::Game | Act::Headlight | Act::Screenshot | Act::QuickSave | Act::QuickLoad | Act::Record | Act::GetOut | Act::Pause | Act::Deselect | Act::Outline) {
                     self.run_act(act);
                 } else if act == Act::Help
                     && let Some(g) = self.game.as_mut()
@@ -4127,6 +4128,11 @@ impl App {
                 self.show_perf = on;
             }
             Act::Heat => self.heat = !self.heat,
+            Act::Deselect => self.sel = Selection::None,
+            Act::Outline => {
+                self.config.show_outline = !self.config.show_outline;
+                self.say(if self.config.show_outline { "the selection's outline shows" } else { "the selection's outline is hidden (U shows it again)" });
+            }
             Act::Preferences => self.show_prefs = !self.show_prefs,
             Act::Game => {
                 if self.game.take().is_none() {
@@ -4197,10 +4203,19 @@ impl App {
         }
     }
 
+    /// Whether what is selected is outlined in the view: not in a frame of
+    /// a steady recording, nor in game mode (there is no editing there, and
+    /// it lay over what one walked up to), nor with View > Selection
+    /// outline off.
+    pub(super) fn outline_shows(&self) -> bool {
+        self.steady.is_none() && self.game.is_none() && self.config.show_outline
+    }
+
     /// Whether a command that switches something on and off has it on.
     fn act_on(&self, act: Act) -> bool {
         match act {
             Act::Heat => self.heat,
+            Act::Outline => self.config.show_outline,
             Act::Headlight => self.settings.headlight > 0.0,
             Act::Library => self.show_library,
             Act::Modifiers => self.show_modifiers,
@@ -4217,7 +4232,7 @@ impl App {
         match act {
             Act::Undo => self.doc.can_undo(),
             Act::Redo => self.doc.can_redo(),
-            Act::Duplicate | Act::Delete | Act::Copy | Act::Cut => node,
+            Act::Duplicate | Act::Delete | Act::Copy | Act::Cut | Act::Deselect => node,
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
             Act::RecordAround => self.recorder.is_none() && self.game.is_none(),
@@ -4578,6 +4593,7 @@ impl App {
                 self.item(ui, Act::Copy);
                 self.item(ui, Act::Cut);
                 self.item(ui, Act::Paste);
+                self.item(ui, Act::Deselect);
                 ui.separator();
                 self.item(ui, Act::DropAll);
                 self.item(ui, Act::Reset);
@@ -4618,6 +4634,7 @@ impl App {
                 self.item(ui, Act::Device);
                 self.item(ui, Act::Tool);
                 self.item(ui, Act::Heat);
+                self.item(ui, Act::Outline);
                 self.item(ui, Act::Headlight);
             });
             self.test_menu(ui, "view", &view.response);
@@ -4865,8 +4882,11 @@ impl App {
             h,
             waves,
             view: View {
-                // (a steady recording's frames without the editor's outline)
-                selected: self.selected_objects().filter(|_| self.steady.is_none()),
+                // (a steady recording's frames without the editor's outline,
+                // and game mode's view: there is no editing there, and it
+                // lay over what one walked up to. Nor where it is switched
+                // off: View > Selection outline)
+                selected: self.selected_objects().filter(|_| self.outline_shows()),
                 heat: self.heat,
                 profile: self.profile,
                 twinkle: self.twinkling().then(|| self.now() as f32),

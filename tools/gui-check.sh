@@ -535,6 +535,22 @@ longest=$(grep "test: pace frames" "$tmp/emit-solid.log" | sed -E 's/.*between t
 moving=$(grep -E "^test: frame [0-9]+ at" "$tmp/emit-solid.log" | tail -1 | sed -E 's/.*bodies ([0-9]+).*/\1/')
 if [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 100) }' && [ -n "$moving" ] && [ "$moving" -gt 150 ]; then pass "120 solid copies a second from an emitter: the window keeps its rate (its longest frame: $longest ms, $moving copies in motion at the end)"; else fail "120 solid copies a second from an emitter: the longest frame ${longest:-none: it did not get through 300 frames in a minute} ms, ${moving:-?} copies in motion"; fi
 
+# game mode entered beside the sunbeams scene's Menger sponge, nothing held:
+# the walker drops onto the sponge and stands, and the view stands still and
+# gathers samples at full size. (Pushed out of the fractal's estimated
+# surface by a few nanometres more or less at every step, its eye never
+# held still: every frame a moving one, at a fifth of the view, for good)
+python3 - "$tmp/sunbeams-sponge.json" <<'PY'
+import json, sys
+v = json.load(open("saves/sunbeams.json"))
+v["camera"] = {"position": [-0.47953152402492094, 3.965069025767366, -9.466911602448818], "yaw": 37.087, "pitch": 11.036, "fov": 70, "speed": 3}
+json.dump(v, open(sys.argv[1], "w"))
+PY
+prefs "$tmp/stand"
+run stand "$tmp/sunbeams-sponge.json" 300 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 RAY_TEST_TIMEOUT=120
+gathered=$(grep -E "^test: frame 300 at" "$tmp/stand.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
+if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "game mode, standing on a fractal with nothing held: the view stands still ($gathered samples gathered by frame 300)"; else fail "game mode, standing on a fractal: ${gathered:-no} samples at frame 300 (1: the view never stood still)"; fi
+
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
   exit 1

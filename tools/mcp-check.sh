@@ -221,6 +221,17 @@ reqs = [
     ("render_video", {"seconds": 0.3, "width": 160, "height": 90, "samples": 1}),
     ("wait", {"for": "recording", "timeout": 60}),
     ("viewer_status", {}),
+    # (the selection: its outline switched off and on, not shown in game
+    # mode, and deselect, which a second time has nothing to do)
+    ("open_scene", {"path": f"{t}/flame.json"}),
+    ("select_object", {"object": "flame"}),
+    ("viewer_status", {}),
+    ("run_command", {"name": "selection_outline"}),
+    ("run_command", {"name": "selection_outline"}),
+    ("run_command", {"name": "game_mode"}),
+    ("run_command", {"name": "game_mode"}),
+    ("run_command", {"name": "deselect"}),
+    ("run_command", {"name": "deselect"}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -492,6 +503,14 @@ log2 = open(f"{t}/viewer2.log", errors="replace").read()
 check(138, f"an emitter of 120 solid copies a second: {s138.get('falling_objects')} in motion after 6 s, the window's physics {s138.get('physics_behind')} s behind", not err(137) and not err(138) and (s138.get("falling_objects") or 0) > 100 and (s138.get("physics_behind") or 0) > 0)
 check(140, "a video of it rendered a frame at a time", not err(139) and not err(140) and (data(140) or {}).get("timed_out") is False)
 check(141, "took its physics whole (nothing let go in a frame rendered whole)", not err(141) and "let" not in "".join(l for l in log2.splitlines() if "the physics let" in l))
+sel = lambda i: (((data(i) or {}).get("selected") or "").split(" ")[0] or None, (data(i) or {}).get("selection_outline"))
+check(144, f"an object selected is outlined in the view {sel(144)}", not err(143) and sel(144) == ("flame", True))
+check(145, f"the outline switched off: the selection stays {sel(145)}", not err(145) and sel(145) == ("flame", False))
+check(146, f"and on again {sel(146)}", not err(146) and sel(146) == ("flame", True))
+check(147, f"game mode shows no outline {sel(147)}", not err(147) and sel(147) == ("flame", False) and (data(147) or {}).get("game") is not None)
+check(148, f"back from it, it shows again {sel(148)}", not err(148) and sel(148) == ("flame", True) and (data(148) or {}).get("game") is None)
+check(149, f"deselect: nothing selected {sel(149)}", not err(149) and sel(149)[0] is None)
+check(150, "and with nothing selected it has nothing to do", err(150) and "selected" in text(150).lower())
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:
