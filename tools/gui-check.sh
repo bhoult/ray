@@ -559,6 +559,14 @@ run stand2 "$tmp/kalibox.json" 500 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 
 gathered=$(grep -E "^test: frame 500 at" "$tmp/stand2.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
 if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "and on a kalibox, after a walk and shrinking: at rest ($gathered samples gathered by frame 500)"; else fail "game mode on a kalibox after a walk and shrinking: ${gathered:-no} samples at frame 500 (1: the view never stood still)"; fi
 
+# an option of the headless render given without --out opens no viewer: it is
+# refused. (`ray scene.json --drop 1` opened a window on the desktop. Run
+# here in an empty environment, which has no display to reach whatever the
+# program does)
+said=$(env -i PATH="$PATH" HOME="$HOME" timeout 20 "${RAY_BIN:-./target/release/ray}" saves/cornell.json --drop 1 2>&1)
+code=$?
+if [ $code = 1 ] && echo "$said" | grep -q -- "--drop is an option of the headless render and needs --out"; then pass "a headless option without --out is refused, and opens no viewer"; else fail "ray scene.json --drop 1 without --out: exit $code, said: $(echo "$said" | tail -1 | cut -c1-160)"; fi
+
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
   exit 1

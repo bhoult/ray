@@ -64,6 +64,8 @@ headless options:
                       x,z,age,height;... adds ripples)
   --drop N[,H]        drop object N from H metres (default 2) above where it is, let
                       the physics settle it, then render (tests the drag-and-drop physics)
+
+Each of these needs --out: without it ray is the viewer, and refuses them.
 ";
 
 fn main() {
@@ -117,6 +119,13 @@ struct Args {
     drop: Option<(usize, f32)>,
     time: f32,
     device: Option<settings::Device>,
+}
+
+/// The first of the command line's arguments that is an option of the
+/// headless render (anything but the scene, --out and --help): with one
+/// and no --out, nothing is rendered and no viewer is opened either.
+fn headless_option(args: impl Iterator<Item = String>) -> Option<String> {
+    args.into_iter().find(|a| a.starts_with('-') && !matches!(a.as_str(), "-o" | "--out" | "-h" | "--help"))
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -377,6 +386,12 @@ fn run_args() -> Result<(), String> {
     }
     let args = parse_args()?;
     if args.out.is_none() {
+        // (an option of the headless render, without --out: said so, and no
+        // window. `ray scene.json --drop 1` opened the viewer on the
+        // desktop where a line on the terminal was expected)
+        if let Some(option) = headless_option(std::env::args().skip(1)) {
+            return Err(format!("{option} is an option of the headless render and needs --out FILE.png with it (without --out, ray opens the viewer: ray SCENE.json)"));
+        }
         return ui::run(args.scene);
     }
     #[cfg(feature = "profile")]
@@ -507,4 +522,27 @@ fn run_args() -> Result<(), String> {
         out.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With an option of the headless render and no --out, ray renders
+    /// nothing and opens no viewer either: which option says so. The scene
+    /// alone, or with --out, or asking for help, is as ever.
+    #[test]
+    fn a_headless_option_without_out_opens_no_viewer() {
+        let first = |line: &str| headless_option(line.split_whitespace().map(String::from));
+        assert_eq!(first("saves/physics.json --drop 1,2").as_deref(), Some("--drop"));
+        assert_eq!(first("saves/cornell.json --frames 8 --bench").as_deref(), Some("--frames"));
+        assert_eq!(first("--size 64x64 saves/cornell.json").as_deref(), Some("--size"));
+        // (with --out it is the headless render's, and found all the same:
+        // the caller asks only where there is no --out)
+        assert_eq!(first("saves/cornell.json -o x.png --drop 1").as_deref(), Some("--drop"));
+        assert_eq!(first("saves/cornell.json"), None);
+        assert_eq!(first(""), None);
+        assert_eq!(first("shot.png --out render.png"), None);
+        assert_eq!(first("--help"), None);
+    }
 }
