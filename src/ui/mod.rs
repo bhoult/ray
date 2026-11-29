@@ -956,6 +956,10 @@ pub struct App {
     /// how far the physics has fallen behind since the scene was opened,
     /// seconds: the time its steps let go (`physics::World::budget`)
     pub(super) physics_behind: f32,
+    /// the share of the clock's time its last steps kept up with (1: all
+    /// of it), and when it last stepped
+    physics_pace: f32,
+    physics_stepped: Instant,
     /// the scene as opened (Reset scene goes back to it), and whether the
     /// file still holds it (no save since)
     original: serde_json::Value,
@@ -1293,6 +1297,8 @@ impl App {
             game_scene: 0,
             world: physics::World::within(PHYSICS_A_FRAME),
             physics_behind: 0.0,
+            physics_pace: 1.0,
+            physics_stepped: Instant::now(),
             charge: None,
             dolly: [0.0; 3],
             dolly_until: Instant::now(),
@@ -3286,6 +3292,14 @@ impl App {
             Self::body_for(doc, &scene, o)
         });
         self.physics_behind += self.world.let_go;
+        // (how much of the clock's time the physics kept up with, eased
+        // over about half a second: the status bar says so under 0.9)
+        let kept = (1.0 - self.world.let_go / dt.clamp(1e-4, 0.05)).clamp(0.0, 1.0);
+        if self.physics_stepped.elapsed().as_secs_f32() > 1.0 {
+            self.physics_pace = 1.0;
+        }
+        self.physics_pace += (kept - self.physics_pace) * 0.06;
+        self.physics_stepped = Instant::now();
         if self.steady.is_some() && self.world.let_go > 0.0 {
             eprintln!("ray: the physics let {:.4} s go in a frame rendered whole", self.world.let_go);
         }
@@ -4779,6 +4793,15 @@ impl App {
             let n = self.scene.drafts;
             ui.label(egui::RichText::new(format!("· drawing {n} flame{}", if n == 1 { "" } else { "s" })).color(style::ACCENT)).on_hover_text(
                 "Fractal flames show as quick drafts (half the resolution, a little out of focus) while they are drawn in full: a scene just opened, a slider let go. They sharpen by themselves when that is done; a screenshot or a video waits for it. Preferences > Performance > draft flames first turns drafts off.",
+            );
+        }
+        // (the physics running slow: it has ten milliseconds of each frame,
+        // and with hundreds of bodies in motion it lets the rest of the
+        // frame's time go. Nothing else says why things fall as through
+        // syrup)
+        if self.physics_pace < 0.9 && self.physics_stepped.elapsed().as_secs_f32() < 0.3 && ui.available_width() > 460.0 {
+            ui.label(egui::RichText::new(format!("· physics at {:.0}% speed", self.physics_pace * 100.0)).color(style::WARN)).on_hover_text(
+                "So many bodies are in motion that the physics cannot keep up with the clock: it has ten milliseconds of each frame, the simulation runs slow for the rest, and the window keeps its rate. A video rendered a frame at a time (a steady recording, Record once around) takes every step and plays at full speed.",
             );
         }
         if self.active() && self.view_fps > 0.0 {
