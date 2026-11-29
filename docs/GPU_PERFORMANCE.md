@@ -91,6 +91,19 @@ What it costs:
 
 Where it would pay: at 2560 x 1440 the GPU alone takes 45 ms and GPU + CPU 43 ms, so a faster GPU speeds up nearly the whole frame. At 640 x 360 the fixed cost of submitting and copying back leaves little to win.
 
+It is also the answer to the bonsai's pass time, a part of which does not shrink with the picture. From its own camera, a frame's trace on each device (medians of ten, headless):
+
+| size | GPU alone | CPU alone | both |
+| --- | --- | --- | --- |
+| 120 x 68 | 11.3 ms | 2.0 ms | 6.7 ms |
+| 240 x 135 | 14.9 ms | 4.8 ms | 8.0 ms |
+| 480 x 270 | 19.1 ms | 17.2 ms | 17.4 ms |
+| 960 x 540 | 38 ms | 62 ms | 27.5 ms |
+| 1920 x 1080 | 119 ms | 211 ms | 94 ms |
+| 3840 x 2160 | 471 ms | 715 ms | 257 ms |
+
+The CPU's time follows the pixels all the way down. The GPU's does not: 8000 pixels take it 11 ms where two million take 119. A dispatch is over when its slowest pixel is, and one ray through the glass tree, a dozen refractions each a search of 348 surfaces, is ten milliseconds of one GPU thread's time however few other rays there are. So a moving view of the bonsai cannot be drawn in less than that with the GPU in it, and below about 0.1 megapixel the CPU alone would be quicker; the sizes a moving view of it is drawn at are above that (0.2 megapixel in a 4K-sized window: both devices 11 ms, the CPU alone about 27). Splitting at bounces is what would take the floor away: each bounce's dispatch then lasts as long as its slowest single segment.
+
 ## 5. A sample a dispatch (done)
 
 Found by timing passes of more than one sample a pixel (a video frame, a full-quality screenshot, `--spp`): the kernel looped over a pass's samples for each pixel, and the samples after the first cost far more than the first. On the GPU alone, showcase at 1920 x 1080, a pass took:
