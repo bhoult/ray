@@ -559,6 +559,11 @@ run stand2 "$tmp/kalibox.json" 500 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 
 gathered=$(grep -E "^test: frame 500 at" "$tmp/stand2.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
 if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "and on a kalibox, after a walk and shrinking: at rest ($gathered samples gathered by frame 500)"; else fail "game mode on a kalibox after a walk and shrinking: ${gathered:-no} samples at frame 500 (1: the view never stood still)"; fi
 
+# a scene file dropped on the window is opened (handed to the window by the
+# test: whether a desktop hands dropped files over is the desktop's)
+run dropfile saves/cornell.json 50 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_DROPFILE="20:$PWD/saves/glass.json"
+if grep -q "dropped on the window: the scene is .*saves/glass.json" "$tmp/dropfile.log"; then pass "a scene file dropped on the window is opened"; else fail "a file dropped on the window: $(grep 'dropped on the window' "$tmp/dropfile.log" | cut -c1-200)"; fi
+
 # an option of the headless render given without --out opens no viewer: it is
 # refused. (`ray scene.json --drop 1` opened a window on the desktop. Run
 # here in an empty environment, which has no display to reach whatever the

@@ -913,6 +913,9 @@ pub struct App {
     quickload_armed: Option<Instant>,
     /// a recent scene was picked once over unsaved edits: which, and when
     recent_armed: Option<(PathBuf, Instant)>,
+    /// a file is held over the window (it was said once what letting go
+    /// does)
+    drop_told: bool,
     /// unsaved edits to this scene that an earlier run kept (ui/recover.rs):
     /// the file and when it was written; File > Recover unsaved edits
     recovery: Option<(PathBuf, SystemTime)>,
@@ -1282,6 +1285,7 @@ impl App {
             revert_armed: None,
             quickload_armed: None,
             recent_armed: None,
+            drop_told: false,
             recovery: None,
             recover_armed: None,
             kept_version: 0,
@@ -2009,7 +2013,7 @@ impl App {
     fn open_recent(&mut self, path: PathBuf) {
         let armed = self.recent_armed.as_ref().is_some_and(|(p, t)| *p == path && t.elapsed().as_secs_f32() < 6.0);
         if self.doc.dirty && !armed {
-            self.say("unsaved edits: pick it again to discard them and open it");
+            self.say("unsaved edits: pick it (or drop it) again to discard them and open it");
             self.recent_armed = Some((path, Instant::now()));
             return;
         }
@@ -5180,6 +5184,14 @@ impl eframe::App for App {
     /// the keys went to that field and Tab did nothing. Left to egui while a
     /// text field is being typed in (except in game mode, which has none).
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // RAY_TEST_DROPFILE=frame:path: that file dropped on the window at
+        // that frame, as the desktop hands it over (tests)
+        if let Ok(v) = std::env::var("RAY_TEST_DROPFILE")
+            && let Some((frame, path)) = v.split_once(':')
+            && frame.trim().parse() == Ok(self.frames)
+        {
+            raw.dropped_files.push(egui::DroppedFile { path: Some(PathBuf::from(path)), ..Default::default() });
+        }
         // RAY_TEST_TAB=n,m,...: Tab presses at those frames, through this same
         // path (tests)
         if std::env::var("RAY_TEST_TAB").is_ok_and(|v| v.split(',').any(|f| f.trim().parse() == Ok(self.frames))) {
@@ -5528,6 +5540,21 @@ impl eframe::App for App {
         }
         self.keys(ctx, dt);
         self.serve_remote();
+        // a file dropped on the window is opened, as one picked in File >
+        // Open recent is (a scene, or a screenshot with its scene in it);
+        // one held over it is told so. Not in game mode, where the window
+        // has the pointer. (Where the desktop hands the window such files:
+        // under Wayland it may not)
+        let (dropped, held): (Option<PathBuf>, bool) = ctx.input(|i| (i.raw.dropped_files.iter().find_map(|f| f.path.clone()), !i.raw.hovered_files.is_empty()));
+        if self.game.is_none() {
+            if let Some(path) = dropped {
+                self.open_recent(path.clone());
+                eprintln!("ray: {} dropped on the window: the scene is {}", path.display(), self.path.display());
+            } else if held && !self.drop_told {
+                self.say("let go, and the scene opens");
+            }
+        }
+        self.drop_told = held;
         // (the scene held still: its emitters and bodies are not stepped)
         if self.paused.is_none() {
             self.emit_step(dt);
