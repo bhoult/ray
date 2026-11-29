@@ -3196,7 +3196,11 @@ impl App {
         // a body already in flight is caught again
         let i = match self.world.find(top) {
             Some(i) => i,
-            None => match Self::body_for(&self.doc, &self.scene, p.object) {
+            // (its place among the whole scene's objects: the pick's is
+            // among those the view shows, others when one is shown alone;
+            // taken for the whole scene's, the object shown alone could
+            // not be picked up, or another was)
+            None => match self.object_of(top).and_then(|o| Self::body_for(&self.doc, &self.scene, o)) {
                 Some(b) => {
                     self.world.bodies.push(b);
                     self.world.bodies.len() - 1
@@ -3207,6 +3211,9 @@ impl App {
         let body = &mut self.world.bodies[i];
         body.held = true;
         let offset = body.x - p.point;
+        if std::env::var_os("RAY_TEST_CARRY").is_some() {
+            eprintln!("test: carry: object {top} was picked, the body in hand is object {}'s", body.top);
+        }
         self.doc.checkpoint(true);
         self.sel = Selection::Node { top, sub: vec![] };
         self.gesture = Some(Gesture::Carry { top, dist: p.t, offset });
@@ -5230,6 +5237,21 @@ impl eframe::App for App {
                 64 if *again => raw.events.push(button(true, then(64))),
                 65..=74 if *again => raw.events.push(egui::Event::PointerMoved(then(self.frames))),
                 80 if *again => raw.events.push(button(false, then(80))),
+                _ => {}
+            }
+        }
+        // RAY_TEST_CARRY=1: the left button pressed a little off the middle
+        // of the view (the selection's handles are in the middle) at frame
+        // 31, the pointer moved to the right over frames 32 to 40, let go
+        // at 45: what is there is picked up and carried (tests)
+        if std::env::var_os("RAY_TEST_CARRY").is_some() {
+            let at = |frame: u32| self.view_rect.center() + egui::vec2(40.0 + 6.0 * (frame.clamp(31, 40) - 31) as f32, 50.0);
+            let button = |pressed: bool, pos: egui::Pos2| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            match self.frames {
+                30 => raw.events.push(egui::Event::PointerMoved(at(30))),
+                31 => raw.events.push(button(true, at(31))),
+                32..=40 => raw.events.push(egui::Event::PointerMoved(at(self.frames))),
+                45 => raw.events.push(button(false, at(45))),
                 _ => {}
             }
         }

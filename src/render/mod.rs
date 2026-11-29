@@ -2201,6 +2201,62 @@ mod tests {
         }
     }
 
+    /// A NURBS surface that changes goes to the GPU alone, written over
+    /// itself in the scene buffer that stays (the other surfaces where they
+    /// are): what the GPU then draws is what one handed the scene whole
+    /// draws. The belly of one vase moved twice, then the vase inside a
+    /// boolean (its distance grid goes with it); then a vase given so many
+    /// more points that it outgrows its room, which makes the part anew.
+    #[test]
+    fn a_changed_surface_draws_what_a_fresh_upload_does() {
+        let Ok(kept) = Gpu::headless() else {
+            eprintln!("no GPU: uploads are not compared");
+            return;
+        };
+        let vase = |x: f32, belly: f32, more: usize| {
+            let mut profile = vec![serde_json::json!([0.0, -0.6]), serde_json::json!([belly, -0.6]), serde_json::json!([belly, 0.0]), serde_json::json!([0.3, 0.6])];
+            for k in 0..more {
+                profile.push(serde_json::json!([0.2 + 0.1 * (k % 2) as f32, 0.7 + 0.1 * k as f32]));
+            }
+            serde_json::json!({ "type": "revolve", "position": [x, 0.6, 0], "profile": profile, "degree": 2 })
+        };
+        let objects = |a: f32, b: f32, cut: f32, more: usize| {
+            serde_json::json!({ "environment": { "preset": "golden" }, "objects": [
+                { "type": "plane" },
+                vase(-1.6, a, more),
+                vase(0.0, b, 0),
+                { "type": "difference", "position": [1.6, 0.6, 0], "children": [{ "type": "box", "size": [1, 1, 1] }, vase(0.0, cut, 0)] }
+            ]})
+        };
+        let mut cache = TerrainCache::default();
+        let cam = Camera::new(Vec3::new(0.0, 1.6, 5.0), 0.0, -0.2, 50.0);
+        let still = Waves::default();
+        let s = Settings { device: Device::Gpu, ..Settings::default() };
+        let mut kept = Renderer { gpu: Some(kept), ..Renderer::new() };
+        let image = |r: &mut Renderer, sc: &Scene, id: u64| {
+            for _ in 0..2 {
+                r.render(sc, &cam, &s, 96, 54, id, &View::default(), &still);
+            }
+            assert!(r.stats.gpu_share > 0.99, "the GPU should draw it all");
+            r.frame.as_ref().unwrap().rgba()
+        };
+        let mut last = Vec::new();
+        // (the three bellies and the first vase's extra points; and how many
+        // times the part has gone up whole and surfaces alone after each)
+        for (id, (a, b, cut, more, uploads)) in [(0.5, 0.7, 0.9, 0, (1, 0)), (0.5, 0.8, 0.9, 0, (1, 1)), (0.5, 0.6, 0.9, 0, (1, 2)), (0.5, 0.6, 0.8, 0, (1, 3)), (0.5, 0.6, 0.8, 12, (2, 3))].into_iter().enumerate() {
+            let sc = Scene::from_value(&objects(a, b, cut, more), &mut cache).unwrap();
+            assert!(sc.problems.is_empty(), "{:?}", sc.problems);
+            let pic = image(&mut kept, &sc, id as u64 + 1);
+            assert_eq!(kept.gpu.as_ref().unwrap().surface_uploads, uploads, "edit {id}: the part sent whole and surfaces sent alone");
+            // (a renderer whose GPU has seen nothing of the scene's)
+            let mut fresh = Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+            let whole = image(&mut fresh, &sc, 100);
+            assert!(pic == whole, "edit {id}: drawn through the kept buffer it differs from a fresh upload");
+            assert!(id == 0 || pic != last, "edit {id} changed nothing in the picture");
+            last = pic;
+        }
+    }
+
     /// A flame that changes goes to the GPU alone, into the terrain buffer
     /// it has (the ground and the other flame staying where they are): what
     /// it then draws is what a GPU handed the scene whole draws. Changed to

@@ -559,6 +559,15 @@ run stand2 "$tmp/kalibox.json" 500 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 
 gathered=$(grep -E "^test: frame 500 at" "$tmp/stand2.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
 if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "and on a kalibox, after a walk and shrinking: at rest ($gathered samples gathered by frame 500)"; else fail "game mode on a kalibox after a walk and shrinking: ${gathered:-no} samples at frame 500 (1: the view never stood still)"; fi
 
+# an object shown alone can be picked up and carried like any other: it is
+# the object picked, not the one that has its place in the whole scene (it
+# could not be picked up at all, or another object was)
+printf '{ "camera": { "position": [0, 1, 4], "look_at": [0, 0.5, 0], "fov": 50 }, "objects": [{ "type": "plane", "name": "ground" }, { "type": "box", "name": "crate", "size": [0.5, 0.5, 0.5], "position": [2.5, 0.25, 0] }, { "type": "sphere", "name": "ball", "radius": 0.5, "position": [0, 0.5, 0] }] }\n' > "$tmp/carry.json"
+run carry "$tmp/carry.json" 60 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_SELECT=2 RAY_TEST_CARRY=1
+run carry-alone "$tmp/carry.json" 60 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_SELECT=2 RAY_TEST_ISOLATE=12 RAY_TEST_CARRY=1
+want="test: carry: object 2 was picked, the body in hand is object 2's"
+if grep -q "$want" "$tmp/carry.log" && grep -q "$want" "$tmp/carry-alone.log"; then pass "an object is picked up and carried, shown alone too"; else fail "carrying an object: among the others '$(grep 'test: carry' "$tmp/carry.log" | head -1)', shown alone '$(grep 'test: carry' "$tmp/carry-alone.log" | head -1)'"; fi
+
 # a scene file dropped on the window is opened (handed to the window by the
 # test: whether a desktop hands dropped files over is the desktop's)
 run dropfile saves/cornell.json 50 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_DROPFILE="20:$PWD/saves/glass.json"

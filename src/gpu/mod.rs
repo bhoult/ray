@@ -174,6 +174,10 @@ pub struct Gpu {
     /// how many times the terrain buffer was made, and how many flame
     /// grids were written into one that stayed
     pub terrain_uploads: (u32, u32),
+    /// how many times the scene buffer was made with the NURBS surfaces'
+    /// part in it, and how many surfaces were written over themselves in
+    /// one that stays (tests)
+    pub surface_uploads: (u32, u32),
     /// the NURBS surfaces in the scene buffer's second part, and where (an
     /// edit that leaves them be writes only the first part)
     surfaces: Option<codegen::Surfaces>,
@@ -251,6 +255,7 @@ impl Gpu {
             terrain_buf: None,
             terrain_room: 0,
             terrain_uploads: (0, 0),
+            surface_uploads: (0, 0),
             bands_buf: None,
             out_buf: None,
             sum_buf: None,
@@ -347,6 +352,7 @@ impl Gpu {
                 // (surfaces that changed in place, the others as they were)
                 for (at, words) in &up.surface_patches {
                     self.queue.write_buffer(buf, (up.surfaces.at as u64 + *at as u64) * 4, bytemuck_words(words));
+                    self.surface_uploads.1 += 1;
                 }
             }
             (part, _) => {
@@ -356,6 +362,7 @@ impl Gpu {
                 let part = part.clone().unwrap_or_else(|| up.surfaces.rebuild());
                 if !part.is_empty() {
                     self.queue.write_buffer(&buf, up.surfaces.at as u64 * 4, bytemuck_words(&part));
+                    self.surface_uploads.0 += 1;
                 }
                 self.scene_buf = Some(buf);
                 self.bind = None;
