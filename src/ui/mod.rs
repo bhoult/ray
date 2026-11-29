@@ -312,6 +312,7 @@ fn why_not(act: Act) -> &'static str {
         Act::Redo => "Nothing to redo.",
         Act::Duplicate | Act::Delete | Act::Copy | Act::Cut => "Select an object first.",
         Act::Deselect => "Nothing is selected.",
+        Act::Isolate => "Select an object first.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
         Act::Recover => "No unsaved edits were kept for this scene.",
         Act::RecordAround => "Not while recording, nor in game mode.",
@@ -853,6 +854,15 @@ pub struct App {
     compiled_emit: u64,
     scene_id: u64,
     cache: TerrainCache,
+    /// View > Isolate selection: the object shown alone (its place among
+    /// the document's objects, and how many there were then: with another
+    /// count it is over), the scene with only it compiled for the view,
+    /// and that scene's own compile cache. Only what is drawn and what a
+    /// click lands on: the document, the physics and game mode have the
+    /// whole scene
+    pub(super) isolate: Option<(usize, usize)>,
+    isolated: Option<Arc<Scene>>,
+    isolate_cache: TerrainCache,
     error: Option<String>,
     mtime: Option<SystemTime>,
     last_check: Instant,
@@ -1232,6 +1242,9 @@ impl App {
             compiled_emit: 0,
             scene_id: FIRST_SCENE,
             cache,
+            isolate: None,
+            isolated: None,
+            isolate_cache: TerrainCache::default(),
             error: problems,
             last_check: Instant::now(),
             changed_on_disk: false,
@@ -1514,6 +1527,7 @@ impl App {
                     }
                 }
             }
+            self.isolate_scene();
         }
         // (a thread at flames the scene shows no more, changed again or
         // drawn here: it stops)
@@ -1576,6 +1590,45 @@ impl App {
         if self.drafts_allowed() { Scene::from_value_draft } else { Scene::from_value }
     }
 
+    /// View > Isolate selection: the scene with only that object, compiled
+    /// for the view (the others switched off in a copy of the document,
+    /// their places kept, with a compile cache of its own: the scene's own
+    /// would forget what the others are made of). None shows alone when
+    /// the objects are another number than they were (one added or taken
+    /// out: which is which is not known any more).
+    fn isolate_scene(&mut self) {
+        self.isolated = None;
+        let Some((top, count)) = self.isolate else { return };
+        if count != self.doc.objects().len() || top >= count {
+            self.isolate = None;
+            return;
+        }
+        let mut v = self.doc.v.clone();
+        if let Some(objects) = v.get_mut("objects").and_then(serde_json::Value::as_array_mut) {
+            for (i, o) in objects.iter_mut().enumerate() {
+                if i != top
+                    && let Some(o) = o.as_object_mut()
+                {
+                    o.insert("disabled".into(), true.into());
+                }
+            }
+        }
+        // (flames the scene has in full are not drawn again for it)
+        for (key, grid) in self.cache.full_flames() {
+            self.isolate_cache.put_flame(key, grid);
+        }
+        match self.compiler()(&v, &mut self.isolate_cache) {
+            Ok(s) => self.isolated = Some(Arc::new(s)),
+            Err(_) => self.isolate = None,
+        }
+    }
+
+    /// The scene the view shows and a click lands in: the whole one, or
+    /// with one object alone (View > Isolate selection).
+    pub(super) fn seen(&self) -> &Scene {
+        self.isolated.as_deref().unwrap_or(&self.scene)
+    }
+
     /// A newly compiled scene becomes the one drawn.
     fn adopt(&mut self, s: Scene) {
         // objects that would not compile are left out, and said so
@@ -1604,6 +1657,7 @@ impl App {
                 self.world.bodies.clear();
                 self.world.ripples.clear();
                 self.physics_behind = 0.0;
+                (self.isolate, self.isolated) = (None, None);
                 self.placed.0.clear();
                 self.gesture = None;
                 if let Selection::Node { top, sub } = &self.sel
@@ -1792,6 +1846,7 @@ impl App {
         self.world.bodies.clear();
         self.world.ripples.clear();
         self.physics_behind = 0.0;
+        (self.isolate, self.isolated) = (None, None);
         self.placed.0.clear();
         self.gesture = None;
         self.charge = None;
@@ -2286,10 +2341,16 @@ impl App {
     /// group's members (they are compiled one after another), or the member
     /// a part of which is selected.
     fn selected_objects(&self) -> Option<(u32, u32)> {
+        self.selected_in(&self.scene)
+    }
+
+    /// As `selected_objects`, among the objects of `scene` (the one the
+    /// view shows has others when an object is shown alone).
+    pub(super) fn selected_in(&self, scene: &Scene) -> Option<(u32, u32)> {
         let Selection::Node { top, sub } = &self.sel else { return None };
         // one path leads on from the other
         let along = |a: &[usize]| a.iter().zip(sub).all(|(x, y)| x == y);
-        let mut it = self.scene.objects.iter().enumerate().filter(|(_, o)| o.doc_index == *top && along(&o.path)).map(|(i, _)| i as u32);
+        let mut it = scene.objects.iter().enumerate().filter(|(_, o)| o.doc_index == *top && along(&o.path)).map(|(i, _)| i as u32);
         let first = it.next()?;
         Some((first, it.next_back().unwrap_or(first) + 1))
     }
@@ -2743,7 +2804,7 @@ impl App {
     /// under it; with nothing there, a point ahead (two seconds' flying).
     fn orbit_pivot(&self, at: egui::Pos2) -> [f64; 3] {
         let (c, d) = self.view_ray(at);
-        let t = pick_ray(&self.scene, &c, &self.settings, c.pos, d).map_or(self.speed * 2.0, |p| p.t) as f64;
+        let t = pick_ray(self.seen(), &c, &self.settings, c.pos, d).map_or(self.speed * 2.0, |p| p.t) as f64;
         let e = self.cam.exact();
         [e[0] + d.x as f64 * t, e[1] + d.y as f64 * t, e[2] + d.z as f64 * t]
     }
@@ -2766,6 +2827,11 @@ impl App {
 
     /// Into game mode: a walker whose eye is where the camera is.
     fn enter_game(&mut self) {
+        // (the walker is in the whole scene: all of it shows)
+        if self.isolate.take().is_some() {
+            self.isolated = None;
+            self.compiled = 0;
+        }
         self.stop_dolly();
         self.level_view();
         let cam = self.view_cam();
@@ -2894,7 +2960,7 @@ impl App {
     fn gun_aim(&self) -> Option<(crate::render::Pick, bool)> {
         let reach = self.game.as_ref().map_or(physics::GUN_REACH, |g| physics::GUN_REACH.max(15.0 * g.height as f32));
         let p = self.pick_at(self.view_rect.center()).filter(|p| p.t <= reach)?;
-        let o = self.scene.objects.get(p.object as usize)?;
+        let o = self.seen().objects.get(p.object as usize)?;
         let movable = self.world.find(o.doc_index).is_some() || (o.doc_index < emitter::BASE && !o.locked);
         Some((p, movable))
     }
@@ -2908,7 +2974,7 @@ impl App {
             self.say("fixed in place: the gravity gun moves only what can move (not locked)");
             return;
         }
-        let top = self.scene.objects[p.object as usize].doc_index;
+        let top = self.seen().objects[p.object as usize].doc_index;
         let i = match self.world.find(top) {
             Some(i) => i,
             None => match Self::body_for(&self.doc, &self.scene, p.object) {
@@ -3056,7 +3122,7 @@ impl App {
 
     fn pick_at(&self, pos: egui::Pos2) -> Option<crate::render::Pick> {
         let (c, d) = self.view_ray(pos);
-        pick_ray(&self.scene, &c, &self.settings, c.pos, d)
+        pick_ray(self.seen(), &c, &self.settings, c.pos, d)
     }
 
     /// The lens focuses on what is under `pos` in the view (autofocus off:
@@ -3066,7 +3132,7 @@ impl App {
     fn focus_at(&mut self, pos: egui::Pos2) -> Option<f32> {
         self.pick_focus = false;
         let (c, d) = self.view_ray(pos);
-        let Some(hit) = pick_ray(&self.scene, &c, &self.settings, c.pos, d) else {
+        let Some(hit) = pick_ray(self.seen(), &c, &self.settings, c.pos, d) else {
             self.say("nothing there to focus on (the sky): the lens stays as it was");
             return None;
         };
@@ -3085,14 +3151,15 @@ impl App {
         let cloud = crate::render::volume::pick(&self.scene, c.pos, d);
         match self.pick_at(pos) {
             Some(p) if cloud.is_none_or(|(t, _)| p.t < t) => {
-                let o = &self.scene.objects[p.object as usize];
-                self.sel = match self.emitters.find(o.doc_index) {
+                let o = &self.seen().objects[p.object as usize];
+                let (top, path): (usize, Vec<usize>) = (o.doc_index, o.path.iter().copied().chain(o.node_path(p.node as usize)).collect());
+                self.sel = match self.emitters.find(top) {
                     // an emitted copy: what its emitter sends out
                     Some(c) if self.doc.node(c.emitter, &[0]).is_some() => Selection::Node { top: c.emitter, sub: vec![0] },
                     Some(c) if c.emitter < self.doc.objects().len() => Selection::Node { top: c.emitter, sub: vec![] },
                     Some(_) => Selection::None,
                     // (a group's member: its path in the group, then the part hit)
-                    None => Selection::Node { top: o.doc_index, sub: o.path.iter().copied().chain(o.node_path(p.node as usize)).collect() },
+                    None => Selection::Node { top, sub: path },
                 };
             }
             _ => self.sel = cloud.map_or(Selection::None, |(_, top)| Selection::Node { top, sub: vec![] }),
@@ -3117,7 +3184,7 @@ impl App {
             return false;
         }
         let Some(p) = self.pick_at(pos) else { return false };
-        let top = self.scene.objects[p.object as usize].doc_index;
+        let top = self.seen().objects[p.object as usize].doc_index;
         if top >= emitter::BASE {
             return false;
         }
@@ -3546,7 +3613,7 @@ impl App {
             // cursor (or puts it back): finer the nearer, never through it.
             // With Shift (or nothing under the cursor) a step by the fly
             // speed, through whatever is there
-            let hit = if through { None } else { pick_ray(&self.scene, &c, &self.settings, c.pos, d) };
+            let hit = if through { None } else { pick_ray(self.seen(), &c, &self.settings, c.pos, d) };
             // (what an eased step still has to move counts as moved: the
             // distance is from where the camera is going, so that notches
             // in quick succession stop short of the point as slow ones do)
@@ -4021,7 +4088,7 @@ impl App {
             // (the camera as the view sets it up: unset, its pixel angle is 0,
             // and fractals were picked at their finest with a threshold of
             // nothing, missed, and flown through)
-            let ahead = pick_ray(&self.scene, &self.view_cam(), &self.settings, self.cam.pos, dir).map_or(f32::INFINITY, |p| p.t);
+            let ahead = pick_ray(self.seen(), &self.view_cam(), &self.settings, self.cam.pos, dir).map_or(f32::INFINITY, |p| p.t);
             let step = (speed * dt).min(ahead * (3.0 * dt).min(0.5));
             self.cam.translate(dir * step);
         }
@@ -4154,6 +4221,18 @@ impl App {
             }
             Act::Heat => self.heat = !self.heat,
             Act::Deselect => self.sel = Selection::None,
+            Act::Isolate => {
+                self.isolate = match (&self.isolate, &self.sel) {
+                    (None, Selection::Node { top, .. }) => Some((*top, self.doc.objects().len())),
+                    _ => None,
+                };
+                // (compiled anew, which the renderer takes as another scene)
+                self.compiled = 0;
+                match self.isolate {
+                    Some((top, _)) => self.say(format!("only {} shows, under the headlight (I: everything again)", self.doc.objects().get(top).map(doc::label).unwrap_or_default())),
+                    None => self.say("everything shows again"),
+                }
+            }
             Act::Outline => {
                 self.config.show_outline = !self.config.show_outline;
                 self.say(if self.config.show_outline { "the selection's outline shows" } else { "the selection's outline is hidden (U shows it again)" });
@@ -4241,6 +4320,7 @@ impl App {
         match act {
             Act::Heat => self.heat,
             Act::Outline => self.config.show_outline,
+            Act::Isolate => self.isolate.is_some(),
             Act::Headlight => self.settings.headlight > 0.0,
             Act::Library => self.show_library,
             Act::Modifiers => self.show_modifiers,
@@ -4258,6 +4338,7 @@ impl App {
             Act::Undo => self.doc.can_undo(),
             Act::Redo => self.doc.can_redo(),
             Act::Duplicate | Act::Delete | Act::Copy | Act::Cut | Act::Deselect => node,
+            Act::Isolate => node || self.isolate.is_some(),
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
             Act::RecordAround => self.recorder.is_none() && self.game.is_none(),
@@ -4312,6 +4393,7 @@ impl App {
         self.world.bodies.clear();
         self.world.ripples.clear();
         self.physics_behind = 0.0;
+        (self.isolate, self.isolated) = (None, None);
         self.placed.0.clear();
         self.gesture = None;
         self.charge = None;
@@ -4486,7 +4568,7 @@ impl App {
         let Some(info) = schema::shape(ty) else { return };
         let Ok(mut node) = serde_json::from_str::<serde_json::Value>(info.new) else { return };
         let (c, d) = self.view_ray(self.view_rect.center());
-        let at = match pick_ray(&self.scene, &c, &self.settings, c.pos, d) {
+        let at = match pick_ray(self.seen(), &c, &self.settings, c.pos, d) {
             // (an emitter's nozzle stands on the surface)
             Some(p) if p.t < 40.0 => p.point + p.normal * if ty == "emitter" { 0.12 } else { 0.02 },
             _ => c.pos + d * 5.0,
@@ -4660,6 +4742,7 @@ impl App {
                 self.item(ui, Act::Tool);
                 self.item(ui, Act::Heat);
                 self.item(ui, Act::Outline);
+                self.item(ui, Act::Isolate);
                 self.item(ui, Act::Headlight);
             });
             self.test_menu(ui, "view", &view.response);
@@ -4867,6 +4950,12 @@ impl App {
         if self.moving() {
             s.spp = 1;
         }
+        // (an object shown alone is under the headlight too: in a room lit
+        // by its lamps, which are objects and out of the picture with the
+        // rest, it stood in the dark)
+        if self.isolated.is_some() {
+            s.headlight = s.headlight.max(self.headlight_was);
+        }
         // a path-traced view that cannot gather samples, in motion or of a
         // scene that keeps changing by itself: direct light (a sample a
         // pixel of path tracing is speckle). Not for a picture asked for
@@ -4908,7 +4997,7 @@ impl App {
             Waves::default()
         };
         let job = Job {
-            scene: self.scene.clone(),
+            scene: self.isolated.clone().unwrap_or_else(|| self.scene.clone()),
             scene_id: self.scene_id,
             cam: self.cam,
             s,
@@ -4920,7 +5009,7 @@ impl App {
                 // and game mode's view: there is no editing there, and it
                 // lay over what one walked up to. Nor where it is switched
                 // off: View > Selection outline)
-                selected: self.selected_objects().filter(|_| self.outline_shows()),
+                selected: self.selected_in(self.seen()).filter(|_| self.outline_shows()),
                 heat: self.heat,
                 profile: self.profile,
                 twinkle: self.twinkling().then(|| self.now() as f32),
@@ -5606,8 +5695,8 @@ impl eframe::App for App {
             let r = self.view_rect;
             let at = egui::pos2(r.left() + r.width() * x, r.top() + r.height() * y);
             let (c, d) = self.view_ray(at);
-            let along = pick_ray(&self.scene, &c, &self.settings, c.pos, d).map_or(0.0, |p| p.t);
-            let middle = pick_ray(&self.scene, &c, &self.settings, c.pos, c.f).map_or(0.0, |p| p.t);
+            let along = pick_ray(self.seen(), &c, &self.settings, c.pos, d).map_or(0.0, |p| p.t);
+            let middle = pick_ray(self.seen(), &c, &self.settings, c.pos, c.f).map_or(0.0, |p| p.t);
             self.pick_focus = true;
             let focus = self.focus_at(at);
             eprintln!("test: focus: {:.4} m (the point is {along:.4} m off along its ray; the middle of the view is {middle:.4} m off), the setting {:.4}, picking {}", focus.unwrap_or(0.0), self.settings.focus, self.pick_focus);
@@ -5714,6 +5803,10 @@ impl eframe::App for App {
             self.paste(&text);
             let said = self.message.as_ref().map_or("", |m| m.0.as_str());
             eprintln!("test: paste: {said}; {} objects, selected {:?}", self.doc.objects().len(), self.sel);
+        }
+        // RAY_TEST_ISOLATE=n: View > Isolate selection at frame n (tests)
+        if std::env::var("RAY_TEST_ISOLATE").is_ok_and(|v| v.trim().parse() == Ok(self.frames)) {
+            self.run_act(Act::Isolate);
         }
         // RAY_TEST_PAUSE=n: Z (the scene held still) at frame n (tests)
         if std::env::var("RAY_TEST_PAUSE").is_ok_and(|v| v.trim().parse() == Ok(self.frames)) {

@@ -736,6 +736,13 @@ impl TerrainCache {
         Ok((g, quick))
     }
 
+    /// The flames that are there drawn in full, with the keys they are known
+    /// by: for another cache to take (`put_flame`), which then draws none of
+    /// them again.
+    pub fn full_flames(&self) -> Vec<(String, Arc<flame::FlameGrid>)> {
+        self.flames.iter().filter(|(k, _)| !k.ends_with(" (draft)") && !k.ends_with(" (least)")).map(|(k, g)| (k.clone(), g.clone())).collect()
+    }
+
     /// Whether the flame known by `key` (`Scene::drafted`) is there, drawn
     /// in full.
     pub fn has_flame(&self, key: &str) -> bool {

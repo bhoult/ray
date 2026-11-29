@@ -676,8 +676,9 @@ impl App {
         }
         // what each object cost in the last traced frame
         let total = self.stats.cycles.max(1) as f64;
+        // (of the scene the view shows: with an object shown alone, its own)
         let mut cost = vec![None; self.doc.objects().len()];
-        for (i, o) in self.scene.objects.iter().enumerate() {
+        for (i, o) in self.seen().objects.iter().enumerate() {
             // (a group's members add up)
             if let (Some(c), Some(slot)) = (self.costs.get(i), cost.get_mut(o.doc_index)) {
                 let (share, evals, per) = slot.unwrap_or((0.0, 0, o.node_cycles.first().copied().unwrap_or(0.0)));
@@ -687,7 +688,7 @@ impl App {
         let max_share = cost.iter().flatten().map(|c| c.0).fold(0.0f64, f64::max).max(1e-9);
         // what each group member cost (it is an object of its own)
         let mut member_cost: std::collections::HashMap<(usize, Vec<usize>), f64> = std::collections::HashMap::new();
-        for (i, o) in self.scene.objects.iter().enumerate() {
+        for (i, o) in self.seen().objects.iter().enumerate() {
             if !o.path.is_empty()
                 && let Some(c) = self.costs.get(i)
             {
@@ -1006,8 +1007,8 @@ impl App {
         }
 
         // what it costs (a group: all its members)
-        if let Some((first, end)) = self.selected_objects() {
-            let o = &self.scene.objects[first as usize];
+        if let Some((first, end)) = self.selected_in(self.seen()) {
+            let o = &self.seen().objects[first as usize];
             let total = self.stats.cycles.max(1) as f64;
             let (cycles, evals) = (first..end).filter_map(|i| self.costs.get(i as usize)).fold((0, 0), |(c, e), k| (c + k.cycles, e + k.evals));
             let tpu = crate::render::ticks_per_us();

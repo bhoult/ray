@@ -29,6 +29,7 @@ cp saves/cornell.json "$tmp/second.json"
 cp saves/water.json "$tmp/water.json"
 cp saves/showcase.json "$tmp/showcase.json"
 cp saves/flames.json "$tmp/flames.json"
+printf '{ "objects": [{ "type": "plane", "name": "ground" }, { "type": "box", "name": "crate", "size": [0.5, 0.5, 0.5], "position": [1, 2, 0] }, { "type": "sphere", "name": "ball", "radius": 0.3, "position": [-1, 0.3, 0] }] }\n' > "$tmp/iso.json"
 printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
@@ -232,6 +233,18 @@ reqs = [
     ("run_command", {"name": "game_mode"}),
     ("run_command", {"name": "deselect"}),
     ("run_command", {"name": "deselect"}),
+    # (an object shown alone: only the view. The scene has no edit and no
+    # undo step for it, the physics goes on with everything, what was
+    # out of the picture too, and the file saved is the whole scene)
+    ("open_scene", {"path": f"{t}/iso.json"}),
+    ("select_object", {"object": "ball"}),
+    ("run_command", {"name": "isolate_selection"}),
+    ("run_command", {"name": "undo"}),
+    ("run_command", {"name": "drop_all"}),
+    ("wait", {"seconds": 1.5}),
+    ("get_scene", {}),
+    ("save_scene", {"path": f"{t}/iso-saved.json"}),
+    ("run_command", {"name": "isolate_selection"}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -511,6 +524,18 @@ check(147, f"game mode shows no outline {sel(147)}", not err(147) and sel(147) =
 check(148, f"back from it, it shows again {sel(148)}", not err(148) and sel(148) == ("flame", True) and (data(148) or {}).get("game") is None)
 check(149, f"deselect: nothing selected {sel(149)}", not err(149) and sel(149)[0] is None)
 check(150, "and with nothing selected it has nothing to do", err(150) and "selected" in text(150).lower())
+s153 = data(153) or {}
+check(153, f"an object shown alone ({s153.get('isolated')}): no edit, the scene's {s153.get('objects')} objects all there", not err(151) and not err(152) and not err(153) and (s153.get("isolated") or "").startswith("ball") and s153.get("unsaved_edits") is False and s153.get("objects") == 3)
+check(154, "and no undo step for it", err(154) and "undo" in text(154).lower())
+o157 = ((data(157) or {}).get("document") or {}).get("objects") or []
+y157 = (o157[1].get("position") or [0, 9, 0])[1] if len(o157) == 3 else 9
+check(157, f"the physics goes on with what is out of the picture: the crate fell to y = {y157}", not err(155) and not err(157) and len(o157) == 3 and y157 < 1.0 and not any(o.get("disabled") for o in o157))
+try:
+    saved = json.load(open(f"{t}/iso-saved.json")).get("objects") or []
+except Exception:
+    saved = []
+check(158, f"the file saved has the whole scene ({len(saved)} objects, none switched off)", not err(158) and len(saved) == 3 and not any(o.get("disabled") for o in saved))
+check(159, "everything shows again", not err(159) and (data(159) or {}).get("isolated") is None)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if fails:

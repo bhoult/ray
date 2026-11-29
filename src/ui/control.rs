@@ -417,6 +417,8 @@ impl App {
             Selection::None => Value::Null,
         };
         status["selection_outline"] = json!(self.outline_shows());
+        // the object shown alone (View > Isolate selection), null: all of it
+        status["isolated"] = self.isolate.and_then(|(top, _)| self.doc.objects().get(top).map(|o| json!(doc::label(o)))).unwrap_or(Value::Null);
         status
     }
 

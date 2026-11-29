@@ -320,11 +320,11 @@ impl App {
     /// and the kinds of object ranked by what one evaluation of their shape
     /// costs (the median of each kind).
     pub(super) fn cost_legend(&self, ui: &egui::Ui, rect: egui::Rect) {
-        if self.prices.is_empty() || self.prices.len() != self.scene.objects.len() {
+        if self.prices.is_empty() || self.prices.len() != self.seen().objects.len() {
             return;
         }
         let mut kinds: Vec<(String, Vec<f32>)> = Vec::new();
-        for (o, &p) in self.scene.objects.iter().zip(&self.prices) {
+        for (o, &p) in self.seen().objects.iter().zip(&self.prices) {
             let label = self.doc.node(o.doc_index, &o.path).map_or_else(|| o.name.clone(), kind_label);
             match kinds.iter_mut().find(|k| k.0 == label) {
                 Some(k) => k.1.push(p),

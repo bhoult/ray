@@ -208,6 +208,7 @@ How soon the first moving image comes after the view begins to move, from a stil
 | 1-7 | modes: direct, path traced, normals, albedo, depth, search steps (a count of each camera ray's search steps, not time: the cost heat map, H, shows time), object cost (each object coloured by what one evaluation of its shape costs, with a ranked list of the kinds in the scene) |
 | H | cost heat map |
 | U | the selection's outline in the view, on or off (View > Selection outline; the selection and its handles stay). Game mode never shows it |
+| I | isolate the selection: the selected object alone in the view, everything else out of the picture, under the headlight (the scene's lamps are out of the picture too); again for everything. Only the view: no edit, no undo step, the physics goes on with everything, Save writes the whole scene, a click lands only on what shows. Game mode ends it |
 | Ctrl+Shift+A | deselect (Edit > Deselect): Esc does the same once no window is open, and so does a click on empty sky; inside a room every click lands on something |
 | G | device: GPU + CPU, GPU only, CPU only |
 | Ctrl+R | revert: load the file again (with unsaved edits, press twice) |
