@@ -950,6 +950,8 @@ pub struct App {
     /// jobs posted to the render thread, and the one the shown image is of
     posted: u64,
     shown_serial: u64,
+    /// the scene (its number) the walker of game mode last took a step in
+    game_scene: u64,
     world: physics::World,
     /// how far the physics has fallen behind since the scene was opened,
     /// seconds: the time its steps let go (`physics::World::budget`)
@@ -1288,6 +1290,7 @@ impl App {
             shown_serial: 0,
             // (a frame of the window waits for the physics: no more than
             // this of it, the simulation running slow beyond)
+            game_scene: 0,
             world: physics::World::within(PHYSICS_A_FRAME),
             physics_behind: 0.0,
             charge: None,
@@ -2858,7 +2861,15 @@ impl App {
             }
         });
         let water = surface.as_ref().map(|f| f as &dyn Fn(f64, f64) -> f64);
+        // (the world changing under a walker at rest ends its rest: the
+        // scene compiled anew, an edit or something moving in it, and the
+        // water's surface where that moves)
+        let stirred = self.game_scene != self.scene_id || (self.scene.water.is_some() && (self.waves_moving() || !self.world.ripples.is_empty()));
+        self.game_scene = self.scene_id;
         let Some(g) = self.game.as_mut() else { return };
+        if stirred {
+            g.stir();
+        }
         let was = g.frame;
         crate::render::view_query(&self.scene, &cam, &self.settings, |c, regs| g.step(&mut game::Probe::new(c, regs), look, &input, dt as f64, gravity, water));
         // (a new floor turning under it: the view looks where it did, level

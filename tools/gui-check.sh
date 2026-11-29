@@ -550,6 +550,14 @@ prefs "$tmp/stand"
 run stand "$tmp/sunbeams-sponge.json" 300 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 RAY_TEST_TIMEOUT=120
 gathered=$(grep -E "^test: frame 300 at" "$tmp/stand.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
 if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "game mode, standing on a fractal with nothing held: the view stands still ($gathered samples gathered by frame 300)"; else fail "game mode, standing on a fractal: ${gathered:-no} samples at frame 300 (1: the view never stood still)"; fi
+# (and on a fractal whose distance is rougher, a kalibox, where it trembled
+# by eight thousandths of its height: after a walk and two seconds of
+# shrinking, with nothing held again, it rests. A step too small to move it
+# was not enough there: 504 moving passes of 504)
+printf '{ "camera": { "position": [0.05, 2.5, 0.03], "yaw": 37, "pitch": -40, "fov": 70 }, "objects": [{ "type": "kalibox" }, { "type": "plane", "offset": -3.0 }] }\n' > "$tmp/kalibox.json"
+run stand2 "$tmp/kalibox.json" 500 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 RAY_TEST_HOLD=w:30-50,f:120-240 RAY_TEST_TIMEOUT=120
+gathered=$(grep -E "^test: frame 500 at" "$tmp/stand2.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
+if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "and on a kalibox, after a walk and shrinking: at rest ($gathered samples gathered by frame 500)"; else fail "game mode on a kalibox after a walk and shrinking: ${gathered:-no} samples at frame 500 (1: the view never stood still)"; fi
 
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
