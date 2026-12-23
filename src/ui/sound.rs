@@ -47,9 +47,9 @@ impl Ears {
 }
 
 /// How hard a blow sounds, 0..1: by its speed, and a little by the weight
-/// behind it.
+/// behind it (a heap of marbles clattering stays under the one big blow).
 fn force(v: f32, m: f32) -> f32 {
-    ((v / 7.0).max(0.0).powf(0.9) * (m / (m + 2.0)).max(0.0).powf(0.22)).min(1.0)
+    ((v / 7.0).max(0.0).powf(1.15) * (m / (m + 3.0)).max(0.0).powf(0.35)).min(1.0)
 }
 
 /// The material of object `o` at world point `p`: of the smallest part

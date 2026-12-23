@@ -5329,11 +5329,18 @@ impl eframe::App for App {
 
     /// The window closes: unsaved edits are kept (ui/recover.rs), so that
     /// closing it loses nothing; with none, nothing is left of this run's.
+    /// A video is finished first.
     fn on_exit(&mut self) {
         if self.doc.dirty {
             self.keep_edits(true);
         } else {
             recover::forget(&recover::dir(), &self.path);
+        }
+        // (a video being finished, its sound put to it, is waited for: gone
+        // with the window, it was left silent, with its parts beside it)
+        self.stop_recording();
+        if let Some(done) = self.record_done.take() {
+            let _ = done.join();
         }
     }
 
