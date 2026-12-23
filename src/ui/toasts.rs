@@ -111,7 +111,8 @@ impl App {
         if self.desk.toasts.list.is_empty() || (self.game.is_some() && self.recorder.is_some()) {
             return;
         }
-        let view = self.view_rect;
+        // (before the first frame the view has no place yet)
+        let view = if self.view_rect.is_finite() && self.view_rect.is_positive() { self.view_rect } else { ctx.content_rect() };
         let mut gone = None;
         let mut y = view.bottom() - if self.game.is_some() { 96.0 } else { 14.0 };
         for (i, t) in self.desk.toasts.list.iter().enumerate().rev() {

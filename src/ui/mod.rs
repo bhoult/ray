@@ -33,6 +33,7 @@ mod display;
 mod remote;
 mod render_thread;
 pub mod schema;
+mod script;
 mod style;
 mod thumbs;
 mod toasts;
@@ -80,6 +81,7 @@ pub fn run(path: PathBuf, browse: bool) -> Result<(), String> {
         .num_threads(((cores as f32 * config.cpu_share.clamp(0.1, 1.0)).round() as usize).max(1))
         .thread_name(|i| format!("trace {i}"))
         .build_global();
+    crate::scene::flame::threads();
     // (the cycle counter's rate, measured over 20 ms off the interface's
     // thread: the heat map's and the inspector's costs ask for it)
     std::thread::spawn(crate::render::ticks_per_us);
@@ -1115,6 +1117,10 @@ struct Desk {
     /// the command palette, while it is open
     palette: Option<palette::Palette>,
     tiles: looks::Tiles,
+    /// the picture's settings made by hand that a look took the place of
+    before: Option<crate::settings::Settings>,
+    /// a look saved into the file: its settings, and the scene's own under it
+    under: Option<looks::Under>,
     /// the scene browser's pictures (from when it is first opened)
     thumbs: Option<thumbs::Thumbs>,
 }
@@ -1358,6 +1364,7 @@ impl App {
             ctx: ctx.clone(),
         };
         app.offer_kept();
+        app.desk.under = looks::recall(&looks::file(), &app.path);
         // RAY_TEST_SELECT=n selects object n, n/a/b its part a's part b,
         // =env the environment (tests)
         match std::env::var("RAY_TEST_SELECT").ok().as_deref() {
@@ -1645,6 +1652,7 @@ impl App {
                 {
                     self.sel = Selection::None;
                 }
+                self.desk.under = looks::recall(&looks::file(), &self.path);
                 self.compile();
                 if self.error.is_none() {
                     if reset_camera {
@@ -1697,9 +1705,12 @@ impl App {
             self.say(e.clone());
             return Err(e);
         }
+        let under = self.under_look();
         self.store_view();
         match self.doc.save(&path) {
             Ok(()) => {
+                looks::remember(&looks::file(), &path, under);
+                self.desk.under = under;
                 self.path = path;
                 self.mtime = mtime(&self.path);
                 self.changed_on_disk = false;
@@ -1740,6 +1751,7 @@ impl App {
             .and_then(|t| std::fs::write(&path, t + "\n").map_err(|e| e.to_string()));
         match r {
             Ok(()) => {
+                looks::remember(&looks::file(), &path, self.under_look());
                 // (the file being edited: no reload of what was just written)
                 if self.path == path {
                     self.mtime = mtime(&self.path);
@@ -1816,6 +1828,8 @@ impl App {
         }
         self.settings = s;
         self.path = moment.as_ref().map_or_else(|| path.clone(), |m| still_source(&path, m));
+        self.desk.before = None;
+        self.desk.under = looks::recall(&looks::file(), &path);
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
         self.original = v.clone();
@@ -4800,6 +4814,7 @@ impl App {
     fn test_hook(&mut self, ctx: &egui::Context) {
         let Some((path, n)) = self.test_shot.clone() else { return };
         self.test_drag_step();
+        self.script_log();
         if self.frames.is_multiple_of(5) {
             eprintln!(
                 "test: frame {} at {:.1} s, samples {}, gpu share {:.2} ({:.1} ms gpu, {:.1} ms cpu), traced {}, bodies {}, ripples {}",
@@ -4922,6 +4937,7 @@ impl eframe::App for App {
             raw.events.push(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         }
         self.inject_held(raw);
+        self.script_input(ctx, raw);
         // RAY_TEST_NUDGE (see test_hook): its key presses at frame 20
         if self.frames == 20
             && let Ok(v) = std::env::var("RAY_TEST_NUDGE")
@@ -5062,6 +5078,10 @@ impl eframe::App for App {
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
         self.frames += 1;
         self.pointer_at_work = ctx.is_using_pointer() || self.test_draft;
+        // (here, not in the browser's window: that is not drawn in game mode)
+        if let Some(t) = &self.desk.thumbs {
+            t.rest(self.file_dialog.is_none() || self.view_in_use());
+        }
         if let Some(p) = &mut self.pace {
             p.dropped = self.render.dropped();
             p.frame(self.frames);

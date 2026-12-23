@@ -10,8 +10,8 @@ const HINT_FADE: f32 = 0.8;
 
 /// What the keys do, for the hint: key cap, meaning.
 const HINT: [&[(&str, &str)]; 2] = [
-    &[("W A S D", "walk or swim"), ("Shift", "run"), ("Space", "jump"), ("R F", "grow, shrink"), ("O", "get out when stuck"), ("Tab", "back to editing")],
-    &[("Left button", "gravity gun, hold to charge"), ("Right button", "rocket"), ("Middle button", "new floor"), ("L", "headlight"), ("F1", "these keys again")],
+    &[("W A S D", "walk or swim"), ("Shift", "run"), ("Space", "jump"), ("R F", "grow, shrink"), ("O", "get out when stuck"), ("Tab / Esc", "back to editing")],
+    &[("Left button", "gravity gun, hold to charge"), ("Right button", "rocket"), ("Middle button", "new floor"), ("L", "headlight"), ("F10", "record"), ("F1", "these keys again")],
 ];
 
 /// How much of the hint shows `age` seconds after it was called up.
@@ -91,8 +91,9 @@ impl App {
         text(p, pos2(bar.center().x, bar.bottom() + 8.0), egui::Align2::CENTER_TOP, &format!("{:.0}%", power * 100.0), 12.0, white(235.0));
     }
 
-    /// The keys, in a line or two at the foot of the view, `k` of them there.
-    fn keys_hint(&self, p: &Painter, r: Rect, k: f32) {
+    /// The keys, in a line or two at the foot of the view, `k` of them there;
+    /// where they are.
+    fn keys_hint(&self, p: &Painter, r: Rect, k: f32) -> Rect {
         let a = |v: f32| (v * k) as u8;
         let cap = FontId::proportional(11.5);
         let say = FontId::proportional(12.5);
@@ -129,6 +130,7 @@ impl App {
             }
             y += row;
         }
+        panel
     }
 
     /// Game mode's crosshair, the walker's height and, for a while, the keys.
@@ -150,7 +152,12 @@ impl App {
         p.circle_filled(c, 1.8, Color32::from_black_alpha(120));
         p.circle_filled(c, 1.1, lit);
         self.gun_sight(p, r, c);
-        let at = pos2(r.left() + 20.0, r.bottom() - 18.0);
+        // (the walker's line stands over the keys while they show, and comes
+        // down as they fade: what it says of swimming would run under them)
+        let hint = hint_shows(g.since.elapsed().as_secs_f32());
+        let foot = r.bottom() - 18.0;
+        let over = if hint > 0.0 { self.keys_hint(p, r, hint).top() - 10.0 } else { foot };
+        let at = pos2(r.left() + 20.0, foot + (over - foot) * hint);
         let tall = text(p, at, egui::Align2::LEFT_BOTTOM, &format!("{} tall", length_text(g.height)), 14.0, Color32::from_white_alpha(235));
         let mut now: Vec<String> = Vec::new();
         if g.jetting {
@@ -169,10 +176,6 @@ impl App {
         }
         if !now.is_empty() {
             text(p, pos2(at.x, tall.top() - 4.0), egui::Align2::LEFT_BOTTOM, &now.join(", "), 12.5, Color32::from_white_alpha(205));
-        }
-        let hint = hint_shows(g.since.elapsed().as_secs_f32());
-        if hint > 0.0 {
-            self.keys_hint(p, r, hint);
         }
         let power = ui.ctx().animate_bool_with_time(egui::Id::new("rocket gauge"), g.power > 0.0 || g.jetting, 0.25);
         self.rocket_meter(p, r, g, power);

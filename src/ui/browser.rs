@@ -27,8 +27,15 @@ pub(super) struct FileDialog {
     files: Vec<Entry>,
     /// the folders in `dir`
     dirs: Vec<PathBuf>,
-    /// Save as onto an existing file asks again
-    confirm: bool,
+    /// Save as onto an existing file asks again: the file it asked about. No
+    /// other is written over for it, however the name came to change.
+    confirm: Option<PathBuf>,
+    /// a scene was picked (by a click, the arrows, a search or its name), not
+    /// just the one in hand marked: Enter in the search opens it
+    chosen: bool,
+    /// one of this window's own fields has the keys (Esc in it closes the
+    /// window; in another's, the palette's or the object filter's, not)
+    typing: bool,
     /// just opened: the search field takes the keys, the scene in hand is
     /// scrolled to
     fresh: bool,
@@ -50,7 +57,7 @@ impl FileDialog {
     pub(super) fn new(save: bool, current: &std::path::Path) -> FileDialog {
         let dir = current.parent().filter(|d| d.is_dir()).map_or_else(|| PathBuf::from("saves"), PathBuf::from);
         let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut d = FileDialog { save, dir, name, search: String::new(), files: Vec::new(), dirs: Vec::new(), confirm: false, fresh: true };
+        let mut d = FileDialog { save, dir, name, search: String::new(), files: Vec::new(), dirs: Vec::new(), confirm: None, chosen: false, typing: false, fresh: true };
         d.list();
         d
     }
@@ -78,13 +85,52 @@ impl FileDialog {
             })
             .collect();
         self.files.sort_by(|a, b| a.path.cmp(&b.path));
-        self.confirm = false;
+        self.confirm = None;
+    }
+
+    /// (for the tests' log)
+    pub(super) fn state(&self) -> String {
+        let asks = self.confirm.as_ref().and_then(|p| p.file_name()).map_or(String::new(), |n| format!(", asks about {}", n.to_string_lossy()));
+        format!("in {} on '{}' for '{}'{asks}", self.dir.file_name().unwrap_or_default().to_string_lossy(), self.name, self.search)
+    }
+
+    /// Another scene picked.
+    fn choose(&mut self, name: String) {
+        self.name = name;
+        self.chosen = true;
+        self.confirm = None;
+    }
+
+    /// The search changed: the first found is the one Enter opens. Saving, it
+    /// only sifts the pictures: the name to save under is left as it is.
+    fn searched(&mut self) {
+        if self.save || self.search.trim().is_empty() {
+            return;
+        }
+        if let Some(name) = self.files.iter().find(|e| matches(&self.search, &e.name, &e.description)).map(|e| e.name.clone()) {
+            self.choose(name);
+        }
+    }
+
+    /// Whether Enter in the search opens the scene marked: one that was
+    /// picked, and that the search shows (with nothing found, the one marked
+    /// before is not what was asked for). It never saves.
+    fn enter_opens(&self) -> bool {
+        !self.save && self.chosen && self.files.iter().any(|e| e.name == self.name && matches(&self.search, &e.name, &e.description))
+    }
+
+    /// Whether saving now would write over a file not asked about yet
+    /// (`current`, the scene in hand, needs no asking).
+    fn must_ask(&self, current: &std::path::Path) -> bool {
+        let to = self.target();
+        to.exists() && to != current && self.confirm.as_ref() != Some(&to)
     }
 
     /// Into another folder.
     fn go(&mut self, dir: PathBuf) {
         self.dir = dir;
         self.search.clear();
+        self.chosen = false;
         self.list();
     }
 
@@ -147,7 +193,7 @@ fn card(ui: &mut egui::Ui, e: &Entry, tag: &str, thumb: &Thumb, size: egui::Vec2
 impl App {
     /// The view is in use: thumbnails wait (a scene moving by itself behind
     /// the browser does not count, or they would never come).
-    fn view_in_use(&self) -> bool {
+    pub(super) fn view_in_use(&self) -> bool {
         self.gesture.is_some() || self.game.is_some() || self.recorder.is_some() || self.steady.is_some() || !self.glides.is_empty() || !self.held.is_empty() || self.dolly != [0.0; 3]
     }
 
@@ -156,14 +202,9 @@ impl App {
             t.poll(ctx);
         }
         if self.file_dialog.is_none() {
-            if let Some(t) = &self.desk.thumbs {
-                t.rest(true);
-            }
             return;
         }
-        let in_use = self.view_in_use();
         let thumbs = self.desk.thumbs.get_or_insert_with(|| super::thumbs::Thumbs::new(ctx.clone()));
-        thumbs.rest(in_use);
         // (the quick save slot is named as such in the list)
         let slot = std::fs::canonicalize(config::expand(&self.config.quick_save)).ok();
         let shots = config::expand(&self.config.screenshots);
@@ -177,15 +218,14 @@ impl App {
         let size = egui::vec2((screen.width() - 120.0).clamp(420.0, 1130.0), (screen.height() - 200.0).clamp(320.0, 860.0));
         // (in the middle, its title and margins counted)
         let at = screen.center() - (size + egui::vec2(24.0, 71.0)) * 0.5;
-        let had_focus = self.had_focus;
         egui::Window::new(title).id(egui::Id::new("scene browser")).open(&mut open).collapsible(false).resizable(true).default_size(size).default_pos(at).show(ctx, |ui| {
             // Esc in a field here closes the window at once
-            if had_focus && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if std::mem::take(&mut d.typing) && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 cancel = true;
             }
             // up and down move the choice while the search has the keys
             let step = |k| ctx.input_mut(|i| i.count_and_consume_key(egui::Modifiers::NONE, k)) as i32;
-            let mut by = if ui.memory(|m| m.focused()) == Some(egui::Id::new("browser search")) { (step(egui::Key::ArrowDown) - step(egui::Key::ArrowUp), true) } else { (0, false) };
+            let mut by = if !d.save && ui.memory(|m| m.focused()) == Some(egui::Id::new("browser search")) { (step(egui::Key::ArrowDown) - step(egui::Key::ArrowUp), true) } else { (0, false) };
             ui.horizontal(|ui| {
                 let side = 26.0;
                 let up = d.dir.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from).or_else(|| std::fs::canonicalize(&d.dir).ok().and_then(|c| c.parent().map(PathBuf::from)));
@@ -208,15 +248,17 @@ impl App {
                         r.request_focus();
                     }
                     if r.changed() {
-                        // (the first found is the one Enter opens)
                         by = (0, false);
-                        if let Some(e) = d.files.iter().find(|e| matches(&d.search, &e.name, &e.description)) {
-                            d.name = e.name.clone();
-                        }
+                        d.searched();
                     }
                     if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        go = true;
+                        go = d.enter_opens();
+                        if !go {
+                            r.request_focus();
+                        }
                     }
+                    super::script::mark(ctx, "search", r.rect);
+                    d.typing |= r.has_focus();
                     let (glass, _) = ui.allocate_exact_size(egui::Vec2::splat(15.0), egui::Sense::hover());
                     icons::paint(ui.painter(), glass, Icon::Search, ui.visuals().weak_text_color());
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -240,6 +282,7 @@ impl App {
                     });
                     ui.add_space(6.0);
                 }
+                let mut choose = None;
                 let found: Vec<&Entry> = d.files.iter().filter(|e| matches(&d.search, &e.name, &e.description)).collect();
                 if found.is_empty() {
                     ui.add_space(24.0);
@@ -254,8 +297,7 @@ impl App {
                 let mut reveal = d.fresh;
                 if by.0 != 0 && !found.is_empty() {
                     let to = at.map_or(0, |a| (a as i32 + by.0 * n as i32).clamp(0, found.len() as i32 - 1) as usize);
-                    d.name = found[to].name.clone();
-                    d.confirm = false;
+                    choose = Some(found[to].name.clone());
                     reveal = true;
                 }
                 ui.spacing_mut().item_spacing = egui::vec2(gap, 12.0);
@@ -273,14 +315,14 @@ impl App {
                             } else {
                                 ""
                             };
-                            let on = d.name == e.name;
+                            let on = *choose.as_ref().unwrap_or(&d.name) == e.name;
                             let r = card(ui, e, tag, &thumb, size, on);
+                            super::script::mark(ctx, &e.name, r.rect);
                             if on && reveal {
                                 r.scroll_to_me(Some(egui::Align::Center));
                             }
                             if r.clicked() {
-                                d.name = e.name.clone();
-                                d.confirm = false;
+                                choose = Some(e.name.clone());
                             }
                             if r.double_clicked() {
                                 pick = Some(e.path.clone());
@@ -295,30 +337,40 @@ impl App {
                         }
                     });
                 }
+                if let Some(name) = choose {
+                    d.choose(name);
+                }
             });
             ui.add_space(6.0);
             let exists = d.target().exists();
             ui.horizontal(|ui| {
                 ui.label("File");
-                let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(320.0).hint_text("name.json, or a path").margin(egui::Margin::symmetric(7, 4)));
+                let r = ui.add(egui::TextEdit::singleline(&mut d.name).id(egui::Id::new("browser name")).desired_width(320.0).hint_text("name.json, or a path").margin(egui::Margin::symmetric(7, 4)));
                 if d.fresh && d.save {
                     r.request_focus();
                 }
                 if r.changed() {
-                    d.confirm = false;
+                    d.chosen = true;
+                    d.confirm = None;
                 }
+                super::script::mark(ctx, "name", r.rect);
+                d.typing |= r.has_focus();
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }
-                let label = if d.save { if d.confirm { "Replace" } else { "Save" } } else { "Open" };
-                if ui.add_enabled_ui(!d.name.trim().is_empty() && (d.save || exists), |ui| style::primary(ui, label)).inner.clicked() {
+                let label = if d.save { if d.confirm.is_some() { "Replace" } else { "Save" } } else { "Open" };
+                let r = ui.add_enabled_ui(!d.name.trim().is_empty() && (d.save || exists), |ui| style::primary(ui, label)).inner;
+                super::script::mark(ctx, "go", r.rect);
+                if r.on_hover_text(if d.save { "Write the file (Enter in its name)." } else { "Open it (Enter)." }).clicked() {
                     go = true;
                 }
-                if ui.button("Cancel").on_hover_text("Close this window (Esc).").clicked() {
+                let r = ui.button("Cancel").on_hover_text("Close this window (Esc).");
+                super::script::mark(ctx, "Cancel", r.rect);
+                if r.clicked() {
                     cancel = true;
                 }
             });
-            if d.save && d.confirm {
+            if d.save && d.confirm.is_some() {
                 ui.colored_label(style::WARN, format!("{} exists. Replace writes over it.", d.target().display()));
             } else if !d.save && dirty {
                 ui.colored_label(style::WARN, "Opening another scene loses this one's unsaved edits.");
@@ -331,7 +383,7 @@ impl App {
             d.go(dir);
         }
         let target = d.target();
-        let (save, confirm) = (d.save, d.confirm);
+        let (save, ask) = (d.save, d.must_ask(&here));
         if !open || cancel {
             self.file_dialog = None;
             return;
@@ -345,8 +397,8 @@ impl App {
         }
         if save {
             // replacing another file takes a second click
-            if target.exists() && target != self.path && !confirm {
-                self.file_dialog.as_mut().unwrap().confirm = true;
+            if ask {
+                self.file_dialog.as_mut().unwrap().confirm = Some(target);
                 return;
             }
             // (a failed save keeps the window open, to try another name)
@@ -381,6 +433,48 @@ mod tests {
             assert!(n >= 1 && c * n as f32 + 14.0 * (n - 1) as f32 <= w + 0.01, "{w}: {n} of {c}");
         }
         assert_eq!(columns(1100.0, 14.0).0, 5);
+    }
+
+    /// Save as writes over a file only once that very file was asked about:
+    /// a search leaves the name alone and never saves.
+    #[test]
+    fn a_search_never_saves_over_another() {
+        let dir = std::env::temp_dir().join(format!("ray-replace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["mine.json", "other.json", "third.json"] {
+            std::fs::write(dir.join(f), r#"{ "objects": [] }"#).unwrap();
+        }
+        let mine = dir.join("mine.json");
+        let mut d = FileDialog::new(true, &mine);
+        assert!(!d.must_ask(&mine), "the scene in hand saves without asking");
+        // asked about one, then a search that finds another
+        d.choose("other.json".into());
+        assert!(d.must_ask(&mine));
+        d.confirm = Some(d.target());
+        assert!(!d.must_ask(&mine));
+        d.search = "third".into();
+        d.searched();
+        assert_eq!(d.name, "other.json");
+        assert!(!d.enter_opens());
+        // another name, however it came: asked about anew
+        d.name = "third.json".into();
+        assert!(d.must_ask(&mine));
+        // a name typed, then a search
+        d.name = "new".into();
+        d.search = "mine".into();
+        d.searched();
+        assert_eq!(d.target(), dir.join("new.json"));
+        // opening: Enter in the search opens what it found, not the scene in
+        // hand again, nor one it does not show
+        let mut d = FileDialog::new(false, &mine);
+        assert!(!d.enter_opens());
+        d.search = "third".into();
+        d.searched();
+        assert!(d.enter_opens() && d.name == "third.json");
+        d.search = "nowhere".into();
+        d.searched();
+        assert!(!d.enter_opens());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The scenes of a folder and the folders in it; nothing else.

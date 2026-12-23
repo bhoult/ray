@@ -31,13 +31,15 @@ const VERSION: u64 = 1;
 /// A file as it was when asked about: its path and when it was written.
 type Key = (PathBuf, Option<SystemTime>);
 
+#[derive(Default)]
 struct Shared {
     queue: Mutex<VecDeque<Key>>,
     /// what the browser shows now: drawn first
     shows: Mutex<HashSet<Key>>,
     wake: Condvar,
     /// nothing is to be drawn now: the view is in use, or no one is looking
-    rest: AtomicBool,
+    rest: Mutex<bool>,
+    go_on: Condvar,
     stop: AtomicBool,
 }
 
@@ -52,7 +54,11 @@ pub struct Thumbs {
 impl Drop for Thumbs {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        // (each under its lock: the thread is waiting, or has yet to look)
+        drop(self.shared.queue.lock().unwrap());
         self.shared.wake.notify_all();
+        drop(self.shared.rest.lock().unwrap());
+        self.shared.go_on.notify_all();
     }
 }
 
@@ -65,16 +71,20 @@ pub enum Thumb<'a> {
 
 impl Thumbs {
     pub fn new(ctx: egui::Context) -> Thumbs {
-        let shared = Arc::new(Shared { queue: Default::default(), shows: Default::default(), wake: Condvar::new(), rest: AtomicBool::new(false), stop: AtomicBool::new(false) });
+        let shared = Arc::new(Shared::default());
         let (tx, done) = channel();
         let sh = shared.clone();
         let _ = std::thread::Builder::new().name("thumbnails".into()).spawn(move || run(&sh, &tx, &ctx));
         Thumbs { shared, done, have: HashMap::new(), asked: HashSet::new() }
     }
 
-    /// The browser is open, and whether the view is in use meanwhile.
+    /// Whether to draw nothing for now: the browser is closed, or the view
+    /// in use behind it.
     pub fn rest(&self, on: bool) {
-        self.shared.rest.store(on, Ordering::Relaxed);
+        let mut rest = self.shared.rest.lock().unwrap();
+        if std::mem::replace(&mut *rest, on) && !on {
+            self.shared.go_on.notify_all();
+        }
     }
 
     /// A frame begins: `get` says what shows in it.
@@ -116,7 +126,10 @@ fn run(sh: &Shared, done: &Sender<(Key, Option<egui::ColorImage>)>, ctx: &egui::
         nice(19);
     };
     gentle();
-    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(1).start_handler(move |_| gentle()).thread_name(|_| "thumbnail".into()).build() else { return };
+    let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(1).start_handler(move |_| {
+        gentle();
+        crate::scene::flame::draw_here();
+    }).thread_name(|_| "thumbnail".into()).build() else { return };
     let dir = folder();
     // files with no picture in the cache: drawn once all the others show
     let mut to_draw: VecDeque<Key> = VecDeque::new();
@@ -160,7 +173,9 @@ fn run(sh: &Shared, done: &Sender<(Key, Option<egui::ColorImage>)>, ctx: &egui::
                         let _ = done.send((key.clone(), Some(img)));
                         ctx.request_repaint();
                     };
-                    pool.install(|| draw(&bytes, sh, &first))
+                    // (a scene that panics the renderer has no picture; the
+                    // others still get theirs)
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.install(|| draw(&bytes, sh, &first)))).unwrap_or(None)
                 };
                 if sh.stop.load(Ordering::Relaxed) {
                     return;
@@ -180,8 +195,9 @@ fn run(sh: &Shared, done: &Sender<(Key, Option<egui::ColorImage>)>, ctx: &egui::
 
 /// Waits while the view is in use; false when the viewer is closing.
 fn may_go_on(sh: &Shared) -> bool {
-    while sh.rest.load(Ordering::Relaxed) && !sh.stop.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_millis(60));
+    let mut rest = sh.rest.lock().unwrap();
+    while *rest && !sh.stop.load(Ordering::Relaxed) {
+        rest = sh.go_on.wait(rest).unwrap();
     }
     !sh.stop.load(Ordering::Relaxed)
 }
@@ -357,7 +373,7 @@ mod tests {
 
     #[test]
     fn a_scene_is_drawn_and_a_broken_one_is_not() {
-        let sh = Shared { queue: Default::default(), shows: Default::default(), wake: Condvar::new(), rest: AtomicBool::new(false), stop: AtomicBool::new(false) };
+        let sh = Shared::default();
         let img = draw(br#"{ "objects": [{ "type": "sphere", "position": [0, 1, 0] }] }"#, &sh, &|_| ()).unwrap();
         assert_eq!(img.size, SIZE);
         assert!(img.pixels.iter().any(|p| *p != img.pixels[0]));

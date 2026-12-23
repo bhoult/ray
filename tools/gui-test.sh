@@ -9,6 +9,9 @@
 #                     open that window
 #   MENU=file | edit | view  that menu open
 #   PALETTE=text      the command palette open with that typed
+#   INPUT=frame:what;...  keys (Ctrl+K, ArrowDown), text (=words) and clicks
+#                     (@name, @@name twice) at those frames, and what they led
+#                     to in the log (src/ui/script.rs)
 #   LOOK=n            look n of the Render panel put on (0: the scene's own)
 #   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
 #                     object that can move, as Drop all)
@@ -50,10 +53,12 @@
 # config.json if it has one), MONITOR=WxH the screen (1600x900),
 # TIMEOUT=s how long the viewer may run (90). RAY_BIN=path runs another
 # build of the viewer (to compare two).
+# A scene of - names none, as the desktop's launcher starts it.
 #   tools/gui-test.sh [scene.json] [out.png] [frames]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scene=${1:-saves/showcase.json}
+[ "$scene" = - ] && scene=
 out=${2:-shots/gui.png}
 frames=${3:-40}
 mkdir -p "$(dirname "$out")"
@@ -82,7 +87,7 @@ dbus-run-session -- bash -c '
   shell=$!
   for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$3" ] && break; sleep 0.1; done
   status=0
-  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" "$0" 2>&1 | grep -E "^test|^pass:|panicked|^ray:|error" || status=$?
+  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" ${0:+"$0"} 2>&1 | grep -E "^test|^pass:|panicked|^ray:|error" || status=$?
   kill "$shell" 2>/dev/null || true
   wait "$shell" 2>/dev/null || true
   exit 0

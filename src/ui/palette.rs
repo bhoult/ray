@@ -14,6 +14,11 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// (for the tests' log)
+    pub fn state(&self) -> String {
+        format!("'{}' at {}", self.query, self.at)
+    }
+
     pub fn with(query: &str) -> Palette {
         Palette { query: query.to_string(), at: 0 }
     }
@@ -118,6 +123,7 @@ impl App {
                 for i in range {
                     let e = &found[i];
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                    super::script::mark(ctx, &e.name, rect);
                     // (the pointer lights an entry when it moves, not when the
                     // list moves under it)
                     if resp.hovered() && ui.input(|i| i.pointer.is_moving()) {

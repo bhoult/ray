@@ -843,7 +843,7 @@ impl App {
                         // (a sliver at least, for what cost anything)
                         let w = (bar.width() * (share / max_share) as f32).max(if share >= 0.0005 { 1.5 } else { 0.0 });
                         p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(w, bar.height())), egui::CornerRadius::same(2), style::QUANTITY);
-                        let col = if selected { style::HELD_TEXT } else if share < 0.0005 { grey(0x6c) } else { grey(0xb6) };
+                        let col = if selected { style::HELD_TEXT } else if share < 0.0005 { grey(0x8c) } else { grey(0xb6) };
                         p.text(egui::pos2(rect.right() - 5.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("{:.1}%", share * 100.0), egui::FontId::proportional(11.5), col);
                         hover.push_str(&format!("\n\n{:.1}% of the last frame's CPU time", share * 100.0));
                         if object

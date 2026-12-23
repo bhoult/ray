@@ -6,6 +6,7 @@
 use super::{App, style};
 use crate::settings::Settings;
 use eframe::egui::{self, Color32, CornerRadius, Stroke, StrokeKind, Vec2};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub struct Look {
@@ -73,6 +74,60 @@ impl Look {
     }
 }
 
+/// A look saved into a scene's file: the settings saved, and the scene's own
+/// under them. The file has only the first (a field for the rest would be
+/// one that older builds refuse the file for), so the pair is kept beside
+/// the preferences, and counts for as long as the file has those settings.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Under {
+    saved: Settings,
+    own: Settings,
+}
+
+/// Whether two are the same picture (however it is traced).
+fn same_picture(a: &Settings, b: &Settings) -> bool {
+    LOOKS[0].is_on(a, b)
+}
+
+/// Where the pairs are, by the scenes' whole paths.
+pub fn file() -> PathBuf {
+    super::config::Config::path().with_file_name("looks.json")
+}
+
+type Kept = std::collections::BTreeMap<String, serde_json::Value>;
+
+fn kept(file: &Path) -> Kept {
+    std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn whole(scene: &Path) -> String {
+    std::fs::canonicalize(scene).unwrap_or_else(|_| scene.to_path_buf()).to_string_lossy().into_owned()
+}
+
+pub fn recall(file: &Path, scene: &Path) -> Option<Under> {
+    serde_json::from_value(kept(file).remove(&whole(scene))?).ok()
+}
+
+/// `scene` was saved, with a look or (None) without.
+pub fn remember(file: &Path, scene: &Path, under: Option<Under>) {
+    let mut all = kept(file);
+    let was = all.remove(&whole(scene));
+    if under.is_none() && was.is_none() {
+        return;
+    }
+    all.retain(|path, _| Path::new(path).exists());
+    if let Some(v) = under.and_then(|u| serde_json::to_value(u).ok()) {
+        all.insert(whole(scene), v);
+    }
+    // (written aside and renamed; a failure loses a way back, no scene)
+    let part = file.with_extension("json.part");
+    if let Ok(t) = serde_json::to_string_pretty(&all)
+        && std::fs::write(&part, t + "\n").is_ok()
+    {
+        let _ = std::fs::rename(&part, file);
+    }
+}
+
 const TILE: [usize; 2] = [96, 54];
 
 /// The tiles' pictures: the view in the scene's own look, made small, and in
@@ -109,13 +164,31 @@ fn shrink(img: &egui::ColorImage) -> egui::ColorImage {
 }
 
 impl App {
-    /// The picture's settings as the scene has them (opened or last saved).
-    fn own_settings(&self) -> Settings {
-        crate::initial_settings(&self.scene, None).unwrap_or_default()
+    /// The picture's settings as the scene has them (opened or last saved),
+    /// under the look it was saved in, if it was.
+    pub(super) fn own_settings(&self) -> Settings {
+        let mut s = crate::initial_settings(&self.scene, None).unwrap_or_default();
+        if let Some(u) = &self.desk.under
+            && same_picture(&u.saved, &s)
+        {
+            LOOKS[0].apply(&u.own, &mut s);
+        }
+        s
+    }
+
+    /// What is to be kept of the scene's own settings as it is saved now:
+    /// those under a look, where one is on.
+    pub(super) fn under_look(&self) -> Option<Under> {
+        let own = self.own_settings();
+        (LOOKS.iter().position(|l| l.is_on(&own, &self.settings))? > 0).then_some(Under { saved: self.settings, own })
     }
 
     pub(super) fn set_look(&mut self, i: usize) {
         let own = self.own_settings();
+        // (settings made by hand: the tile "Before" brings them back)
+        if !LOOKS.iter().any(|l| l.is_on(&own, &self.settings)) {
+            self.desk.before = Some(self.settings);
+        }
         LOOKS[i].apply(&own, &mut self.settings);
         self.say(format!("look: {}", LOOKS[i].name.to_lowercase()));
     }
@@ -155,6 +228,7 @@ impl App {
                 let (rect, resp) = ui.allocate_exact_size(size + Vec2::new(0.0, 17.0), egui::Sense::click());
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on == Some(i), l.name));
                 let img = egui::Rect::from_min_size(rect.min, size);
+                super::script::mark(ui.ctx(), l.name, img);
                 let v = ui.visuals();
                 match self.desk.tiles.textures.get(i) {
                     Some(t) => egui::Image::new(t).corner_radius(CornerRadius::same(3)).paint_at(ui, img),
@@ -183,6 +257,16 @@ impl App {
         if let Some(i) = pick {
             self.set_look(i);
         }
+        if let Some(b) = self.desk.before
+            && !same_picture(&b, &self.settings)
+        {
+            let r = ui.button("Back to before the look").on_hover_text("The picture as you had set it by hand, before a look took its place.");
+            super::script::mark(ui.ctx(), "Before", r.rect);
+            if r.clicked() {
+                LOOKS[0].apply(&b, &mut self.settings);
+                self.say("look: as you had it before");
+            }
+        }
     }
 }
 
@@ -205,6 +289,27 @@ mod tests {
             LOOKS[0].apply(&own, &mut s);
             assert_eq!(s, own, "{}", l.name);
         }
+    }
+
+    /// What was under a look comes back with the file, and is gone once the
+    /// file is saved without one.
+    #[test]
+    fn the_scenes_own_is_kept_beside_a_saved_look() {
+        let dir = std::env::temp_dir().join(format!("ray-looks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, scene) = (dir.join("looks.json"), dir.join("a.json"));
+        std::fs::write(&scene, "{}").unwrap();
+        let own = Settings { exposure: 1.7, ..Settings::default() };
+        let mut saved = own;
+        LOOKS[2].apply(&own, &mut saved);
+        remember(&file, &scene, Some(Under { saved, own }));
+        let u = recall(&file, &scene).unwrap();
+        assert!(same_picture(&u.own, &own) && same_picture(&u.saved, &saved) && !same_picture(&u.saved, &own));
+        assert!(LOOKS[2].is_on(&u.own, &u.saved));
+        assert_eq!(recall(&file, &dir.join("b.json")), None);
+        remember(&file, &scene, None);
+        assert_eq!(recall(&file, &scene), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

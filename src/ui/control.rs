@@ -319,6 +319,9 @@ impl App {
             "open" => {
                 let p = a.get("path").and_then(Value::as_str).ok_or("open needs a path")?;
                 self.open(p.into())?;
+                // (a browser open over the last scene: done with, and a Save
+                // as would offer that scene's name for this one)
+                self.file_dialog = None;
                 Ok(self.status())
             }
             "" => Err("no command".into()),
