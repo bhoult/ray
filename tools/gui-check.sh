@@ -3,7 +3,8 @@
 # Shell, preferences in a folder of their own, nothing in the user's home
 # folders) and checked by what it writes and logs:
 #   screenshots of the view, and of the whole window when the preference says
-#   so; a recording; the Open, Preferences and Help windows; the object list's
+#   so; a recording; the Open, Preferences and Help windows, the command
+#   palette, a look; the scene browser's pictures; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
 #   eased step; a saved view gone back to, and the views flown through; orbit;
@@ -60,11 +61,30 @@ f=$(ls "$tmp"/rec/videos/*.mp4 2>/dev/null | head -1)
 if [ -n "$f" ] && [ "$(stat -c %s "$f")" -gt 5000 ] && ! ls "$tmp"/rec/videos/*.log > /dev/null 2>&1; then pass "a recording ($(stat -c %s "$f") bytes)"; else fail "a recording: ${f:-none}"; fi
 
 # windows: Open, Preferences, the help; the tree opened on a part
-for w in "open RAY_TEST_OPEN=1" "prefs RAY_TEST_PREFS=1" "help RAY_TEST_HELP=controls" "tree RAY_TEST_SELECT=6/1" "filter RAY_TEST_FILTER=glass"; do
+for w in "open RAY_TEST_OPEN=1" "prefs RAY_TEST_PREFS=1" "help RAY_TEST_HELP=controls" "tree RAY_TEST_SELECT=6/1" "filter RAY_TEST_FILTER=glass" "palette RAY_TEST_PALETTE=save" "look RAY_TEST_LOOK=5"; do
   set -- $w
   prefs "$tmp/$1"
   if run "window-$1" saves/showcase.json 12 RAY_TEST_CONFIG="$tmp/$1" "$2" && [ -s "$tmp/window-$1.png" ]; then pass "the $1 window"; else fail "the $1 window"; fi
 done
+
+# the Open window draws its scenes' pictures, keeps them in the cache, and
+# writes nothing beside the scenes
+mkdir -p "$tmp/scenes"
+printf '{ "objects": [{ "type": "sphere", "position": [0, 1, 0] }] }\n' > "$tmp/scenes/one.json"
+printf '{ "objects": [{ "type": "box", "position": [0, 1, 0] }] }\n' > "$tmp/scenes/two.json"
+prefs "$tmp/thumbs"
+run thumbs "$tmp/scenes/one.json" 400 RAY_TEST_CONFIG="$tmp/thumbs" RAY_TEST_OPEN=1 RAY_TEST_TIMEOUT=120
+n=$(ls "$tmp"/thumbs/thumbs/*.png 2>/dev/null | wc -l)
+if [ "$n" = 2 ] && [ "$(ls "$tmp/scenes" | wc -l)" = 2 ]; then pass "the Open window draws the scenes' pictures ($n kept)"; else fail "the Open window's pictures: $n kept, $(ls "$tmp/scenes" | wc -l) files beside the scenes"; fi
+
+# a look changes the picture (Noir: no colour in the view), the scene's own is what it was
+noir=$(python3 -c "
+from PIL import Image
+im = Image.open('$tmp/window-look.png').convert('RGB')
+w, h = im.size
+v = im.crop((int(w*.35), int(h*.35), int(w*.65), int(h*.6)))
+print(sum(max(p)-min(p) > 24 for p in v.getdata()) * 100 // (v.width * v.height))")
+if [ "${noir:-99}" -le 3 ]; then pass "the Noir look takes the colour out ($noir% coloured)"; else fail "the Noir look: ${noir:-?}% of the view still coloured"; fi
 
 # game mode in deep water: it floats with three quarters of it under
 printf '{ "camera": { "position": [0, 1.0, 0], "look_at": [0, 1.0, -5] }, "objects": [{ "type": "water", "waves": 0.2 }] }\n' > "$tmp/sea.json"

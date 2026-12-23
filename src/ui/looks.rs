@@ -1,0 +1,228 @@
+//! Looks: one-click grades for the picture, made of the settings under them
+//! (exposure, warmth, saturation, contrast, bloom). Each is a change from
+//! the scene's own values, so a dark scene stays dark, and the first is the
+//! scene's own again. Their tiles show the view itself in each look.
+
+use super::{App, style};
+use crate::settings::Settings;
+use eframe::egui::{self, Color32, CornerRadius, Stroke, StrokeKind, Vec2};
+use std::time::Instant;
+
+pub struct Look {
+    pub name: &'static str,
+    pub tip: &'static str,
+    /// times the scene's own; `warmth` is added to it
+    exposure: f32,
+    warmth: f32,
+    saturation: f32,
+    contrast: f32,
+    bloom: f32,
+}
+
+pub const LOOKS: [Look; 6] = [
+    Look { name: "Scene's own", tip: "The picture as the scene has it: every setting below back to what the scene was opened or last saved with.", exposure: 1.0, warmth: 0.0, saturation: 1.0, contrast: 1.0, bloom: 1.0 },
+    Look { name: "Vivid", tip: "Stronger colours and a little more contrast.", exposure: 1.05, warmth: 0.0, saturation: 1.3, contrast: 1.12, bloom: 1.0 },
+    Look { name: "Golden", tip: "The warmth of late afternoon, with more glow round bright light.", exposure: 1.05, warmth: 0.45, saturation: 1.08, contrast: 1.04, bloom: 1.5 },
+    Look { name: "Cold", tip: "Bluer and quieter, as under an overcast sky.", exposure: 0.98, warmth: -0.45, saturation: 0.85, contrast: 1.08, bloom: 0.8 },
+    Look { name: "Dream", tip: "Soft: less contrast, a lot of glow.", exposure: 1.12, warmth: 0.12, saturation: 0.94, contrast: 0.88, bloom: 3.0 },
+    Look { name: "Noir", tip: "Black and white, hard.", exposure: 1.0, warmth: 0.0, saturation: 0.0, contrast: 1.35, bloom: 0.8 },
+];
+
+impl Look {
+    /// This look over the scene's `own` settings, put into `s`: the picture's
+    /// settings alone, nothing of how it is traced.
+    pub fn apply(&self, own: &Settings, s: &mut Settings) {
+        s.exposure = (own.exposure * self.exposure).clamp(0.05, 16.0);
+        s.warmth = (own.warmth + self.warmth).clamp(-1.0, 1.0);
+        s.saturation = (own.saturation * self.saturation).clamp(0.0, 2.0);
+        s.contrast = (own.contrast * self.contrast).clamp(0.5, 2.0);
+        s.bloom_strength = (own.bloom_strength * self.bloom).clamp(0.0, 8.0);
+        s.bloom_threshold = own.bloom_threshold;
+        s.bloom = own.bloom;
+        s.tonemap = own.tonemap;
+        s.vignette = own.vignette;
+        s.edge_aa = own.edge_aa;
+    }
+
+    /// Whether `s` is this look over `own`.
+    pub fn is_on(&self, own: &Settings, s: &Settings) -> bool {
+        let mut t = *s;
+        self.apply(own, &mut t);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3 * b.abs().max(1.0);
+        near(t.exposure, s.exposure)
+            && near(t.warmth, s.warmth)
+            && near(t.saturation, s.saturation)
+            && near(t.contrast, s.contrast)
+            && near(t.bloom_strength, s.bloom_strength)
+            && near(t.bloom_threshold, s.bloom_threshold)
+            && (t.bloom, t.tonemap, t.vignette, t.edge_aa) == (s.bloom, s.tonemap, s.vignette, s.edge_aa)
+    }
+
+    /// A colour of the picture (as the screen has it) as it would be in this
+    /// look: near enough for a tile (the glow is left out).
+    fn grade(&self, c: Color32) -> Color32 {
+        // (the picture's gamma is a square root; the warmth's stops are the
+        // post pass's)
+        let stops = self.warmth * 0.4;
+        let gain = [self.exposure * stops.exp2(), self.exposure, self.exposure * (-stops).exp2()];
+        let v = [c.r(), c.g(), c.b()];
+        let lin: [f32; 3] = std::array::from_fn(|i| (v[i] as f32 / 255.0 * gain[i].sqrt()).min(1.0));
+        let grey = lin[0] * 0.2126 + lin[1] * 0.7152 + lin[2] * 0.0722;
+        let out = lin.map(|x| (((grey + (x - grey) * self.saturation) - 0.5) * self.contrast + 0.5).clamp(0.0, 1.0));
+        Color32::from_rgb((out[0] * 255.0) as u8, (out[1] * 255.0) as u8, (out[2] * 255.0) as u8)
+    }
+}
+
+const TILE: [usize; 2] = [96, 54];
+
+/// The tiles' pictures: the view in the scene's own look, made small, and in
+/// each look.
+#[derive(Default)]
+pub struct Tiles {
+    textures: Vec<egui::TextureHandle>,
+    /// the image they are of, and when they were made
+    serial: u64,
+    made: Option<Instant>,
+}
+
+/// The picture `img` made small, cropped to the tiles' shape: a few samples a
+/// pixel, enough to know the view by.
+fn shrink(img: &egui::ColorImage) -> egui::ColorImage {
+    let [w, h] = img.size;
+    let [tw, th] = TILE;
+    let k = (w as f32 / tw as f32).min(h as f32 / th as f32);
+    let (x0, y0) = ((w as f32 - tw as f32 * k) * 0.5, (h as f32 - th as f32 * k) * 0.5);
+    let mut out = Vec::with_capacity(tw * th);
+    for y in 0..th {
+        for x in 0..tw {
+            let mut sum = [0u32; 3];
+            for (dx, dy) in [(0.2, 0.3), (0.7, 0.2), (0.3, 0.8), (0.8, 0.7)] {
+                let px = ((x0 + (x as f32 + dx) * k) as usize).min(w - 1);
+                let py = ((y0 + (y as f32 + dy) * k) as usize).min(h - 1);
+                let c = img.pixels[py * w + px];
+                sum = [sum[0] + c.r() as u32, sum[1] + c.g() as u32, sum[2] + c.b() as u32];
+            }
+            out.push(Color32::from_rgb((sum[0] / 4) as u8, (sum[1] / 4) as u8, (sum[2] / 4) as u8));
+        }
+    }
+    egui::ColorImage::new(TILE, out)
+}
+
+impl App {
+    /// The picture's settings as the scene has them (opened or last saved).
+    fn own_settings(&self) -> Settings {
+        crate::initial_settings(&self.scene, None).unwrap_or_default()
+    }
+
+    pub(super) fn set_look(&mut self, i: usize) {
+        let own = self.own_settings();
+        LOOKS[i].apply(&own, &mut self.settings);
+        self.say(format!("look: {}", LOOKS[i].name.to_lowercase()));
+    }
+
+    /// The looks as tiles, three to a row.
+    pub(super) fn look_tiles(&mut self, ui: &mut egui::Ui) {
+        let own = self.own_settings();
+        let on = LOOKS.iter().position(|l| l.is_on(&own, &self.settings));
+        // of the view in the scene's own look (graded, there is no telling
+        // what it was: the tiles keep the last picture that was not), twice a
+        // second at most
+        let due = self.desk.tiles.made.is_none_or(|t| t.elapsed().as_secs_f32() > 0.5) && self.desk.tiles.serial != self.shown_serial;
+        if (on == Some(0) || self.desk.tiles.textures.is_empty())
+            && due
+            && let Some(img) = &self.shown
+            && img.size[0] >= 8
+            && img.size[1] >= 8
+        {
+            let small = shrink(img);
+            let tiles = &mut self.desk.tiles;
+            for (i, l) in LOOKS.iter().enumerate() {
+                let img = if i == 0 { small.clone() } else { egui::ColorImage::new(TILE, small.pixels.iter().map(|&c| l.grade(c)).collect()) };
+                match tiles.textures.get_mut(i) {
+                    Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                    None => tiles.textures.push(ui.ctx().load_texture(format!("look {i}"), img, egui::TextureOptions::LINEAR)),
+                }
+            }
+            tiles.serial = self.shown_serial;
+            tiles.made = Some(Instant::now());
+        }
+        let mut pick = None;
+        let gap = 6.0;
+        let w = ((ui.available_width() - 2.0 * gap - 2.0) / 3.0).clamp(56.0, 150.0).floor();
+        let size = Vec2::new(w, (w * 9.0 / 16.0).round());
+        egui::Grid::new("looks").spacing([gap, 7.0]).min_col_width(0.0).show(ui, |ui| {
+            for (i, l) in LOOKS.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(size + Vec2::new(0.0, 17.0), egui::Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on == Some(i), l.name));
+                let img = egui::Rect::from_min_size(rect.min, size);
+                let v = ui.visuals();
+                match self.desk.tiles.textures.get(i) {
+                    Some(t) => egui::Image::new(t).corner_radius(CornerRadius::same(3)).paint_at(ui, img),
+                    None => {
+                        ui.painter().rect_filled(img, CornerRadius::same(3), v.extreme_bg_color);
+                    }
+                }
+                let line = if on == Some(i) {
+                    Stroke::new(2.0, style::ACCENT)
+                } else if resp.hovered() {
+                    Stroke::new(1.0, Color32::from_gray(170))
+                } else {
+                    Stroke::new(1.0, Color32::from_white_alpha(18))
+                };
+                ui.painter().rect_stroke(img, CornerRadius::same(3), line, StrokeKind::Inside);
+                let col = if on == Some(i) { v.strong_text_color() } else { v.text_color() };
+                ui.painter().text(img.center_bottom() + Vec2::new(0.0, 3.0), egui::Align2::CENTER_TOP, l.name, egui::FontId::proportional(11.5), col);
+                if resp.on_hover_text(l.tip).clicked() {
+                    pick = Some(i);
+                }
+                if i % 3 == 2 {
+                    ui.end_row();
+                }
+            }
+        });
+        if let Some(i) = pick {
+            self.set_look(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first look is the way back from any other, and from sliders moved
+    /// by hand; nothing of how the picture is traced changes.
+    #[test]
+    fn the_scenes_own_is_the_way_back() {
+        let own = Settings { exposure: 2.5, warmth: 0.2, contrast: 1.1, bloom_threshold: 6.0, bounces: 7, ..Settings::default() };
+        for l in &LOOKS[1..] {
+            let mut s = own;
+            l.apply(&own, &mut s);
+            assert!(l.is_on(&own, &s) && !LOOKS[0].is_on(&own, &s), "{}", l.name);
+            assert_eq!(s.trace_key(), own.trace_key(), "{}", l.name);
+            s.bloom_threshold = 1.0;
+            s.vignette = false;
+            LOOKS[0].apply(&own, &mut s);
+            assert_eq!(s, own, "{}", l.name);
+        }
+    }
+
+    #[test]
+    fn grades_do_what_they_say() {
+        let c = Color32::from_rgb(160, 120, 80);
+        let noir = LOOKS[5].grade(c);
+        assert!(noir.r() == noir.g() && noir.g() == noir.b());
+        let golden = LOOKS[2].grade(c);
+        assert!(golden.r() > c.r() && golden.b() < c.b());
+        assert_eq!(LOOKS[0].grade(c), c);
+    }
+
+    #[test]
+    fn a_picture_shrinks_whatever_its_shape() {
+        for size in [[8, 8], [1920, 300], [100, 900]] {
+            let img = egui::ColorImage::new(size, vec![Color32::from_rgb(10, 20, 30); size[0] * size[1]]);
+            let s = shrink(&img);
+            assert_eq!((s.size, s.pixels[0]), (TILE, Color32::from_rgb(10, 20, 30)));
+        }
+    }
+}

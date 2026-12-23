@@ -39,7 +39,7 @@ const HELP: &str = "\
 ray: real-time ray tracing of mesh-free scenes
 
 usage:
-  ray [SCENE.json]                    open the viewer (default: saves/showcase.json)
+  ray [SCENE.json]                    open the viewer (no scene: on a browser of them)
   ray mcp                             an MCP server (stdin / stdout) that drives the
                                       running viewer: see the README (MCP)
   ray SCENE.json --out FILE.png [options]
@@ -105,6 +105,8 @@ fn shader_cache() {
 }
 
 struct Args {
+    /// the scene was named on the command line
+    named: bool,
     scene: PathBuf,
     out: Option<PathBuf>,
     size: (usize, usize),
@@ -131,6 +133,7 @@ fn headless_option(args: impl Iterator<Item = String>) -> Option<String> {
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         scene: PathBuf::from("saves/showcase.json"),
+        named: false,
         out: None,
         size: (1280, 720),
         frames: 1,
@@ -204,7 +207,10 @@ fn parse_args() -> Result<Args, String> {
                 a.drop = Some((n.parse().map_err(|_| "bad --drop")?, h.parse().map_err(|_| "bad --drop height")?));
             }
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
-            s => a.scene = PathBuf::from(s),
+            s => {
+                a.scene = PathBuf::from(s);
+                a.named = true;
+            }
         }
     }
     Ok(a)
@@ -392,7 +398,8 @@ fn run_args() -> Result<(), String> {
         if let Some(option) = headless_option(std::env::args().skip(1)) {
             return Err(format!("{option} is an option of the headless render and needs --out FILE.png with it (without --out, ray opens the viewer: ray SCENE.json)"));
         }
-        return ui::run(args.scene);
+        // (no scene named: the first one, with the browser of them all over it)
+        return ui::run(args.scene, !args.named);
     }
     #[cfg(feature = "profile")]
     let mut heap = prof::heap();

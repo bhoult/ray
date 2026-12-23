@@ -2,6 +2,7 @@
 //! object's tree, lights, environment), the inspector of the selection (every
 //! parameter, with its description on hover) and the material section.
 
+use super::icons::{self, Icon};
 use super::doc::{self, Selection};
 use super::{App, materials, schema, style};
 use crate::scene::json::MaterialDef;
@@ -652,6 +653,12 @@ impl App {
         }
     }
 
+    /// The cycles the objects' shares are of. (A frame the GPU traced alone has
+    /// none of its own, and the costs are an earlier one's: their sum, then.)
+    fn cycles_in_all(&self) -> f64 {
+        self.stats.cycles.max(self.costs.iter().map(|c| c.cycles).sum()).max(1) as f64
+    }
+
     fn outliner(&mut self, ui: &mut egui::Ui) {
         let mut click = None;
         style::title(ui, "Scene", |ui| {
@@ -667,15 +674,21 @@ impl App {
                 .response
                 .on_hover_text("Add a shape in front of the camera (it drops onto whatever is there).");
         });
-        let w = ui.available_width();
-        if style::list_row(ui, self.show_env, "☀ Environment", "sun, sky, fog, gravity", w, false)
+        // (the sun in the eyes' column, the name in line with the objects')
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 4.0, 23.0), egui::Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, self.show_env, "Environment"));
+        style::row_fill(ui, rect, self.show_env, resp.hovered());
+        let sun = egui::Rect::from_center_size(egui::pos2(rect.left() + 11.0, rect.center().y), egui::Vec2::splat(15.0));
+        icons::paint(ui.painter(), sun, Icon::Sun, if self.show_env { style::HELD_TEXT } else { egui::Color32::from_gray(0xa4) });
+        style::row_text(ui, rect.with_min_x(rect.left() + 40.0), "Environment", "sun, sky, fog, gravity", self.show_env, false);
+        if resp
             .on_hover_text("The scene's sun, sky, time of day, light levels, fog, colours and gravity (in a window of their own).")
             .clicked()
         {
             self.show_env = !self.show_env;
         }
         // what each object cost in the last traced frame
-        let total = self.stats.cycles.max(1) as f64;
+        let total = self.cycles_in_all();
         // (of the scene the view shows: with an object shown alone, its own)
         let mut cost = vec![None; self.doc.objects().len()];
         for (i, o) in self.seen().objects.iter().enumerate() {
@@ -735,8 +748,8 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             let count = if filtering { format!("Objects ({found} found)") } else { format!("Objects ({})", self.doc.objects().len()) };
-            ui.label(egui::RichText::new(count).strong())
-                .on_hover_text("Top-level objects, and inside them (▶ opens one) the members of groups, the parts of booleans and the modifiers of a shape, each modifier under what it modifies: click one to edit it, tick to show or hide it (a modifier goes with its shape).");
+            ui.label(egui::RichText::new(count).font(style::strong(13.0)).color(ui.visuals().strong_text_color()))
+                .on_hover_text("Top-level objects, and inside them (the arrow opens one) the members of groups, the parts of booleans and the modifiers of a shape, each modifier under what it modifies: click one to edit it, tick to show or hide it (a modifier goes with its shape).");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
                 style::note(ui, "CPU cost").on_hover_text("Each object's share of the last frame's CPU time (intersections, shadows, AO, normals); a group's members each have their own.");
@@ -747,58 +760,73 @@ impl App {
         if self.doc.objects().len() >= FILTER_FROM || !self.outline_filter.is_empty() {
             ui.horizontal(|ui| {
                 let clear_w = if self.outline_filter.is_empty() { 0.0 } else { 26.0 };
-                let field = egui::TextEdit::singleline(&mut self.outline_filter).hint_text("filter: name, type or material").desired_width(ui.available_width() - clear_w - 8.0);
+                let field = egui::TextEdit::singleline(&mut self.outline_filter).hint_text("Filter by name, type or material").margin(egui::Margin::symmetric(7, 3)).desired_width(ui.available_width() - clear_w - 8.0);
                 let r = ui.add(field).on_hover_text("Show only the objects and parts with this in their name, type or material name, under the objects they belong to. Esc clears it.");
                 if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.outline_filter.clear();
                 }
-                if !self.outline_filter.is_empty() && ui.small_button("✕").on_hover_text("Clear the filter: every object again.").clicked() {
+                if !self.outline_filter.is_empty() && icons::tool(ui, Icon::Close, "Clear", false, 20.0).on_hover_text("Clear the filter: every object again.").clicked() {
                     self.outline_filter.clear();
                 }
             });
         }
-        let (bar_w, pct_w, arrow_w, indent) = (48.0, 42.0, 14.0, 14.0);
-        let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-        let max_h = (ui.ctx().content_rect().height() * 0.38).clamp(150.0, 560.0);
+        let (bar_w, pct_w, eye_w, arrow_w, indent) = (40.0, 44.0, 22.0, 16.0, 14.0);
+        let row_h = 23.0;
+        // (a whole number of rows: the last one was cut through its middle)
+        let shown = ((ui.ctx().content_rect().height() * 0.38).clamp(150.0, 560.0) / row_h).floor();
         // (and scrolled to it, a couple of rows down from the top)
-        let mut list = egui::ScrollArea::vertical().id_salt("outliner").max_height(max_h).auto_shrink([false, true]);
+        let mut list = egui::ScrollArea::vertical().id_salt("outliner").max_height(shown * row_h).auto_shrink([false, true]);
         if reveal
             && let Some(k) = rows.iter().position(|r| self.sel == Selection::Node { top: r.top, sub: r.path.clone() })
         {
-            // (show_rows spaces its rows by row_h and the item spacing again)
-            list = list.vertical_scroll_offset((k as f32 - 2.0).max(0.0) * (row_h + ui.spacing().item_spacing.y));
+            list = list.vertical_scroll_offset((k as f32 - 2.0).max(0.0) * row_h);
         }
-        list.show_rows(ui, row_h, rows.len(), |ui, range| {
-            for r in &rows[range] {
-                ui.horizontal(|ui| {
-                    ui.add_space(indent * r.depth as f32);
-                    // open / close (a node with parts or members)
-                    let h = ui.spacing().interact_size.y;
-                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(arrow_w, h), if r.kids && !filtering { egui::Sense::click() } else { egui::Sense::hover() });
-                    if r.kids && !filtering {
-                        let col = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, if r.open { "▼" } else { "▶" }, egui::FontId::proportional(10.0), col);
-                        if resp.on_hover_text(if r.open { "Close: hide its parts and modifiers" } else { "Open: show its parts and modifiers" }).clicked() {
-                            flip = Some((r.top, r.path.clone(), !r.open));
-                        }
-                    }
-                    // (a shape's tick shows or hides it with its modifiers:
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            list.show_rows(ui, row_h, rows.len(), |ui, range| {
+                for r in &rows[range] {
+                    let here = Selection::Node { top: r.top, sub: r.path.clone() };
+                    let selected = self.sel == here;
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 4.0, row_h), egui::Sense::click());
+                    let id = egui::Id::new(("outline row", r.top, &r.path));
+                    let cell = |x: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, row_h));
+                    let eye = cell(rect.left(), eye_w);
+                    let arrow = cell(eye.right() + indent * r.depth as f32, arrow_w);
+                    let costs = rect.right() - bar_w - pct_w;
+                    style::row_fill(ui, rect.shrink2(egui::vec2(0.0, 0.5)), selected, resp.contains_pointer());
+                    // the eye shows or hides it (a shape's with its modifiers:
                     // they have none of their own)
-                    let mut on = !r.hidden;
                     let object = r.whole.as_ref().is_some_and(Vec::is_empty);
                     let tip = if object { "Show or hide this object (hidden objects are not compiled)." } else { "Show or hide this part (left out when hidden)." };
-                    let why = if r.whole.is_none() { "A modifier shows and hides with the shape it modifies: tick that one." } else { "What an emitter sends out shows and hides with the emitter." };
-                    if ui.add_enabled(r.can_hide, egui::Checkbox::without_text(&mut on)).on_hover_text(tip).on_disabled_hover_text(why).changed()
+                    let why = if r.whole.is_none() { "A modifier shows and hides with the shape it modifies: use that one's eye." } else { "What an emitter sends out shows and hides with the emitter." };
+                    let look = ui.interact(eye, id.with("eye"), if r.can_hide { egui::Sense::click() } else { egui::Sense::hover() });
+                    look.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, r.can_hide, !r.hidden, &r.name));
+                    let grey = |g: u8| egui::Color32::from_gray(g);
+                    if r.can_hide {
+                        let col = if look.hovered() { grey(0xf0) } else if selected { style::HELD_TEXT.gamma_multiply(0.8) } else if r.hidden { grey(0x9a) } else { grey(0x6c) };
+                        icons::paint(ui.painter(), egui::Rect::from_center_size(eye.center(), egui::Vec2::splat(14.0)), if r.hidden { Icon::EyeOff } else { Icon::Eye }, col);
+                    }
+                    if look.on_hover_text(if r.can_hide { tip } else { why }).clicked()
                         && let Some(w) = &r.whole
                     {
                         toggle = Some((r.top, w.clone()));
                     }
-                    let gap = ui.spacing().item_spacing.x;
-                    let name_w = ui.available_width() - bar_w - pct_w - gap * 2.0;
+                    // open / close (a node with parts or members)
+                    if r.kids && !filtering {
+                        let fold = ui.interact(arrow, id.with("fold"), egui::Sense::click());
+                        let k = ctx.animate_bool(id.with("turn"), r.open);
+                        let (s, c) = (std::f32::consts::FRAC_PI_2 * (k - 1.0)).sin_cos();
+                        let at = |x: f32, y: f32| arrow.center() + egui::vec2(x * c - y * s, x * s + y * c);
+                        let col = if fold.hovered() { grey(0xf0) } else if selected { style::HELD_TEXT } else { grey(0x9a) };
+                        ui.painter().add(egui::Shape::line(vec![at(-3.3, -1.7), at(0.0, 1.7), at(3.3, -1.7)], egui::Stroke::new(1.5, col)));
+                        if fold.on_hover_text(if r.open { "Close: hide its parts and modifiers" } else { "Open: show its parts and modifiers" }).clicked() {
+                            flip = Some((r.top, r.path.clone(), !r.open));
+                        }
+                    }
                     let desc = schema::shape(if r.ty.is_empty() { &r.name } else { &r.ty }).map(|s| s.desc).unwrap_or("");
-                    let here = Selection::Node { top: r.top, sub: r.path.clone() };
                     // (a row that is only there for what is under it: dim, as a hidden one)
-                    let resp = style::list_row(ui, self.sel == here, &r.name, &r.ty, name_w, r.hidden || (filtering && !r.found));
+                    let words = egui::Rect::from_min_max(egui::pos2(arrow.right() + 2.0, rect.top()), egui::pos2(costs - 6.0, rect.bottom()));
+                    style::row_text(ui, words, &r.name, &r.ty, selected, r.hidden || (filtering && !r.found));
                     // the cost: an object's (its members' summed), a member's own,
                     // or, for a part of a shape (a modifier too), its share of
                     // the shape's
@@ -807,19 +835,16 @@ impl App {
                         Some(w) => member_cost.get(&(r.top, w.clone())).copied(),
                         None => None,
                     };
-                    let (bar, _) = ui.allocate_exact_size(egui::vec2(bar_w, 8.0), egui::Sense::hover());
                     let mut hover = desc.to_string();
                     if let Some(share) = share {
+                        let bar = egui::Rect::from_center_size(egui::pos2(costs + bar_w * 0.5, rect.center().y), egui::vec2(bar_w, 4.0));
                         let p = ui.painter();
-                        p.rect_filled(bar, egui::CornerRadius::same(2), ui.visuals().faint_bg_color);
-                        p.rect_filled(
-                            egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * (share / max_share) as f32, bar.height())),
-                            egui::CornerRadius::same(2),
-                            style::ACCENT,
-                        );
-                        ui.allocate_ui_with_layout(egui::vec2(pct_w, row_h), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(egui::RichText::new(format!("{:.1}%", share * 100.0)).small());
-                        });
+                        p.rect_filled(bar, egui::CornerRadius::same(2), egui::Color32::from_white_alpha(16));
+                        // (a sliver at least, for what cost anything)
+                        let w = (bar.width() * (share / max_share) as f32).max(if share >= 0.0005 { 1.5 } else { 0.0 });
+                        p.rect_filled(egui::Rect::from_min_size(bar.min, egui::vec2(w, bar.height())), egui::CornerRadius::same(2), style::QUANTITY);
+                        let col = if selected { style::HELD_TEXT } else if share < 0.0005 { grey(0x6c) } else { grey(0xb6) };
+                        p.text(egui::pos2(rect.right() - 5.0, rect.center().y), egui::Align2::RIGHT_CENTER, format!("{:.1}%", share * 100.0), egui::FontId::proportional(11.5), col);
                         hover.push_str(&format!("\n\n{:.1}% of the last frame's CPU time", share * 100.0));
                         if object
                             && let Some((_, evals, est)) = cost.get(r.top).copied().flatten()
@@ -836,8 +861,8 @@ impl App {
                     if resp.on_hover_text(hover.trim_start()).clicked() {
                         click = Some(here);
                     }
-                });
-            }
+                }
+            });
         });
         if let Some((top, path, open)) = flip {
             ctx.data_mut(|d| d.insert_temp(open_id(top, &path), open));
@@ -1009,7 +1034,7 @@ impl App {
         // what it costs (a group: all its members)
         if let Some((first, end)) = self.selected_in(self.seen()) {
             let o = &self.seen().objects[first as usize];
-            let total = self.stats.cycles.max(1) as f64;
+            let total = self.cycles_in_all();
             let (cycles, evals) = (first..end).filter_map(|i| self.costs.get(i as usize)).fold((0, 0), |(c, e), k| (c + k.cycles, e + k.evals));
             let tpu = crate::render::ticks_per_us();
             let mut text = format!(
@@ -1318,7 +1343,7 @@ impl App {
                     if ui.button("Library…").on_hover_text(format!("{} ({})", a.tip, super::actions::keys_text(ui.ctx(), a))).clicked() {
                         self.show_library = true;
                     }
-                    if ui.button("🎲 Random").on_hover_text("Generate a new random procedural material for it.").clicked() {
+                    if ui.button("Random").on_hover_text("Generate a new random procedural material for it.").clicked() {
                         self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                         assign = serde_json::to_value(materials::random(self.rng)).ok();
                     }
@@ -1560,6 +1585,7 @@ impl App {
                 style::row(ui, "", tip, |ui| {
                     ui.horizontal(|ui| {
                         for (name, v) in [("Earth", 9.81), ("Mars", 3.71), ("Moon", 1.62), ("None", 0.0)] {
+                            ui.visuals_mut().selection.bg_fill = style::HELD;
                             if ui.selectable_label((self.scene.gravity - v as f32).abs() < 1e-3, name).clicked() {
                                 set(&mut self.doc, "gravity", Some(json!(v)), true);
                             }

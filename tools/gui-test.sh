@@ -8,6 +8,8 @@
 #   HELP=1 | controls | materials, PREFS=1, OPEN=1, LIBRARY=1, MODIFIERS=1
 #                     open that window
 #   MENU=file | edit | view  that menu open
+#   PALETTE=text      the command palette open with that typed
+#   LOOK=n            look n of the Render panel put on (0: the scene's own)
 #   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
 #                     object that can move, as Drop all)
 #   DRAG=tool,axis,dx,dy[,keys]  a handle drag (keys: 1 Shift, 2 Ctrl, 3 both);  CHARGE=1  a throw charging
@@ -67,6 +69,8 @@ else
   trap 'rm -rf "$XDG_CONFIG_HOME"' EXIT
 fi
 mkdir -p "$XDG_CONFIG_HOME/ray"
+# (the scene browser's pictures too, not in the user's ~/.cache)
+export RAY_THUMBS=${RAY_THUMBS:-$XDG_CONFIG_HOME/thumbs}
 # (a kept folder's own preferences stay, to test one: screenshot_interface...)
 [ -f "$XDG_CONFIG_HOME/ray/config.json" ] || printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/quicksave.json" }\n' "$XDG_CONFIG_HOME" "$XDG_CONFIG_HOME" "$XDG_CONFIG_HOME" > "$XDG_CONFIG_HOME/ray/config.json"
 # a display of its own, so that several tests can run at once; and no

@@ -20,76 +20,11 @@ fn mode_tip(m: Mode) -> &'static str {
 impl App {
     pub(super) fn render_panel(&mut self, ui: &mut egui::Ui) {
         let st = self.stats;
-        style::title(ui, "Render", |_| {});
-        style::note(ui, "How the viewer draws the scene. Saving the scene (Ctrl+S) writes these settings into it, with the camera where it is, so it opens as you left it; F5 keeps them all in a quick save.");
-        style::section(ui, "stats", "Stats", true, |ui| {
-            style::props(ui, "stats", |ui| {
-                let stat = |ui: &mut egui::Ui, k: &str, v: String, tip: &str| {
-                    style::row(ui, k, tip, |ui| ui.label(v).on_hover_text(tip));
-                };
-                stat(ui, "render", format!("{:.1} ms", st.trace_ms + st.post_ms), "Time the last frame took on the render thread: trace plus post-processing.");
-                stat(ui, "trace / post", format!("{:.1} / {:.1} ms", st.trace_ms, st.post_ms), "Tracing the rays, then bloom, anti-aliasing and tone mapping.");
-                stat(ui, "window", format!("{:.1} ms ({:.0} fps)", self.frame_ms, 1000.0 / self.frame_ms.max(0.01)), "Time between redraws of the window. The image updates when the render thread finishes a frame.");
-                stat(ui, "resolution", format!("{} x {}", self.render_size.0, self.render_size.1), "Pixels traced per frame (the view size times the resolution scale).");
-                if self.settings.fast_motion && self.motion_factor() < 0.999 {
-                    let (w, h) = self.motion_size_of(self.render_size);
-                    let tip = "Pixels traced per frame while the view or the scene changes (Render > fast while moving): with a frame rate to hold, as many as fit in a frame's time, found from the frames' own times.";
-                    stat(ui, "while moving", format!("{w} x {h} ({:.0}%)", self.motion_factor() * 100.0), tip);
-                }
-                stat(ui, "samples", format!("{} / {}", st.samples, self.settings.max_samples), "Samples per pixel averaged so far. Accumulation restarts whenever the view or the scene changes.");
-                stat(ui, "camera rays", format!("{:.1} M/s", st.mrays), "Primary rays traced per second (every bounce, shadow and AO ray comes on top).");
-                stat(ui, "search steps / ray", format!("{:.1}", st.steps), "Average search steps per camera ray (sphere tracing, terrain marching, NURBS Newton iterations): how hard the geometry is to find, not what it costs (the cost heat map, H, shows that).");
-                stat(ui, "threads", format!("{}", rayon::current_num_threads()), "CPU threads the renderer uses (Preferences > Performance: 90% of the cores unless changed there).");
-                if st.gpu_share > 0.0 {
-                    stat(
-                        ui,
-                        "GPU / CPU rows",
-                        format!("{:.0}% / {:.0}%", st.gpu_share * 100.0, 100.0 - st.gpu_share * 100.0),
-                        "How the last frame's rows were shared: the split follows each device's measured speed so both finish together.",
-                    );
-                    stat(ui, "GPU / CPU time", format!("{:.1} / {:.1} ms", st.gpu_ms, st.cpu_ms), "How long each device took for its share of the last frame (they run at the same time).");
-                }
-                style::check(
-                    ui,
-                    "cost per object",
-                    "Time every object's work with the CPU's cycle counter, for the cost bars in the scene panel. Measured on the rows the CPU traces (spread over the whole picture); with the device set to GPU alone the bars keep their last values. Slows the CPU's part by roughly 10-15%; turn it off for clean speed measurements.",
-                    &mut self.profile,
-                );
-                style::check(ui, "cost heat map", "Show how many CPU cycles each pixel took instead of the image, with the current lighting mode: bright = expensive (H).", &mut self.heat);
-            });
-            match &self.gpu_state {
-                Some((name, None, _, true, _)) => {
-                    style::note(ui, format!("GPU: {name} (building its shader; the CPU renders meanwhile)"))
-                        .on_hover_text("The first time a shader is built takes the graphics driver several seconds; it keeps it, so the next time is quick. The shader changes when the scene gains a new kind of shape tree, or with a new build of ray.");
-                }
-                Some((name, None, ms, false, _)) => {
-                    style::note(ui, format!("GPU: {name} (shader built in {ms:.0} ms)"))
-                        .on_hover_text("The GPU renderer's shader is rebuilt only when the scene gains a new kind of shape tree; changing numbers never rebuilds it.");
-                }
-                Some((name, Some(e), _, _, _)) => {
-                    ui.colored_label(style::ERROR, format!("GPU ({name}) cannot render this scene: {e}"));
-                }
-                None => {}
-            }
-            let sc = &self.scene.stats;
-            let mut kinds = Vec::new();
-            if sc.analytic > 0 {
-                kinds.push(format!("{} exact", sc.analytic));
-            }
-            if sc.nurbs > 0 {
-                kinds.push(format!("{} NURBS ({} patches)", sc.nurbs, sc.patches));
-            }
-            if sc.sdf > 0 {
-                kinds.push(format!("{} distance programs ({} ops)", sc.sdf, sc.sdf_ops));
-            }
-            if sc.terrains > 0 {
-                kinds.push(format!("{} terrain ({:.1} M samples)", sc.terrains, sc.terrain_samples as f32 / 1e6));
-            }
-            style::note(ui, format!("{} objects: {}", sc.objects, kinds.join(", "))).on_hover_text(
-                "Exact objects (plain spheres, boxes, planes) are intersected with formulas; NURBS surfaces are solved exactly on their bicubic patches; everything else is a compiled distance program that is sphere-traced.",
-            );
+        style::title(ui, "Render", |ui| {
+            let (r, info) = ui.allocate_exact_size(egui::Vec2::splat(16.0), egui::Sense::hover());
+            super::icons::paint(ui.painter(), r, super::icons::Icon::Info, if info.hovered() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() });
+            info.on_hover_text("How the viewer draws the scene. Saving the scene (Ctrl+S) writes these settings into it, with the camera where it is, so it opens as you left it; F5 keeps them all in a quick save.");
         });
-
         // known once the render thread has looked for one
         let no_gpu = self.gpu_state.is_none() && self.stats.samples > 0;
         if no_gpu {
@@ -97,7 +32,7 @@ impl App {
         }
         let display_hz = self.display_hz;
         let s = &mut self.settings;
-        style::section(ui, "render", "Render", true, |ui| {
+        style::section(ui, "render", "Image", true, |ui| {
             style::props(ui, "render", |ui| {
                 style::row(ui, "mode", "How the image is computed (keys 1-7).", |ui| {
                     egui::ComboBox::from_id_salt("mode")
@@ -172,10 +107,29 @@ impl App {
             });
         });
 
+        style::section(ui, "post", "Look", true, |ui| {
+            self.look_tiles(ui);
+            ui.add_space(4.0);
+            let s = &mut self.settings;
+            style::props(ui, "post", |ui| {
+                style::slider(ui, "exposure", "Overall brightness, like a camera's exposure.", &mut s.exposure, 0.05..=16.0, true);
+                style::check(ui, "tone map (ACES)", "Film-like compression of bright light into the screen's range; off clips it.", &mut s.tonemap);
+                style::slider(ui, "saturation", "How strong the colours are: 1 as traced, 0 a grey picture, above 1 more vivid.", &mut s.saturation, 0.0..=2.0, false);
+                style::slider(ui, "contrast", "How far light and dark are apart, about the middle grey: 1 as traced, below 1 flatter, above 1 harder.", &mut s.contrast, 0.5..=2.0, false);
+                style::slider(ui, "warmth", "The picture's colour temperature: above 0 warmer (redder, less blue, as a low sun or a lamp), below 0 cooler. 0 as traced.", &mut s.warmth, -1.0..=1.0, false);
+                style::check(ui, "bloom", "Glow around very bright light (the sun, glints, emissive surfaces).", &mut s.bloom);
+                style::slider_if(ui, s.bloom, "bloom strength", "How strongly bright light glows: 1 as made, 0 none.", &mut s.bloom_strength, 0.0..=8.0, false);
+                style::slider_if(ui, s.bloom, "bloom threshold", "How bright light must be to glow (its brightness before exposure and tone mapping). Lower: more of the picture glows.", &mut s.bloom_threshold, 0.25..=32.0, true);
+                style::check(ui, "edge smoothing", "Smooth jagged edges in a single frame; accumulation takes over once 4 samples are in.", &mut s.edge_aa);
+                style::check(ui, "vignette", "Darken the corners slightly.", &mut s.vignette);
+            });
+        });
+
+        let s = &mut self.settings;
         let mut to_env = false;
         style::section(ui, "lighting", "Lighting", true, |ui| {
             to_env = ui
-                .button("☀ Environment…")
+                .button("Environment…")
                 .on_hover_text("They belong to the scene: Environment, at the top of the scene panel, edits them.")
                 .clicked();
             style::props(ui, "lighting", |ui| {
@@ -212,21 +166,6 @@ impl App {
                 style::slider(ui, "max march steps", "The most sphere-tracing iterations per object per ray. Too few leaves holes in fractals; more only costs where rays graze surfaces.", &mut s.max_steps, 8..=1024, true);
                 style::slider(ui, "hit threshold (px)", "How close (in pixels of screen size) a ray must get to count as a hit. Larger is faster and blurs fractal detail; smaller is sharper and slower.", &mut s.detail, 0.1..=16.0, true);
                 style::slider(ui, "max distance (m)", "Rays stop after this many metres (sky beyond).", &mut s.max_dist, 10.0..=20000.0, true);
-            });
-        });
-
-        style::section(ui, "post", "Post", false, |ui| {
-            style::props(ui, "post", |ui| {
-                style::slider(ui, "exposure", "Overall brightness, like a camera's exposure.", &mut s.exposure, 0.05..=16.0, true);
-                style::check(ui, "tone map (ACES)", "Film-like compression of bright light into the screen's range; off clips it.", &mut s.tonemap);
-                style::slider(ui, "saturation", "How strong the colours are: 1 as traced, 0 a grey picture, above 1 more vivid.", &mut s.saturation, 0.0..=2.0, false);
-                style::slider(ui, "contrast", "How far light and dark are apart, about the middle grey: 1 as traced, below 1 flatter, above 1 harder.", &mut s.contrast, 0.5..=2.0, false);
-                style::slider(ui, "warmth", "The picture's colour temperature: above 0 warmer (redder, less blue, as a low sun or a lamp), below 0 cooler. 0 as traced.", &mut s.warmth, -1.0..=1.0, false);
-                style::check(ui, "bloom", "Glow around very bright light (the sun, glints, emissive surfaces).", &mut s.bloom);
-                style::slider_if(ui, s.bloom, "bloom strength", "How strongly bright light glows: 1 as made, 0 none.", &mut s.bloom_strength, 0.0..=8.0, false);
-                style::slider_if(ui, s.bloom, "bloom threshold", "How bright light must be to glow (its brightness before exposure and tone mapping). Lower: more of the picture glows.", &mut s.bloom_threshold, 0.25..=32.0, true);
-                style::check(ui, "edge smoothing", "Smooth jagged edges in a single frame; accumulation takes over once 4 samples are in.", &mut s.edge_aa);
-                style::check(ui, "vignette", "Darken the corners slightly.", &mut s.vignette);
             });
         });
 
@@ -285,9 +224,82 @@ impl App {
             });
         });
 
+        self.stats_section(ui);
         if to_env {
             self.show_env = true;
         }
+    }
+
+    /// What the last frame took and was made of.
+    fn stats_section(&mut self, ui: &mut egui::Ui) {
+        let st = self.stats;
+        style::section(ui, "stats", "Stats", true, |ui| {
+            style::props(ui, "stats", |ui| {
+                let stat = |ui: &mut egui::Ui, k: &str, v: String, tip: &str| {
+                    style::row(ui, k, tip, |ui| ui.label(v).on_hover_text(tip));
+                };
+                stat(ui, "render", format!("{:.1} ms", st.trace_ms + st.post_ms), "Time the last frame took on the render thread: trace plus post-processing.");
+                stat(ui, "trace / post", format!("{:.1} / {:.1} ms", st.trace_ms, st.post_ms), "Tracing the rays, then bloom, anti-aliasing and tone mapping.");
+                stat(ui, "window", format!("{:.1} ms ({:.0} fps)", self.frame_ms, 1000.0 / self.frame_ms.max(0.01)), "Time between redraws of the window. The image updates when the render thread finishes a frame.");
+                stat(ui, "resolution", format!("{} x {}", self.render_size.0, self.render_size.1), "Pixels traced per frame (the view size times the resolution scale).");
+                if self.settings.fast_motion && self.motion_factor() < 0.999 {
+                    let (w, h) = self.motion_size_of(self.render_size);
+                    let tip = "Pixels traced per frame while the view or the scene changes (Render > fast while moving): with a frame rate to hold, as many as fit in a frame's time, found from the frames' own times.";
+                    stat(ui, "while moving", format!("{w} x {h} ({:.0}%)", self.motion_factor() * 100.0), tip);
+                }
+                stat(ui, "samples", format!("{} / {}", st.samples, self.settings.max_samples), "Samples per pixel averaged so far. Accumulation restarts whenever the view or the scene changes.");
+                stat(ui, "camera rays", format!("{:.1} M/s", st.mrays), "Primary rays traced per second (every bounce, shadow and AO ray comes on top).");
+                stat(ui, "search steps / ray", format!("{:.1}", st.steps), "Average search steps per camera ray (sphere tracing, terrain marching, NURBS Newton iterations): how hard the geometry is to find, not what it costs (the cost heat map, H, shows that).");
+                stat(ui, "threads", format!("{}", rayon::current_num_threads()), "CPU threads the renderer uses (Preferences > Performance: 90% of the cores unless changed there).");
+                if st.gpu_share > 0.0 {
+                    stat(
+                        ui,
+                        "GPU / CPU rows",
+                        format!("{:.0}% / {:.0}%", st.gpu_share * 100.0, 100.0 - st.gpu_share * 100.0),
+                        "How the last frame's rows were shared: the split follows each device's measured speed so both finish together.",
+                    );
+                    stat(ui, "GPU / CPU time", format!("{:.1} / {:.1} ms", st.gpu_ms, st.cpu_ms), "How long each device took for its share of the last frame (they run at the same time).");
+                }
+                style::check(
+                    ui,
+                    "cost per object",
+                    "Time every object's work with the CPU's cycle counter, for the cost bars in the scene panel. Measured on the rows the CPU traces (spread over the whole picture); with the device set to GPU alone the bars keep their last values. Slows the CPU's part by roughly 10-15%; turn it off for clean speed measurements.",
+                    &mut self.profile,
+                );
+                style::check(ui, "cost heat map", "Show how many CPU cycles each pixel took instead of the image, with the current lighting mode: bright = expensive (H).", &mut self.heat);
+            });
+            match &self.gpu_state {
+                Some((name, None, _, true, _)) => {
+                    style::note(ui, format!("GPU: {name} (building its shader; the CPU renders meanwhile)"))
+                        .on_hover_text("The first time a shader is built takes the graphics driver several seconds; it keeps it, so the next time is quick. The shader changes when the scene gains a new kind of shape tree, or with a new build of ray.");
+                }
+                Some((name, None, ms, false, _)) => {
+                    style::note(ui, format!("GPU: {name} (shader built in {ms:.0} ms)"))
+                        .on_hover_text("The GPU renderer's shader is rebuilt only when the scene gains a new kind of shape tree; changing numbers never rebuilds it.");
+                }
+                Some((name, Some(e), _, _, _)) => {
+                    ui.colored_label(style::ERROR, format!("GPU ({name}) cannot render this scene: {e}"));
+                }
+                None => {}
+            }
+            let sc = &self.scene.stats;
+            let mut kinds = Vec::new();
+            if sc.analytic > 0 {
+                kinds.push(format!("{} exact", sc.analytic));
+            }
+            if sc.nurbs > 0 {
+                kinds.push(format!("{} NURBS ({} patches)", sc.nurbs, sc.patches));
+            }
+            if sc.sdf > 0 {
+                kinds.push(format!("{} distance programs ({} ops)", sc.sdf, sc.sdf_ops));
+            }
+            if sc.terrains > 0 {
+                kinds.push(format!("{} terrain ({:.1} M samples)", sc.terrains, sc.terrain_samples as f32 / 1e6));
+            }
+            style::note(ui, format!("{} objects: {}", sc.objects, kinds.join(", "))).on_hover_text(
+                "Exact objects (plain spheres, boxes, planes) are intersected with formulas; NURBS surfaces are solved exactly on their bicubic patches; everything else is a compiled distance program that is sphere-traced.",
+            );
+        });
     }
 
     /// The heat map's scale: the ramp with its cycle counts.
