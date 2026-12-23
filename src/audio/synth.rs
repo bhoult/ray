@@ -19,6 +19,10 @@ const PARTIALS: usize = 7;
 const BLOCK: usize = 32;
 /// A voice quieter than this has ended.
 const SILENCE: f32 = 2e-5;
+/// A voice whose place is taken fades out over this long (seconds), beside
+/// the others, as many at once as this.
+const GIVE_WAY: f32 = 0.005;
+const GIVING_WAY: usize = 16;
 /// Things sliding or rolling heard at once.
 pub const RUBS: usize = 4;
 /// Fires heard at once.
@@ -192,6 +196,9 @@ struct Voice {
     sweep: f32,
     left: f32,
     right: f32,
+    /// giving way: what is left of it, 0..1, and what that loses a sample
+    fade: f32,
+    fade_by: f32,
 }
 
 const QUIET: Voice = Voice {
@@ -210,13 +217,15 @@ const QUIET: Voice = Voice {
     sweep: 1.0,
     left: 0.0,
     right: 0.0,
+    fade: 1.0,
+    fade_by: 0.0,
 };
 
 impl Voice {
     /// How loud it is now, about.
     fn level(&self) -> f32 {
         let ring: f32 = self.partials[..self.n].iter().map(|p| p.c.abs().max(p.s.abs())).sum();
-        (ring + self.noise.abs() * 0.5) * self.left.max(self.right)
+        (ring + self.noise.abs() * 0.5) * self.left.max(self.right) * self.fade
     }
 
     fn place(mut self, p: Place, rate: f32, delay: f32) -> Voice {
@@ -304,6 +313,8 @@ const UNTOLD: f64 = 0.5;
 pub struct Synth {
     rate: f32,
     voices: [Voice; VOICES],
+    /// voices whose place was taken, fading
+    leaving: [Voice; GIVING_WAY],
     rng: Rng,
     /// what the beds are to be, and what they are
     want: Beds,
@@ -327,7 +338,8 @@ pub struct Synth {
     /// slow wanderings: the gusts
     gust: [f32; 3],
     gust_to: [f32; 3],
-    charge_phase: [f32; 2],
+    /// the hum's two tones', and its shiver's
+    charge_phase: [f32; 3],
     crickets: [Cricket; 4],
     room: Room,
     /// the ears' filter (under water)
@@ -344,6 +356,7 @@ impl Synth {
         Synth {
             rate,
             voices: [QUIET; VOICES],
+            leaving: [QUIET; GIVING_WAY],
             rng: Rng(0x9E37_79B9),
             want: Beds::default(),
             told: 0.0,
@@ -364,7 +377,7 @@ impl Synth {
             rocket_filter: [Filter::default(); 2],
             gust: [0.5; 3],
             gust_to: [0.5; 3],
-            charge_phase: [0.0; 2],
+            charge_phase: [0.0; 3],
             crickets: [cricket(4150.0, 0.62, 0.2), cricket(4620.0, 0.81, 0.75), cricket(3780.0, 1.13, 0.5), cricket(5050.0, 1.47, 0.95)],
             room: Room::new(rate),
             ear: [0.0; 4],
@@ -398,7 +411,14 @@ impl Synth {
             (least < v.level()).then_some(i)
         });
         if let Some(i) = free {
-            self.voices[i] = v;
+            let old = std::mem::replace(&mut self.voices[i], v);
+            // (cut off in the middle of a swing, it clicked)
+            if old.on && old.wait == 0 {
+                let least = |l: &Voice| if l.on { l.level() } else { -1.0 };
+                if let Some(l) = self.leaving.iter_mut().min_by(|a, b| least(a).total_cmp(&least(b))) {
+                    *l = Voice { fade_by: 1.0 / (GIVE_WAY * self.rate), ..old };
+                }
+            }
         }
     }
 
@@ -556,7 +576,7 @@ impl Synth {
         let mut mix = [[0.0f32; 2]; BLOCK];
         let mix = &mut mix[..n];
 
-        for v in self.voices.iter_mut().filter(|v| v.on) {
+        for v in self.voices.iter_mut().chain(&mut self.leaving).filter(|v| v.on) {
             if v.wait as usize >= n {
                 v.wait -= n as u32;
                 continue;
@@ -575,6 +595,8 @@ impl Synth {
                     }
                     x += v.filter.run(self.rng.white()).1 * v.noise * v.rise * 1.6;
                 }
+                x *= v.fade;
+                v.fade = (v.fade - v.fade_by).max(0.0);
                 m[0] += x * v.left;
                 m[1] += x * v.right;
             }
@@ -695,7 +717,11 @@ impl Synth {
             // a hum rising a fifth and a bit over an octave, with its fifth
             let hz = 85.0 * (1.0 + 2.2 * charge);
             let g = 0.10 * charge.sqrt();
-            let shiver = 1.0 - 0.35 * charge * (0.5 + 0.5 * (self.t as f32 * TAU * (6.0 + 9.0 * charge)).sin());
+            // (its phase is added up: worked out from the time, the rate
+            // changing with the charge, it shivered faster the longer the
+            // program had run)
+            self.charge_phase[2] = (self.charge_phase[2] + (6.0 + 9.0 * charge) * dt) % 1.0;
+            let shiver = 1.0 - 0.35 * charge * (0.5 + 0.5 * (self.charge_phase[2] * TAU).sin());
             for m in mix.iter_mut() {
                 self.charge_phase[0] = (self.charge_phase[0] + hz / rate) % 1.0;
                 self.charge_phase[1] = (self.charge_phase[1] + hz * 1.503 / rate) % 1.0;
@@ -899,5 +925,52 @@ mod tests {
             brightness(&run(&mut s, 3.0))
         };
         assert!(sea(true) < 0.6 * sea(false), "{} {}", sea(true), sea(false));
+    }
+
+    /// A gun charged sounds the same an hour into the program as at its
+    /// start.
+    #[test]
+    fn a_charge_sounds_the_same_later() {
+        let hum = |t: f64| {
+            let mut s = loud();
+            s.t = t;
+            let mut out = Vec::new();
+            for k in 0..100 {
+                s.command(Cmd::Beds(Beds { volume: 1.0, charge: k as f32 / 100.0, ..Default::default() }));
+                out.extend(run(&mut s, 0.01));
+            }
+            out
+        };
+        assert_eq!(hum(0.0), hum(3600.0));
+    }
+
+    /// A voice that gives way to a louder one falls over a few
+    /// milliseconds: no jump, and then it is gone.
+    #[test]
+    fn a_voice_gives_way_without_a_click() {
+        // (low tones: from one sample to the next they hardly move)
+        let tone = |amp: f32| {
+            let mut v = QUIET;
+            v.mode(100.0, amp, 20.0, RATE as f32);
+            v.place(Place { gain: 1.0, pan: 0.0 }, RATE as f32, 0.0)
+        };
+        let mut s = loud();
+        run(&mut s, 0.3);
+        for _ in 0..VOICES {
+            s.add(tone(0.01));
+        }
+        // to where they are all at the top of their swing
+        let before = run(&mut s, 0.0025);
+        let last = before[before.len() - 2];
+        assert!(last.abs() > 0.2, "{last}");
+        for _ in 0..12 {
+            s.add(tone(0.02));
+        }
+        assert_eq!(s.sounding(), VOICES);
+        let after = run(&mut s, 0.02);
+        let left: Vec<f32> = std::iter::once(last).chain(after.iter().step_by(2).copied()).collect();
+        let jump = left.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.03, "{jump}");
+        assert!(s.leaving.iter().all(|v| !v.on));
     }
 }

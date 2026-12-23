@@ -27,6 +27,9 @@ const ECHO: f64 = 0.3;
 /// Blows heard a frame, and a second, at most (the loudest of them).
 const BLOWS_A_FRAME: usize = 8;
 const BLOWS_A_SECOND: f32 = 45.0;
+/// The same of splashes (each is a slap, spray and a handful of bubbles).
+const SPLASHES_A_FRAME: usize = 4;
+const SPLASHES_A_SECOND: f32 = 12.0;
 
 /// The ears: where they are, which way is right, and how near is near (1
 /// for a person; a small walker's world is as much smaller).
@@ -97,6 +100,8 @@ pub struct Score {
     last: HashMap<(usize, Other), (f64, f32)>,
     /// blows heard of late (forgotten at BLOWS_A_SECOND)
     lately: f32,
+    /// and splashes, at theirs
+    wet_lately: f32,
 }
 
 impl Score {
@@ -104,6 +109,7 @@ impl Score {
     /// `dt`, and what slides and rolls.
     pub fn physics(&mut self, scene: &Scene, heard: &Heard, now: f64, dt: f32, ears: &Ears, out: &mut Vec<Cmd>) -> [Rub; RUBS] {
         self.lately = (self.lately - dt * BLOWS_A_SECOND).max(0.0);
+        self.wet_lately = (self.wet_lately - dt * SPLASHES_A_SECOND).max(0.0);
         if self.last.len() > 512 {
             self.last.retain(|_, (t, _)| (now - *t).abs() < 1.0);
         }
@@ -154,7 +160,11 @@ impl Score {
         }
         let mut splashes: Vec<_> = heard.splashes.iter().map(|s| (s, ears.place(s.at))).filter(|(s, _)| s.enters || s.v > 0.8).collect();
         splashes.sort_by(|a, b| (b.0.v * b.0.size * b.1.gain).total_cmp(&(a.0.v * a.0.size * a.1.gain)));
-        for (s, place) in splashes.into_iter().take(4) {
+        for (s, place) in splashes.into_iter().take(SPLASHES_A_FRAME) {
+            if self.wet_lately > (2 * SPLASHES_A_FRAME - 1) as f32 {
+                break;
+            }
+            self.wet_lately += 1.0;
             // (what is in the water already only stirs it)
             let k = if s.enters { 1.0 } else { 0.3 };
             out.push(Cmd::Play(Sound::Splash { size: s.size, speed: s.v }, Place { gain: place.gain * k, ..place }, s.t));
@@ -202,8 +212,19 @@ impl Track {
         self.wav.write(&self.buf)
     }
 
+    /// (A file that cannot be made whole is removed.)
     pub fn finish(self) -> std::io::Result<PathBuf> {
-        self.wav.finish()
+        let path = self.wav.path.clone();
+        self.wav.finish().inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
+    }
+
+    /// Given up: its file goes.
+    fn give_up(self) {
+        let path = self.wav.path.clone();
+        drop(self);
+        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -211,11 +232,24 @@ impl Track {
 #[derive(Clone, Copy, Default)]
 struct Walk {
     grounded: bool,
+    wet: bool,
     down: f64,
     feet: [f64; 3],
     /// metres (a person's) since the last step, seconds since the last stroke
     since_step: f64,
     since_stroke: f64,
+}
+
+/// Whether a walker that was `was` a frame ago, now `grounded` or `wet`, has
+/// just fallen into the water.
+fn plunges(was: &Walk, grounded: bool, wet: bool) -> bool {
+    wet && !was.wet && !grounded && !was.grounded && was.down > 3.0
+}
+
+/// How far the gravity gun is charged, held since `gun`: only in game mode,
+/// whatever was held when that ended.
+fn gun_charge(playing: bool, gun: Option<f64>, now: f64) -> f32 {
+    gun.filter(|_| playing).map_or(0.0, |t0| ((now - t0) as f32 / super::physics::GUN_CHARGE).clamp(0.02, 1.0))
 }
 
 /// The directions the place is felt out in: is it open to the sky, or a room?
@@ -270,6 +304,11 @@ impl State {
     /// A soundtrack for the video at `video` begins (its file beside it).
     pub fn start_track(&mut self, video: &Path, fps: u32) {
         self.track = Track::new(&video.with_extension("wav"), fps).map_err(|e| eprintln!("ray: the video will have no sound: {e}")).ok();
+    }
+
+    /// The window closes: nothing more is heard, whatever is still to finish.
+    pub fn close(&mut self) {
+        self.player = None;
     }
 
     /// The soundtrack's file, if there is one.
@@ -329,8 +368,9 @@ impl App {
             return;
         }
         self.world.heard.get_or_insert_default();
-        if steady && !frame {
-            // (the scene stands still while a frame is drawn: quiet)
+        if steady && (!frame || self.sound.track.is_none()) {
+            // (the scene stands still while a frame is drawn, and moves a
+            // step now and then: aloud it is chopped to pieces)
             if let Some(p) = &mut self.sound.player {
                 p.play(Cmd::Beds(Beds::default()));
             }
@@ -352,7 +392,9 @@ impl App {
             out.push(Cmd::Beds(beds));
             if let Err(e) = track.frame(&out) {
                 eprintln!("ray: the video's sound ends here: {e}");
-                let _ = self.sound.end_track();
+                if let Some(t) = self.sound.track.take() {
+                    t.give_up();
+                }
             }
             return;
         }
@@ -445,9 +487,7 @@ impl App {
             }
         }
         self.sound.gun = self.gun;
-        if let Some(t0) = self.gun {
-            beds.charge = ((now - t0) as f32 / super::physics::GUN_CHARGE).clamp(0.02, 1.0);
-        }
+        beds.charge = beds.charge.max(gun_charge(self.game.is_some(), self.gun, now));
         let Some(g) = &self.game else {
             self.sound.walk = None;
             return;
@@ -458,9 +498,9 @@ impl App {
         // (its velocity is in its own frame, where up is y)
         let across = g.vel[0].hypot(g.vel[2]) / tall;
         let speed = (across * across + (g.vel[1] / tall).powi(2)).sqrt();
-        let was = self.sound.walk.unwrap_or(Walk { grounded: g.grounded, feet: g.feet, ..Default::default() });
-        let mut walk = Walk { grounded: g.grounded, down: -g.vel[1] / tall, feet: g.feet, ..was };
+        let was = self.sound.walk.unwrap_or(Walk { grounded: g.grounded, wet: g.wet > 0.02, feet: g.feet, ..Default::default() });
         let wet = g.wet > 0.02;
+        let mut walk = Walk { grounded: g.grounded, wet, down: -g.vel[1] / tall, feet: g.feet, ..was };
         let mut step = None;
         if g.grounded {
             // (what it has walked, not what it tries to: into a wall, nothing)
@@ -481,10 +521,9 @@ impl App {
                 out.push(Cmd::Play(Sound::Stroke { force: (0.35 + 0.2 * speed as f32).min(1.0) }, HERE, 0.0));
             }
         }
-        if !was.grounded && !g.grounded && wet && was.since_stroke == 0.0 && was.down > 3.0 {
-            // (fallen in)
+        if plunges(&was, g.grounded, wet) {
             out.push(Cmd::Play(Sound::Splash { size: 0.6 * tall.clamp(0.3, 4.0) as f32, speed: was.down as f32 }, HERE, 0.0));
-            walk.since_stroke = 0.01;
+            walk.since_stroke = 0.0;
         }
         if let Some(force) = step {
             walk.since_step = 0.0;
@@ -586,6 +625,33 @@ mod tests {
             out.len()
         };
         assert_eq!((n(splash(4.0, true)), n(splash(0.3, true)), n(splash(0.3, false))), (1, 1, 0));
+        // (a heap of things thrown in: only so many a second)
+        let (mut score, mut out) = (Score::default(), Vec::new());
+        for f in 0..60 {
+            let h = Heard { splashes: vec![Splash { at: Vec3::ZERO, v: 4.0, size: 0.5, enters: true, t: 0.0 }; 9], ..Default::default() };
+            score.physics(&s, &h, f as f64 / 60.0, 1.0 / 60.0, &EARS, &mut out);
+        }
+        assert!(out.len() <= SPLASHES_A_SECOND as usize + 2 * SPLASHES_A_FRAME, "{}", out.len());
+    }
+
+    /// Falling in is heard every time, not only before the first stroke.
+    #[test]
+    fn every_plunge_is_heard() {
+        let air = Walk { down: 6.0, ..Default::default() };
+        assert!(plunges(&air, false, true));
+        // swimming, sinking fast: in already
+        assert!(!plunges(&Walk { wet: true, since_stroke: 0.4, ..air }, false, true));
+        // out again, and in, a stroke half done
+        assert!(plunges(&Walk { since_stroke: 0.4, ..air }, false, true));
+        assert!(!plunges(&Walk { down: 0.5, ..air }, false, true) && !plunges(&air, true, true) && !plunges(&air, false, false));
+    }
+
+    /// The gun hums while it is charged, and not once game mode is left
+    /// with the button down.
+    #[test]
+    fn the_gun_is_quiet_outside_game_mode() {
+        assert!(gun_charge(true, Some(1.0), 1.75) > 0.3 && gun_charge(true, Some(1.0), 60.0) == 1.0);
+        assert_eq!((gun_charge(true, None, 9.0), gun_charge(false, Some(1.0), 9.0)), (0.0, 0.0));
     }
 
     /// A soundtrack is as long as its video, whatever the frame rate.

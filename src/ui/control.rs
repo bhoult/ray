@@ -93,7 +93,7 @@ impl App {
         let over = |app: &App, what: Wait| match what {
             Wait::Glide => app.glides.is_empty(),
             // (ended, and the encoder done with the file)
-            Wait::Recording => app.recorder.is_none() && app.record_done.is_none(),
+            Wait::Recording => app.recorder.is_none() && app.record_done.is_empty(),
             Wait::Seconds => false,
         };
         let now = Instant::now();

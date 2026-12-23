@@ -22,11 +22,11 @@
 use eframe::egui;
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What a window screenshot for the recording is asked with (egui hands it
 /// back with the image), so it is told from other screenshots.
@@ -49,7 +49,74 @@ pub struct Recorder {
     tx: Option<SyncSender<Frame>>,
     /// the soundtrack to go with it, if there is to be one
     wav: Arc<OnceLock<PathBuf>>,
+    /// ffmpeg, as it runs (None: between its runs)
+    child: Running,
     writer: Option<JoinHandle<Result<String, String>>>,
+}
+
+type Running = Arc<Mutex<Option<Child>>>;
+
+/// Waits for the program in `running`, which another thread can end
+/// meanwhile (`Finishing::finish`).
+fn wait(running: &Running) -> Result<ExitStatus, String> {
+    loop {
+        if let Some(c) = running.lock().map_err(|e| e.to_string())?.as_mut()
+            && let Some(status) = c.try_wait().map_err(|e| e.to_string())?
+        {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A video being finished in the background.
+pub struct Finishing {
+    path: PathBuf,
+    wav: Arc<OnceLock<PathBuf>>,
+    child: Running,
+    writer: JoinHandle<Result<String, String>>,
+}
+
+impl Finishing {
+    pub fn is_finished(&self) -> bool {
+        self.writer.is_finished()
+    }
+
+    /// How it went: the video's path, or what went wrong.
+    pub fn join(self) -> Result<String, String> {
+        let done = self.writer.join().unwrap_or_else(|_| Err("the recorder failed".into()));
+        // (a soundtrack that came after ffmpeg had failed: nobody saw it)
+        if let Some(wav) = self.wav.get() {
+            let _ = std::fs::remove_file(wav);
+        }
+        done
+    }
+
+    /// Finishes it by `end`, or stops ffmpeg where it is: a picture that is
+    /// whole already stays, without its sound.
+    pub fn finish(self, end: Instant) {
+        let until = |end: Instant| {
+            while !self.is_finished() && Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until(end);
+        if !self.is_finished() {
+            eprintln!("ray: {} was not finished in time", self.path.display());
+            // (its sound's turn may come once the picture's is over)
+            for _ in 0..2 {
+                if let Ok(mut c) = self.child.lock()
+                    && let Some(c) = c.as_mut()
+                {
+                    let _ = c.kill();
+                }
+                until(Instant::now() + Duration::from_millis(500));
+            }
+        }
+        if self.is_finished() {
+            let _ = self.join();
+        }
+    }
 }
 
 impl Recorder {
@@ -119,6 +186,8 @@ impl Recorder {
         let mut stdin = child.stdin.take().ok_or("ffmpeg: no input pipe")?;
         // a few frames may wait; more are dropped (the clock keeps the time)
         let (tx, rx) = sync_channel::<Frame>(3);
+        let running: Running = Arc::new(Mutex::new(Some(child)));
+        let child = running.clone();
         let out = path.clone();
         let wav = Arc::new(OnceLock::<PathBuf>::new());
         let sound = wav.clone();
@@ -135,12 +204,12 @@ impl Recorder {
                     wrote = true;
                 }
                 drop(stdin);
-                let status = child.wait().map_err(|e| e.to_string())?;
+                let status = wait(&running)?;
                 let said = std::fs::read_to_string(&log).unwrap_or_default();
                 if let Some(wav) = sound.get() {
                     if status.success()
                         && wrote
-                        && let Err(e) = add_sound(&out, wav)
+                        && let Err(e) = add_sound(&out, wav, &running)
                     {
                         eprintln!("ray: {} has no sound: {e}", out.display());
                     }
@@ -155,7 +224,7 @@ impl Recorder {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Recorder { path, started: Instant::now(), mic, steady, tx: Some(tx), wav, writer: Some(writer) })
+        Ok(Recorder { path, started: Instant::now(), mic, steady, tx: Some(tx), wav, child, writer: Some(writer) })
     }
 
     /// Hands a frame of the window over, with the pointer at `pointer`
@@ -188,15 +257,15 @@ impl Recorder {
 
     /// Ends the recording; the file is finished in the background, and the
     /// handle says how it went (its path, or what went wrong).
-    pub fn stop(mut self) -> Option<JoinHandle<Result<String, String>>> {
+    pub fn stop(mut self) -> Option<Finishing> {
         drop(self.tx.take());
-        self.writer.take()
+        self.writer.take().map(|writer| Finishing { path: self.path, wav: self.wav, child: self.child, writer })
     }
 }
 
 /// Puts the sound in `wav` to the video, as long as the picture (into a file
 /// beside it, then over it: whatever goes wrong, the video stays).
-fn add_sound(video: &std::path::Path, wav: &std::path::Path) -> Result<(), String> {
+fn add_sound(video: &std::path::Path, wav: &std::path::Path, running: &Running) -> Result<(), String> {
     let part = video.with_extension("part");
     let done = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
@@ -206,9 +275,14 @@ fn add_sound(video: &std::path::Path, wav: &std::path::Path) -> Result<(), Strin
         .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest", "-movflags", "+faststart", "-f", "mp4"])
         .arg(&part)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .spawn()
         .map_err(|e| e.to_string())
-        .and_then(|o| if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) })
+        .and_then(|c| {
+            *running.lock().map_err(|e| e.to_string())? = Some(c);
+            let status = wait(running)?;
+            if status.success() { Ok(()) } else { Err(format!("ffmpeg: {status}")) }
+        })
         .and_then(|_| std::fs::rename(&part, video).map_err(|e| e.to_string()));
     if done.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -462,7 +536,7 @@ mod tests {
             }
             assert!(!r.failed(), "{w} x {h}: the encoder stopped by itself");
             let path = r.path.clone();
-            let done = r.stop().unwrap().join().unwrap();
+            let done = r.stop().unwrap().join();
             assert_eq!(done.as_deref(), Ok(path.display().to_string().as_str()), "{w} x {h}");
             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
             assert!(size > 500, "{w} x {h}: a video of {size} bytes");
@@ -486,7 +560,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(if k % 4 == 0 { 120 } else { 5 }));
         }
         let path = r.path.clone();
-        assert!(r.stop().unwrap().join().unwrap().is_ok());
+        assert!(r.stop().unwrap().join().is_ok());
         let probe = Command::new("ffprobe")
             .args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames,r_frame_rate", "-of", "csv=p=0"])
             .arg(&path)
@@ -526,5 +600,20 @@ mod tests {
             s.tick(true);
         }
         assert!((s.t - 10_807.0).abs() < 1e-6, "{}", s.t);
+    }
+
+    /// A window that closes does not wait for ever for a video whose ffmpeg
+    /// has stalled: it is ended, and the soundtrack goes.
+    #[test]
+    fn a_stalled_video_is_given_up() {
+        let wav = std::env::temp_dir().join(format!("ray-test-{}-stalled.wav", std::process::id()));
+        std::fs::write(&wav, b"x").unwrap();
+        let Ok(stalled) = Command::new("sleep").arg("60").spawn() else { return };
+        let child: Running = Arc::new(Mutex::new(Some(stalled)));
+        let running = child.clone();
+        let writer = std::thread::spawn(move || wait(&running).map(|s| s.to_string()));
+        let t = Instant::now();
+        Finishing { path: "stalled.mp4".into(), wav: Arc::new(OnceLock::from(wav.clone())), child, writer }.finish(t + Duration::from_millis(100));
+        assert!(t.elapsed() < Duration::from_secs(10) && !wav.exists());
     }
 }

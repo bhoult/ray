@@ -1133,7 +1133,8 @@ pub struct App {
     /// a time); after one, how far the scene's clock is behind the wall's
     steady: Option<record::Steady>,
     clock_behind: f64,
-    record_done: Option<std::thread::JoinHandle<Result<String, String>>>,
+    /// videos being finished
+    record_done: Vec<record::Finishing>,
     window_px: [usize; 2],
     title: String,
     /// the last finished recording (absolute path) and when it was saved:
@@ -1156,6 +1157,9 @@ pub struct App {
     /// egui's context (the clipboard is reached through it)
     ctx: egui::Context,
 }
+
+/// How long a closing window waits for its videos to be finished.
+const VIDEO_FINISH: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The time the physics may take of a frame of the window: beyond it the
 /// simulation runs slow and the window keeps its rate. Not of a frame
@@ -1378,7 +1382,7 @@ impl App {
             recorder: None,
             steady: None,
             clock_behind: 0.0,
-            record_done: None,
+            record_done: Vec::new(),
             window_px: [0, 0],
             title: String::new(),
             last_video: None,
@@ -2040,7 +2044,7 @@ impl App {
         let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
         self.original_on_disk = !unsaved;
         self.doc.dirty = unsaved;
-        self.game = None;
+        (self.game, self.gun) = (None, None);
         let walker = moment.get("game").and_then(|g| Some((serde_json::from_value::<[f64; 3]>(g.get("feet")?.clone()).ok()?, g.get("height")?.as_f64()?, g.get("frame").and_then(|f| serde_json::from_value::<[[f64; 3]; 3]>(f.clone()).ok()))));
         self.cam.frame = None;
         if let Some((feet, height, frame)) = walker {
@@ -4042,7 +4046,7 @@ impl App {
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.game = None;
+                (self.game, self.gun) = (None, None);
             }
             return;
         }
@@ -4254,6 +4258,7 @@ impl App {
             }
             Act::Preferences => self.show_prefs = !self.show_prefs,
             Act::Game => {
+                self.gun = None;
                 if self.game.take().is_none() {
                     self.enter_game();
                 }
@@ -5338,10 +5343,11 @@ impl eframe::App for App {
         }
         // (a video being finished, its sound put to it, is waited for: gone
         // with the window, it was left silent, with its parts beside it)
+        // (for so long: a stalled ffmpeg does not hold the window)
+        self.sound.close();
         self.stop_recording();
-        if let Some(done) = self.record_done.take() {
-            let _ = done.join();
-        }
+        let end = Instant::now() + VIDEO_FINISH;
+        self.record_done.drain(..).for_each(|v| v.finish(end));
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -5965,7 +5971,7 @@ impl App {
             if let Some(wav) = self.sound.end_track() {
                 let _ = std::fs::remove_file(wav);
             }
-            self.record_done = r.stop();
+            self.record_done.extend(r.stop());
             self.end_steady();
         }
         let mut step = None;
@@ -6029,18 +6035,16 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        if self.record_done.as_ref().is_some_and(|h| h.is_finished()) {
-            let done = self.record_done.take().map(|h| h.join().unwrap_or_else(|_| Err("the recorder failed".into())));
-            match done {
-                Some(Ok(path)) => {
+        if let Some(i) = self.record_done.iter().position(record::Finishing::is_finished) {
+            match self.record_done.remove(i).join() {
+                Ok(path) => {
                     let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
                     self.last_video = Some((path, Instant::now()));
                 }
-                Some(Err(e)) => {
+                Err(e) => {
                     self.say(format!("recording failed: {e}"));
                     self.record_error = Some(e);
                 }
-                None => {}
             }
         }
         step
@@ -6085,7 +6089,7 @@ impl App {
             if let Some(wav) = self.sound.end_track() {
                 r.sound(wav);
             }
-            self.record_done = r.stop();
+            self.record_done.extend(r.stop());
             self.end_steady();
         }
     }

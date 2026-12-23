@@ -652,12 +652,26 @@ pub struct Splash {
 /// The slowest blow that is heard (m/s): what gravity adds to a resting
 /// body in one step is a third of it.
 const HEARD: f32 = 0.12;
-/// Blows and splashes a step keeps at most (the hardest).
+/// Blows, rubs and splashes a step keeps at most, of each (the hardest).
 const HEARD_MOST: usize = 64;
 
+/// Adds `x` to what is heard, in the faintest's place where there are as many
+/// as are kept and it is louder than that.
+fn hear<T>(list: &mut Vec<T>, x: T, loud: impl Fn(&T) -> f32) {
+    if list.len() < HEARD_MOST {
+        list.push(x);
+    } else if let Some(least) = list.iter_mut().min_by(|a, b| loud(a).total_cmp(&loud(b)))
+        && loud(least) < loud(&x)
+    {
+        *least = x;
+    }
+}
+
 impl Heard {
-    /// The contacts of a substep, before they are solved.
-    fn contacts(&mut self, bodies: &[Body], contacts: &[Contact]) {
+    /// The contacts of a substep, before they are solved, in which gravity
+    /// added `fell` m/s to everything.
+    fn contacts(&mut self, bodies: &[Body], contacts: &[Contact], fell: f32) {
+        let least = HEARD.max(3.0 * fell);
         for c in contacts {
             let t = &c.t;
             let a = &bodies[t.a];
@@ -668,16 +682,14 @@ impl Heard {
             let k = a.k(a.q.to_mat(), la, t.n) + b.map_or(0.0, |b| b.k(b.q.to_mat(), lb, t.n));
             let m = if k > 1e-9 { 1.0 / k } else { a.mass };
             let other = b.map_or(Other::Fixed(t.o), |b| Other::Body(b.top));
-            if v > HEARD {
+            if v > least {
                 // (once for the pair, whichever of the two's points it was
                 // found by, and once for the four corners of a face)
-                let room = self.blows.len() < HEARD_MOST;
                 let same = |x: &Blow| (x.a == a.top && x.b == other) || (x.b == Other::Body(a.top) && other == Other::Body(x.a));
                 match self.blows.iter_mut().find(|x| same(x) && self.t - x.t < 0.02) {
                     Some(x) if x.v < v => (x.v, x.m, x.at) = (v, m.max(x.m), t.p),
                     Some(x) => x.m = x.m.max(m),
-                    None if room => self.blows.push(Blow { a: a.top, b: other, at: t.p, v, m, t: self.t }),
-                    None => {}
+                    None => hear(&mut self.blows, Blow { a: a.top, b: other, at: t.p, v, m, t: self.t }, |b| b.v),
                 }
             }
             if a.held {
@@ -690,11 +702,9 @@ impl Heard {
             let along = (along - t.n * along.dot(t.n)).length();
             let roll = if slide < 0.35 * along && a.w.length() * a.radius > 0.3 * along { along } else { 0.0 };
             if slide.max(roll) > 0.1 {
-                let room = self.rubs.len() < HEARD_MOST;
                 match self.rubs.iter_mut().find(|r| r.a == a.top) {
                     Some(r) => (r.slide, r.roll) = (r.slide.max(slide), r.roll.max(roll)),
-                    None if room => self.rubs.push(Rubbing { a: a.top, at: t.p, slide, roll, m: a.mass }),
-                    None => {}
+                    None => hear(&mut self.rubs, Rubbing { a: a.top, at: t.p, slide, roll, m: a.mass }, |r| r.slide.max(r.roll)),
                 }
             }
         }
@@ -806,10 +816,9 @@ impl World {
             for b in &mut self.bodies {
                 let dry = b.wet <= 0.0;
                 if let Some(amp) = b.float(&w, h, self.time) {
-                    if let Some(heard) = &mut self.heard
-                        && heard.splashes.len() < HEARD_MOST
-                    {
-                        heard.splashes.push(Splash { at: Vec3::new(b.x.x, level, b.x.z), v: b.v.length(), size: b.radius * 2.0, enters: dry, t: heard.t });
+                    if let Some(heard) = &mut self.heard {
+                        let x = Splash { at: Vec3::new(b.x.x, level, b.x.z), v: b.v.length(), size: b.radius * 2.0, enters: dry, t: heard.t };
+                        hear(&mut heard.splashes, x, |s| s.v * s.size);
                     }
                     made.push(Ripple { x: b.x.x, z: b.x.z, t0: self.time, amp });
                 }
@@ -935,7 +944,7 @@ impl World {
         }
         let contacts = merge(&touches);
         if let Some(heard) = &mut self.heard {
-            heard.contacts(&self.bodies, &contacts);
+            heard.contacts(&self.bodies, &contacts, ctx.scene.gravity.abs() * h);
         }
         let mut touched = vec![false; self.bodies.len()];
         for c in &contacts {
@@ -1455,6 +1464,18 @@ mod tests {
         w.bodies[0].v = Vec3::new(3.0, 0.0, 0.0);
         w.step(&scene, &s, 1.0 / 60.0, &mut |_| None);
         assert!(w.heard.as_ref().unwrap().rubs.iter().any(|r| r.slide > 1.0));
+    }
+
+    /// Of more than a step keeps, the hardest are heard, whenever they came.
+    #[test]
+    fn the_hardest_are_heard() {
+        let mut list = Vec::new();
+        for k in 0..HEARD_MOST * 2 {
+            hear(&mut list, k as f32, |v| *v);
+        }
+        hear(&mut list, 0.5, |v| *v);
+        assert_eq!(list.len(), HEARD_MOST);
+        assert!(list.iter().all(|v| *v >= HEARD_MOST as f32), "{list:?}");
     }
 
     /// A box dropped onto the floor comes to rest on it, flat, and sleeps.

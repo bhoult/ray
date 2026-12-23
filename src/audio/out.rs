@@ -10,11 +10,16 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::cell::UnsafeCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::Duration;
 
 /// How long until a device that would not open is tried again.
+/// (Twice as long each time after, up to `SELDOM`: ALSA prints lines of its
+/// own at every try.)
 const AGAIN: Duration = Duration::from_secs(4);
+const SELDOM: Duration = Duration::from_secs(60);
+/// Switched off, the sound fades this long before the device is let go.
+const FADE: Duration = Duration::from_millis(200);
 const RING: usize = 512;
 
 /// Commands from the window's thread to the sound callback: one writes, one
@@ -99,6 +104,10 @@ impl Player {
     pub fn set_on(&mut self, on: bool) {
         if on != self.is_on {
             self.is_on = on;
+            if !on {
+                // (what is left to hear while it is let go: a fall to nothing)
+                self.ring.push(Cmd::Beds(Beds::default()));
+            }
             let _ = self.on.send(on);
         }
     }
@@ -111,29 +120,62 @@ impl Player {
     }
 }
 
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.set_on(false);
+    }
+}
+
 /// The thread: a stream for as long as sound is on.
 fn keep_playing(told: &Receiver<bool>, ring: &Arc<Ring>) {
     let taken = Arc::new(AtomicBool::new(false));
     let mut on = false;
     let mut stream: Option<(cpal::Stream, Arc<AtomicBool>)> = None;
     let mut said = false;
+    let mut again = AGAIN;
     loop {
         // (with nothing to look after it only waits to be told)
-        let word = if on { told.recv_timeout(AGAIN).map_err(|e| e == std::sync::mpsc::RecvTimeoutError::Disconnected) } else { told.recv().map_err(|_| true) };
+        let word = match (on, &stream) {
+            (true, None) => told.recv_timeout(again),
+            (true, Some(_)) => told.recv_timeout(AGAIN),
+            // switched off: quiet by the time it is let go, unless it is
+            // switched on again meanwhile
+            (false, Some(_)) => told.recv_timeout(FADE),
+            (false, None) => told.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
         match word {
-            Ok(v) => on = v,
-            Err(true) => return,
-            Err(false) => {}
+            Ok(v) => {
+                on = v;
+                again = AGAIN;
+                if !on {
+                    continue;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                if stream.is_some() {
+                    std::thread::sleep(FADE);
+                }
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
         }
-        if !on || stream.as_ref().is_some_and(|(_, lost)| lost.load(Ordering::Relaxed)) {
+        if !on {
             stream = None;
+        } else if stream.as_ref().is_some_and(|(_, lost)| lost.load(Ordering::Relaxed)) {
+            // (letting go of a stream waits for its thread, which may hang in
+            // a driver whose device is gone: on a thread nobody waits for)
+            let gone = stream.take();
+            let _ = std::thread::Builder::new().name("sound-gone".into()).spawn(move || drop(gone));
+            std::thread::sleep(FADE);
         }
         if on && stream.is_none() {
             let Some(reader) = Reader::take(ring, &taken) else { continue };
             // (what happened while nobody listened is over; the beds come
             // again with the window's next frame)
             while reader.0.pop().is_some() {}
-            match open(reader) {
+            let opened = open(reader);
+            again = if opened.is_ok() { AGAIN } else { (again * 2).min(SELDOM) };
+            match opened {
                 Ok(s) => stream = Some(s),
                 Err(e) if !said => {
                     said = true;
@@ -145,11 +187,27 @@ fn keep_playing(told: &Receiver<bool>, ring: &Arc<Ring>) {
     }
 }
 
+/// The device's own choice of rate, channels and samples, or where those are
+/// samples of a kind not written here, the likest that are.
+fn config_of(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
+    use cpal::SampleFormat::{F32, I16, I32, U8, U16};
+    let own = device.default_output_config().map_err(|e| e.to_string())?;
+    let known = [F32, I32, I16, U16, U8];
+    if known.contains(&own.sample_format()) {
+        return Ok(own);
+    }
+    let all: Vec<_> = device.supported_output_configs().map_err(|e| e.to_string())?.filter(|c| known.contains(&c.sample_format())).collect();
+    let nearest = all.into_iter().min_by_key(|c| (c.channels().abs_diff(own.channels()), known.iter().position(|k| *k == c.sample_format())));
+    let c = nearest.ok_or_else(|| format!("the device wants {} samples", own.sample_format()))?;
+    let rate = own.sample_rate().clamp(c.min_sample_rate(), c.max_sample_rate());
+    Ok(c.with_sample_rate(rate))
+}
+
 /// The default device's stream, playing, and the flag it sets when it is
 /// lost.
 fn open(reader: Reader) -> Result<(cpal::Stream, Arc<AtomicBool>), String> {
     let device = cpal::default_host().default_output_device().ok_or("there is no output device")?;
-    let config = device.default_output_config().map_err(|e| e.to_string())?;
+    let config = config_of(&device)?;
     let format = config.sample_format();
     let config: cpal::StreamConfig = config.into();
     let lost = Arc::new(AtomicBool::new(false));
@@ -194,7 +252,11 @@ fn stream<T: cpal::SizedSample + cpal::FromSample<f32>>(device: &cpal::Device, c
     // made anew)
     let failed = move |e: cpal::StreamError| {
         if !matches!(e, cpal::StreamError::BufferUnderrun) {
-            lost.store(true, Ordering::Relaxed);
+            // (a device gone fails again at once, for as long as the stream
+            // is there: without the pause, a processor's whole time)
+            if lost.swap(true, Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     };
     device.build_output_stream(config, fill, failed, None).map_err(|e| e.to_string())
