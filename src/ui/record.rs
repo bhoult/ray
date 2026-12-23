@@ -15,14 +15,15 @@
 //! rendered (not the window: no panels, game mode's crosshair or pointer; a
 //! busy GPU kept the window from drawing more than a frame a second), at a
 //! size of its own (1920 x 1080, say, whatever the window's), each frame
-//! with the samples a pixel asked for, and without sound (it would not keep
-//! time with the picture).
+//! with the samples a pixel asked for, and without the microphone (it would not
+//! keep time with the picture): its sound is the scene's own, made a frame at a
+//! time as the picture is (sound.rs), and put to it when both are whole.
 
 use eframe::egui;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -46,6 +47,8 @@ pub struct Recorder {
     pub mic: bool,
     pub steady: bool,
     tx: Option<SyncSender<Frame>>,
+    /// the soundtrack to go with it, if there is to be one
+    wav: Arc<OnceLock<PathBuf>>,
     writer: Option<JoinHandle<Result<String, String>>>,
 }
 
@@ -117,6 +120,8 @@ impl Recorder {
         // a few frames may wait; more are dropped (the clock keeps the time)
         let (tx, rx) = sync_channel::<Frame>(3);
         let out = path.clone();
+        let wav = Arc::new(OnceLock::<PathBuf>::new());
+        let sound = wav.clone();
         let writer = std::thread::Builder::new()
             .name("record".into())
             .spawn(move || {
@@ -132,6 +137,15 @@ impl Recorder {
                 drop(stdin);
                 let status = child.wait().map_err(|e| e.to_string())?;
                 let said = std::fs::read_to_string(&log).unwrap_or_default();
+                if let Some(wav) = sound.get() {
+                    if status.success()
+                        && wrote
+                        && let Err(e) = add_sound(&out, wav)
+                    {
+                        eprintln!("ray: {} has no sound: {e}", out.display());
+                    }
+                    let _ = std::fs::remove_file(wav);
+                }
                 if status.success() && wrote {
                     let _ = std::fs::remove_file(&log);
                     Ok(out.display().to_string())
@@ -141,7 +155,7 @@ impl Recorder {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Recorder { path, started: Instant::now(), mic, steady, tx: Some(tx), writer: Some(writer) })
+        Ok(Recorder { path, started: Instant::now(), mic, steady, tx: Some(tx), wav, writer: Some(writer) })
     }
 
     /// Hands a frame of the window over, with the pointer at `pointer`
@@ -166,12 +180,40 @@ impl Recorder {
         self.writer.as_ref().is_some_and(|w| w.is_finished())
     }
 
+    /// The soundtrack, whole, to be put to the video when that is (before
+    /// `stop`; its file is removed then).
+    pub fn sound(&self, wav: PathBuf) {
+        let _ = self.wav.set(wav);
+    }
+
     /// Ends the recording; the file is finished in the background, and the
     /// handle says how it went (its path, or what went wrong).
     pub fn stop(mut self) -> Option<JoinHandle<Result<String, String>>> {
         drop(self.tx.take());
         self.writer.take()
     }
+}
+
+/// Puts the sound in `wav` to the video, as long as the picture (into a file
+/// beside it, then over it: whatever goes wrong, the video stays).
+fn add_sound(video: &std::path::Path, wav: &std::path::Path) -> Result<(), String> {
+    let part = video.with_extension("part");
+    let done = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(video)
+        .arg("-i")
+        .arg(wav)
+        .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest", "-movflags", "+faststart", "-f", "mp4"])
+        .arg(&part)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())
+        .and_then(|o| if o.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) })
+        .and_then(|_| std::fs::rename(&part, video).map_err(|e| e.to_string()));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
 }
 
 /// A steady recording's clock: the scene moves 1/fps a frame of the video,
@@ -433,7 +475,12 @@ mod tests {
         // steady: every frame handed over is one of the video, at its rate,
         // however slowly they come
         let r = Recorder::start(&dir, [320, 240], true, 30, 30, true).unwrap();
-        assert!(!r.mic, "a steady recording takes no sound");
+        assert!(!r.mic, "a steady recording takes no microphone");
+        // (a soundtrack shorter than the picture: silence after it)
+        let wav = r.path.with_extension("wav");
+        let mut w = crate::audio::wav::Wav::create(&wav, 48_000).unwrap();
+        w.write(&vec![0.1; 2 * 9600]).unwrap();
+        r.sound(w.finish().unwrap());
         for k in 0..12u8 {
             r.frame(image(320, 240, egui::Color32::from_rgb(k * 20, 80, 160)), None, 1.0);
             std::thread::sleep(std::time::Duration::from_millis(if k % 4 == 0 { 120 } else { 5 }));
@@ -447,6 +494,11 @@ mod tests {
         if let Ok(o) = probe {
             let said = String::from_utf8_lossy(&o.stdout).trim().to_string();
             assert_eq!(said, "30/1,12", "the steady video's rate and frames");
+        }
+        assert!(!wav.exists() && !path.with_extension("part").exists());
+        let heard = Command::new("ffprobe").args(["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name,channels", "-of", "csv=p=0"]).arg(&path).output();
+        if let Ok(o) = heard {
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "aac,2", "the scene's sound is in it");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

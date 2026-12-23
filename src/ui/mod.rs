@@ -26,6 +26,7 @@ mod previews;
 mod control;
 mod display;
 mod remote;
+pub mod sound;
 mod render_thread;
 pub mod schema;
 mod style;
@@ -966,6 +967,8 @@ pub struct App {
     /// the scene (its number) the walker of game mode last took a step in
     game_scene: u64,
     world: physics::World,
+    /// what the scene sounds like (sound.rs)
+    sound: sound::State,
     /// how far the physics has fallen behind since the scene was opened,
     /// seconds: the time its steps let go (`physics::World::budget`)
     pub(super) physics_behind: f32,
@@ -1313,6 +1316,7 @@ impl App {
             // this of it, the simulation running slow beyond)
             game_scene: 0,
             world: physics::World::within(PHYSICS_A_FRAME),
+            sound: sound::State::new(),
             physics_behind: 0.0,
             physics_pace: 1.0,
             physics_stepped: Instant::now(),
@@ -4028,7 +4032,7 @@ impl App {
             // (the walker's keys are read by game_frame; of the commands only
             // these make sense with the interface gone)
             for act in actions::pressed(ctx) {
-                if matches!(act, Act::Game | Act::Headlight | Act::Screenshot | Act::QuickSave | Act::QuickLoad | Act::Record | Act::GetOut | Act::Pause | Act::Deselect | Act::Outline) {
+                if matches!(act, Act::Game | Act::Headlight | Act::Screenshot | Act::QuickSave | Act::QuickLoad | Act::Record | Act::GetOut | Act::Pause | Act::Deselect | Act::Outline | Act::Sound) {
                     self.run_act(act);
                 } else if act == Act::Help
                     && let Some(g) = self.game.as_mut()
@@ -4296,6 +4300,10 @@ impl App {
                 }
                 self.say(if self.settings.headlight > 0.0 { "headlight on" } else { "headlight off" });
             }
+            Act::Sound => {
+                self.config.sound = !self.config.sound;
+                self.say(if self.config.sound { "sound on" } else { "sound off" });
+            }
         }
     }
 
@@ -4337,6 +4345,7 @@ impl App {
             Act::Modifiers => self.show_modifiers,
             Act::Help => self.help,
             Act::Preferences => self.show_prefs,
+            Act::Sound => self.config.sound,
             Act::Record => self.recorder.is_some(),
             Act::Pause => self.paused.is_some(),
             _ => false,
@@ -4755,6 +4764,7 @@ impl App {
                 self.item(ui, Act::Outline);
                 self.item(ui, Act::Isolate);
                 self.item(ui, Act::Headlight);
+                self.item(ui, Act::Sound);
             });
             self.test_menu(ui, "view", &view.response);
             ui.menu_button("Help", |ui| {
@@ -5491,8 +5501,13 @@ impl eframe::App for App {
         }
         // a steady recording: the scene moves 1/fps once this frame is in
         // the video, and holds still meanwhile
-        if let Some(step) = self.record_frame(ctx, ppp) {
-            dt = if step { 1.0 / self.config.video_fps.clamp(5, 120) as f32 } else { 0.0 };
+        // (at the recording's own frame rate: one made over MCP says its own,
+        // and at the preferences' its bodies fell faster or slower than its
+        // waves)
+        let fps = self.steady.as_ref().map_or(self.config.video_fps, |s| s.fps).clamp(5, 120);
+        let filmed = self.record_frame(ctx, ppp);
+        if let Some(step) = filmed {
+            dt = if step { 1.0 / fps as f32 } else { 0.0 };
         }
         self.glide_step();
         self.window_shot(ctx);
@@ -5582,6 +5597,7 @@ impl eframe::App for App {
             self.emit_step(dt);
             self.physics_step(dt);
         }
+        self.sound_frame(ctx.input(|i| i.focused), dt, filmed == Some(true));
         self.lap(3);
         self.compile();
         self.lap(4);
@@ -5938,6 +5954,10 @@ impl App {
         if self.recorder.as_ref().is_some_and(record::Recorder::failed)
             && let Some(r) = self.recorder.take()
         {
+            // (no video for its sound)
+            if let Some(wav) = self.sound.end_track() {
+                let _ = std::fs::remove_file(wav);
+            }
             self.record_done = r.stop();
             self.end_steady();
         }
@@ -6039,7 +6059,12 @@ impl App {
         let path = r.path.clone();
         self.recorder = Some(r);
         match steady {
-            Some(st) => self.set_steady(st),
+            Some(st) => {
+                if self.config.video_sound {
+                    self.sound.start_track(&path, st.fps);
+                }
+                self.set_steady(st);
+            }
             None => self.end_steady(),
         }
         self.record_error = None;
@@ -6050,6 +6075,9 @@ impl App {
     fn stop_recording(&mut self) {
         if let Some(r) = self.recorder.take() {
             self.say(format!("finishing {}…", r.path.display()));
+            if let Some(wav) = self.sound.end_track() {
+                r.sound(wav);
+            }
             self.record_done = r.stop();
             self.end_steady();
         }
