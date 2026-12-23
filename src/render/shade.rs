@@ -27,6 +27,10 @@ const WATER_ABSORB: Vec3 = Vec3::new(1.0, 0.40, 0.28);
 const WAVE_SEED: i32 = 0x1656_67b1;
 /// Water's index of refraction.
 const WATER_IOR: f32 = 1.33;
+/// The most of the water's surface foam covers, and its colour (above 1:
+/// for what the cover leaves out).
+const FOAM_COVER: f32 = 0.45;
+const FOAM_COL: Vec3 = Vec3::new(1.25, 1.28, 1.30);
 /// Ambient strength (fraktal256's c_ambk).
 pub(crate) const AMBIENT: f32 = 2.0;
 /// Luminance (Rec. 709).
@@ -300,7 +304,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
     let mut emission = g3(&ms.emission, m.emission);
     let mut rough = g1(&ms.roughness, m.roughness);
     let mut metal = g1(&ms.metallic, m.metallic);
-    let trans = g1(&ms.transmission, m.transmission);
+    let mut trans = g1(&ms.transmission, m.transmission);
     let ior = g1(&ms.ior, m.ior);
     let transl = g1(&ms.translucency, m.translucency);
     let absorb = g3(&ms.absorb, m.absorb);
@@ -366,7 +370,13 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
     }
     let water = live & texk.eq(I8::splat(tex::WATER));
     if water.any() {
-        n = V8::select(water, wave_normal(ctx, p, hit.t, n), n);
+        let (wn, foam) = wave_normal(ctx, p, hit.t, n, ray.d.y, cone, water);
+        n = V8::select(water, wn, n);
+        // foam lets less through and scatters white (never so much that the
+        // water under it is not traced on)
+        let foamy = water & foam.gt(F8::zero());
+        trans = F8::select(foamy, trans * (F8::one() - foam * FOAM_COVER), trans);
+        albedo = V8::select(foamy, V8::splat(FOAM_COL), albedo);
     }
     albedo = V8::select(terrain_tex, tcol, albedo);
     let scatter = V8::select(water, albedo2 * ctx.env.daylight, V8::zero());
@@ -452,15 +462,78 @@ fn under_water(ctx: &Ctx, sun: V8, p: V8, depth: F8) -> (V8, F8) {
     (lw, depth / lw.y.max(F8::splat(0.05)))
 }
 
-/// The water's normal: its slope, calmer with distance (`t`).
-fn wave_normal(ctx: &Ctx, p: V8, t: F8, n: V8) -> V8 {
-    let (sx, sz) = wave_slope(ctx, p.x, p.z);
+/// The water's normal (its slope, calmer with distance `t`), with ripples too
+/// small for the physics and the caustics, each gone where a pixel is wider
+/// than it; and how much of it is foam. `dy`: how steeply the ray meets the
+/// water, `live`: the lanes on it.
+fn wave_normal(ctx: &Ctx, p: V8, t: F8, n: V8, dy: F8, cone: f32, live: M8) -> (V8, F8) {
+    let (mut sx, mut sz) = wave_slope(ctx, p.x, p.z);
+    let foot = t * cone / dy.abs().max(F8::splat(0.03));
+    let foam = water_foam(ctx, p, (sx * sx + sz * sz).sqrt(), foot, live);
+    let shown = |f: f32| (F8::splat(1.5) - foot * (3.0 * f)).clamp(0.0, 1.0);
+    let tt = ctx.waves.wave_time;
+    let f1 = shown(9.0);
+    if (f1.gt(F8::zero()) & live).any() {
+        let seed = I8::splat(WAVE_SEED);
+        let (_, gx, gz) = noised8((p.x + p.z) * 6.3 - tt * 1.5, (p.z - p.x) * 6.3 + tt * 1.1, seed);
+        let (mut fx, mut fz) = ((gx - gz) * f1 * 0.10, (gx + gz) * f1 * 0.10);
+        let f2 = shown(21.0);
+        if (f2.gt(F8::zero()) & live).any() {
+            let (_, gx, gz) = noised8(p.x * 21.0 + tt * 2.3, p.z * 21.0 + tt * 1.9, seed);
+            fx += gx * f2 * 0.07;
+            fz += gz * f2 * 0.07;
+        }
+        let k = 0.12 * ctx.scene.wave_height.min(2.0);
+        sx += fx * k;
+        sz += fz * k;
+    }
     let fade = F8::one() / (t * 0.02 + 1.0);
     let (nx, nz) = (-(sx * fade), -(sz * fade));
     let ny = (nz.mul_add(nz, nx * nx) + 1.0).rsqrt();
     let w = V8::new(nx * ny, ny, nz * ny);
     // planes facing down get the mirrored waves
-    V8::select(n.y.lt(F8::zero()), -w, w)
+    (V8::select(n.y.lt(F8::zero()), -w, w), foam)
+}
+
+/// Foam at `p` on the water, 0 to 1: along the shores of terrain, where the
+/// water is a few decimetres deep, in lines that run up them with the waves;
+/// and on crests steeper (`steep`: the slope) than a calm sea has. `foot`:
+/// metres a pixel covers there.
+fn water_foam(ctx: &Ctx, p: V8, steep: F8, foot: F8, live: M8) -> F8 {
+    let h = ctx.scene.wave_height.min(2.5);
+    let Some((level, _)) = ctx.scene.water else { return F8::zero() };
+    if h <= 0.0 {
+        return F8::zero();
+    }
+    let mut depth = F8::splat(BIG);
+    for &i in &ctx.scene.terrains {
+        let Shape::Terrain(tr) = &ctx.scene.objects[i as usize].shape else { continue };
+        let size = F8::splat(tr.cell * (tr.n - 1) as f32);
+        let (x, z) = (p.x - tr.origin_x, p.z - tr.origin_z);
+        let on = live & x.gt(F8::zero()) & z.gt(F8::zero()) & x.lt(size) & z.lt(size);
+        if on.any() {
+            depth = F8::select(on, depth.min(F8::splat(level) - tr.height8(p.x, p.z)), depth);
+        }
+    }
+    let shore = (F8::one() - depth * (1.0 / (0.55 * h))).clamp(0.0, 1.0);
+    let crest = ((steep - 0.24) * 5.0).clamp(0.0, 1.0);
+    let some = shore.gt(F8::zero()) | crest.gt(F8::zero());
+    if (some & live).none() {
+        return F8::zero();
+    }
+    let tt = ctx.waves.wave_time;
+    let seed = I8::splat(0x27d4_eb2f);
+    let shown = |k: f32| (F8::splat(1.5) - foot * k).clamp(0.0, 1.0);
+    let (n1, _, _) = noised8(p.x * 1.1 + tt * 0.10, p.z * 1.1 - tt * 0.08, seed);
+    // (bubbles: their mean where they are too fine to see)
+    let n2 = (noised8(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).0 - 0.5) * shown(16.0);
+    let n3 = (noised8(p.x * 17.0, p.z * 17.0, seed).0 - 0.5) * shown(51.0);
+    // the lines: closer together and fuller toward the shore
+    let wave = (shore * 9.0 - tt * 0.9 + n1 * 5.0).sin() * 0.5 + 0.5;
+    let lace = n2 * 0.9 + n3 * 0.7;
+    let edge = ((shore - 1.0 + n1 * 0.45) * 3.5 + lace).clamp(0.0, 1.0) * (shore * 4.0).clamp(0.0, 1.0);
+    let lines = (shore * (wave * 1.5 - 0.55 + lace * 0.8)).clamp(0.0, 1.0);
+    edge.max(lines * 0.75).max(crest * (n1 + lace).clamp(0.0, 1.0)).and(some)
 }
 
 /// fraktal256's terrain material: rock with strata, grass where flat and low,
@@ -499,7 +572,9 @@ fn terrain_material(tr: &Terrain, p: V8, rt: F8, n: V8, d: V8, cone: f32) -> (V8
     let high = smooth(n1 * 10.0 + p.y, tr.grass_top, 0.1);
     let patch = smooth(n1 * 0.3 + macro_n, -0.15, 6.0);
     let grass_w = flat * (F8::one() - high) * patch;
-    let grass = V8::splat(tr.grass) * (n2 * 0.5 + 0.75);
+    // drier here and there, and darker in clumps
+    let dry = (macro_n * 1.5 + n1 * 0.6 - 0.1).clamp(0.0, 1.0);
+    let grass = V8::splat(tr.grass).hadamard(V8::lerp(V8::one(), V8::splat(Vec3::new(1.08, 0.88, 0.62)), dry)) * ((n2 * 0.6 + 0.62) * (n1 * 0.3 + 0.87));
     col = V8::lerp(col, grass, grass_w);
     let snow_w = smooth(n1 * 8.0 + p.y, tr.snow_line, 0.15) * smooth(n.y, 0.6, 5.0);
     col = V8::lerp(col, V8::splat(tr.snow), snow_w);

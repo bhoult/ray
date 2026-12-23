@@ -1901,17 +1901,59 @@ fn sdf_normal(i: u32, p: vec3f, dp: vec3f, eps: f32) -> vec3f {
 const NIGHT_ZEN = vec3f(0.0012, 0.0016, 0.0040);
 const NIGHT_HOR = vec3f(0.0035, 0.0042, 0.0075);
 const BAND = vec3f(0.36, 0.62, 0.70);
-const BAND_COL = vec3f(0.0040, 0.0040, 0.0060);
+const BAND_COL = vec3f(0.0200, 0.0235, 0.0370);
+const BAND_WARM = vec3f(0.0480, 0.0390, 0.0350);
 const STAR_GRID = 45.0;
+const DUST_GRID = 110.0;
+const CLOUD_SCALE = 1.5;
 
-/// The night sky: its glow, the band and two layers of stars (atmos.rs).
+/// The night sky: its glow, the band (clouds of far stars and the dust
+/// before them), two layers of stars and one of faint ones (atmos.rs).
 fn stars(d: vec3f) -> vec3f {
     let up = sqrt(max(d.y, 0.0));
     let b = dot(d, BAND);
     let band = exp2(b * b * -40.0);
-    let col = mix(NIGHT_HOR, NIGHT_ZEN, up) + BAND_COL * band;
+    var col = mix(NIGHT_HOR, NIGHT_ZEN, up);
+    if (band > 0.02) {
+        let n1 = perlin3(d * 3.1, 0x3c6ef372u);
+        let n2 = perlin3(d * 7.3, 0x3c6ef372u);
+        let n3 = perlin3(d * 17.0, 0x3c6ef372u);
+        let puff = n1 * 0.5 + n2 * 0.35 + n3 * 0.2;
+        // the dust: along the band's middle, torn by the same noise
+        let off = b + n1 * 0.07 + n3 * 0.02;
+        let dust = exp2(off * off * -700.0) * clamp(0.75 + n2 * 1.2, 0.0, 1.0);
+        let core = exp2(b * b * -150.0);
+        let glow = max(band * 0.7 + core * 1.3 + puff * (band + core) * 1.3, 0.0) * (1.0 - dust * 0.75) * clamp(band * 10.0 - 0.2, 0.0, 1.0);
+        col += mix(BAND_COL, BAND_WARM, core * (1.0 - dust)) * glow;
+    }
     let turned = vec3f(dot(d, vec3f(0.36, 0.48, -0.80)), dot(d, vec3f(-0.80, 0.60, 0.0)), dot(d, vec3f(0.48, 0.64, 0.60)));
-    return col + star_layer(d, STAR_GRID, 0u, band) + star_layer(turned, STAR_GRID * 0.83, 0x5f356495u, band);
+    return col + star_layer(d, STAR_GRID, 0u, band) + star_layer(turned, STAR_GRID * 0.83, 0x5f356495u, band) + star_dust(d, band);
+}
+
+/// The faintest stars: a finer grid, crowded along the band, gone where a
+/// pixel is too wide for its cells (atmos.rs star_dust).
+fn star_dust(d: vec3f, band: f32) -> vec3f {
+    let cone = max(F.cone, 1e-5);
+    let show = clamp(3.0 - cone * (DUST_GRID * 10.0), 0.0, 1.0);
+    if (show <= 0.0) {
+        return vec3f(0.0);
+    }
+    let f = floor(d * DUST_GRID);
+    let h = lowbias((bitcast<u32>(i32(f.x)) * 0x8DA6B343u) ^ (bitcast<u32>(i32(f.y)) * 0xD8163841u) ^ (bitcast<u32>(i32(f.z)) * 0xCB1AB31Fu) ^ 0x2545f491u);
+    if (unit(h) >= band * 0.45 + 0.2) {
+        return vec3f(0.0);
+    }
+    let h2 = lowbias(h ^ 1u);
+    let sd = normalize(vec3f(unit(h2), unit(lowbias(h ^ 2u)), unit(lowbias(h ^ 3u))) * 0.3 + (f + vec3f(0.35)));
+    let r = sd * DUST_GRID - f;
+    if (any(r < vec3f(0.3)) || any(r > vec3f(0.7))) {
+        return vec3f(0.0);
+    }
+    let u = unit(lowbias(h ^ 4u));
+    let dd = d - sd;
+    let glow = exp2(dot(dd, dd) / (cone * cone * 0.3) * -1.442695);
+    let tint = mix(vec3f(1.0, 0.88, 0.76), vec3f(0.80, 0.90, 1.0), unit(h2));
+    return tint * (glow * (u * u * 0.16 + 0.03) * show);
 }
 
 fn star_layer(d: vec3f, grid: f32, seed: u32, band: f32) -> vec3f {
@@ -1937,6 +1979,58 @@ fn star_layer(d: vec3f, grid: f32, seed: u32, band: f32) -> vec3f {
     return tint * (glow * bright);
 }
 
+/// The clouds' thickness at (x, y) on their plane, about -0.6 to 0.6: value
+/// noise in `n` octaves (whole ones and a part), each turned against the
+/// last (atmos.rs cloud_field).
+fn cloud_field(x: f32, y: f32, n: f32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var p = vec2f(x, y);
+    for (var i = 0; i < 6; i++) {
+        let w = clamp(n - f32(i), 0.0, 1.0);
+        if (w <= 0.0) {
+            break;
+        }
+        sum += (noised(p.x, p.y, 0x5bd1e995u).x - 0.5) * (amp * w);
+        p = vec2f(p.x * 1.68 + p.y * 1.26 + 3.7, p.y * 1.68 - p.x * 1.26 + 1.9);
+        amp *= 0.52;
+    }
+    return sum;
+}
+
+/// The day sky's cloud layer along `d` (climbing): its colour, and how much
+/// it hides (atmos.rs flat_clouds).
+fn flat_clouds(d: vec3f, hor: vec3f) -> vec4f {
+    let k = 1.0 / (d.y + 0.16);
+    let x = d.x * k * CLOUD_SCALE;
+    let y = d.z * k * CLOUD_SCALE;
+    // octaves down to a couple of pixels across the plane
+    let foot = max(F.cone, 1e-5) * k * k * CLOUD_SCALE;
+    let n = clamp(-1.1 - log2(foot) * 0.93, 2.0, 6.0);
+    // pushed about by a slow noise: puffs and tears, no lattice
+    let wn = noised(x * 0.55 + 7.3, y * 0.55 + 2.1, 0x5bd1e995u);
+    let qx = x + wn.y * 0.22;
+    let qy = y + wn.z * 0.22;
+    let bare = 0.18 - F.clouds * 0.68;
+    let dens = cloud_field(qx, qy, n) - bare;
+    let a = clamp(dens * 5.0, 0.0, 1.0);
+    if (a <= 0.0) {
+        return vec4f(0.0);
+    }
+    // how thick it is on the way to the light
+    let l = F.sun_dir;
+    let step = 0.16 / max(length(l.xz), 0.35);
+    let d1 = cloud_field(qx + l.x * step, qy + l.z * step, min(n, 4.0)) - bare;
+    let shade = exp2(-(max(d1, 0.0) * 3.5 + dens * 1.8));
+    let c = max(dot(d, l), 0.0);
+    let c4 = (c * c) * (c * c);
+    let c16 = (c4 * c4) * (c4 * c4);
+    let body = mix(hor, F.sky_zen, 0.3) * 0.7 + hor * (0.8 * shade);
+    let sun = F.sun_col * (shade * (0.11 + 0.45 * c4 + c16 * (1.0 - a) * 0.9));
+    let cover = a * a * (3.0 - 2.0 * a) * 0.94 * clamp(d.y * 9.0, 0.0, 1.0);
+    return vec4f(body + sun, cover);
+}
+
 fn sky(d: vec3f, disk: bool) -> vec3f {
     if (on(F_SKY_OFF)) {
         return vec3f(0.0);
@@ -1944,24 +2038,20 @@ fn sky(d: vec3f, disk: bool) -> vec3f {
     if (on(F_STARS)) {
         return stars(d);
     }
+    // with the sun low, the horizon keeps its colour on the sun's side and
+    // goes over toward the zenith's on the other
+    let low = clamp(1.0 - abs(F.glow_dir.y) * 3.0, 0.0, 1.0);
+    let away = 0.5 - 0.5 * dot(d, F.glow_dir);
+    let hor = mix(F.sky_hor, mix(F.sky_hor, F.sky_zen, 0.6), low * away * 0.45);
     let g = sqrt(max(d.y, 0.0));
-    var col = mix(F.sky_hor, F.sky_zen, g);
+    var col = mix(hor, F.sky_zen, g);
     let haze = clamp(d.y * -8.0, 0.0, 1.0);
     col = mix(col, F.fog_col, haze);
     var alpha = 0.0;
-    if (on(F_CLOUDS) && F.clouds > 0.0) {
-        let t = 1000.0 / max(d.y, 0.02);
-        let uu = t * d.x * 0.0012;
-        let vv = t * d.z * 0.0012;
-        let n1 = noised(uu, vv, 0x5bd1e995u).x;
-        let n2 = noised(uu * 2.3, vv * 2.3, 0x5bd1e995u).x;
-        let density = n2 * 0.5 + n1;
-        let threshold = 1.26 - F.clouds * 2.0;
-        alpha = clamp((density - threshold) * 2.5, 0.0, 0.85) * clamp(d.y * 6.0, 0.0, 1.0);
-        var lit = max(dot(d, F.sun_dir), 0.0);
-        lit = (lit * lit) * (lit * lit);
-        let cloud = (F.sky_hor * 2.0 + F.sun_col * lit) * 0.6;
-        col = mix(col, cloud, alpha);
+    if (on(F_CLOUDS) && F.clouds > 0.0 && d.y > 0.0) {
+        let c = flat_clouds(d, hor);
+        alpha = c.w;
+        col = mix(col, c.xyz, alpha);
     }
     // the sun's glow and disk (where the sun is, also after it set)
     let s = max(dot(d, F.glow_dir), 0.0);
@@ -1971,15 +2061,16 @@ fn sky(d: vec3f, disk: bool) -> vec3f {
     let s16 = s8 * s8;
     let s32 = s16 * s16;
     let s64 = s32 * s32;
-    var glow = s8 * 0.3;
-    glow = s64 * 0.8 + glow;
+    let s128 = s64 * s64;
+    let s256 = s128 * s128;
+    var glow = (s8 * 0.25 + s64 * 0.55 + s256 * 0.8) * (1.0 - alpha * 0.55);
     let show = disk && d.y > -0.01;
     if (show) {
-        let s128 = s64 * s64;
-        let s256 = s128 * s128;
         let s512 = s256 * s256;
         let s1024 = s512 * s512;
-        glow = (s1024 * (1.0 - alpha)) * 12.0 + glow;
+        let s2048 = s1024 * s1024;
+        let s4096 = s2048 * s2048;
+        glow = (s1024 * 4.0 + s4096 * 24.0) * (1.0 - alpha) + glow;
     }
     col += F.glow_col * glow;
     if (F.moon > 0.0) {
@@ -2341,14 +2432,69 @@ fn wave_slope(x: f32, z: f32) -> vec2f {
     return s;
 }
 
-fn wave_normal(p: vec3f, t: f32, n: vec3f) -> vec3f {
-    let s = wave_slope(p.x, p.z);
+/// The water's normal (calmer with distance), with ripples too small for
+/// the physics and the caustics, each gone where a pixel is wider than it;
+/// and in w how much of it is foam (shade.rs wave_normal).
+fn wave_normal(p: vec3f, t: f32, n: vec3f, dy: f32, cone: f32) -> vec4f {
+    var s = wave_slope(p.x, p.z);
+    let foot = t * cone / max(abs(dy), 0.03);
+    let foam = water_foam(p, length(s), foot);
+    let tt = F.wave_time;
+    let f1 = clamp(1.5 - foot * 27.0, 0.0, 1.0);
+    if (f1 > 0.0) {
+        let seed = 0x165667b1u;
+        let g1 = noised((p.x + p.z) * 6.3 - tt * 1.5, (p.z - p.x) * 6.3 + tt * 1.1, seed);
+        var fine = vec2f(g1.y - g1.z, g1.y + g1.z) * (0.10 * f1);
+        let f2 = clamp(1.5 - foot * 63.0, 0.0, 1.0);
+        if (f2 > 0.0) {
+            let g2 = noised(p.x * 21.0 + tt * 2.3, p.z * 21.0 + tt * 1.9, seed);
+            fine += g2.yz * (0.07 * f2);
+        }
+        s += fine * (0.12 * min(F.wave_height, 2.0));
+    }
     let fade = 1.0 / (t * 0.02 + 1.0);
     let nx = -(s.x * fade);
     let nz = -(s.y * fade);
     let ny = inverseSqrt(nz * nz + nx * nx + 1.0);
     let w = vec3f(nx * ny, ny, nz * ny);
-    return select(w, -w, n.y < 0.0);
+    return vec4f(select(w, -w, n.y < 0.0), foam);
+}
+
+/// Foam at `p` on the water, 0 to 1: along the shores of terrain, where the
+/// water is a few decimetres deep, in lines that run up them with the waves;
+/// and on crests steeper than a calm sea has (shade.rs water_foam).
+fn water_foam(p: vec3f, steep: f32, foot: f32) -> f32 {
+    let h = min(F.wave_height, 2.5);
+    if (h <= 0.0) {
+        return 0.0;
+    }
+    var depth = BIG;
+    for (var k = 0u; k < F.n_terrains; k++) {
+        let b = ter_base(k);
+        let size = f32(u(b) - 1u) / S[b + 2u];
+        let x = p.x - S[b + 3u];
+        let z = p.z - S[b + 4u];
+        if (x > 0.0 && z > 0.0 && x < size && z < size) {
+            depth = min(depth, F.water_level - ter_height(k, p.x, p.z));
+        }
+    }
+    let shore = clamp(1.0 - depth / (0.55 * h), 0.0, 1.0);
+    let crest = clamp((steep - 0.24) * 5.0, 0.0, 1.0);
+    if (shore <= 0.0 && crest <= 0.0) {
+        return 0.0;
+    }
+    let tt = F.wave_time;
+    let seed = 0x27d4eb2fu;
+    let n1 = noised(p.x * 1.1 + tt * 0.10, p.z * 1.1 - tt * 0.08, seed).x;
+    // (bubbles: their mean where they are too fine to see)
+    let n2 = (noised(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).x - 0.5) * clamp(1.5 - foot * 16.0, 0.0, 1.0);
+    let n3 = (noised(p.x * 17.0, p.z * 17.0, seed).x - 0.5) * clamp(1.5 - foot * 51.0, 0.0, 1.0);
+    // the lines: closer together and fuller toward the shore
+    let wave = 0.5 + 0.5 * sin(shore * 9.0 - tt * 0.9 + n1 * 5.0);
+    let lace = n2 * 0.9 + n3 * 0.7;
+    let edge = clamp((shore - 1.0 + n1 * 0.45) * 3.5 + lace, 0.0, 1.0) * clamp(shore * 4.0, 0.0, 1.0);
+    let lines = clamp(shore * (wave * 1.5 - 0.55 + lace * 0.8), 0.0, 1.0);
+    return max(max(edge, lines * 0.75), crest * clamp(n1 + lace, 0.0, 1.0));
 }
 
 /// fraktal256's terrain material: (albedo, detail normal). The strata and
@@ -2380,7 +2526,9 @@ fn terrain_material(k: u32, p: vec3f, rt: f32, n: vec3f, d: vec3f, cone: f32, al
     let high = smoothk(n1 * 10.0 + p.y, S[b + 11u], 0.1);
     let patch_w = smoothk(n1 * 0.3 + macro_n, -0.15, 6.0);
     let grass_w = flat_w * (1.0 - high) * patch_w;
-    let grass = v3(b + 20u) * (n2 * 0.5 + 0.75);
+    // drier here and there, and darker in clumps
+    let dry = clamp(macro_n * 1.5 + n1 * 0.6 - 0.1, 0.0, 1.0);
+    let grass = v3(b + 20u) * mix(vec3f(1.0), vec3f(1.08, 0.88, 0.62), dry) * ((n2 * 0.6 + 0.62) * (n1 * 0.3 + 0.87));
     col = mix(col, grass, grass_w);
     let snow_w = smoothk(n1 * 8.0 + p.y, S[b + 12u], 0.15) * smoothk(nn.y, 0.6, 5.0);
     col = mix(col, v3(b + 24u), snow_w);
@@ -2557,8 +2705,17 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
         }
     }
     let water = texk == TX_WATER;
+    var trans = S[mb + 19u];
     if (water) {
-        n = wave_normal(p, hit.t, n);
+        let wf = wave_normal(p, hit.t, n, r.d.y, cone);
+        n = wf.xyz;
+        // foam lets less through and scatters white (never so much that the
+        // water under it is not traced on)
+        let foam = wf.w * FOAM_COVER;
+        if (foam > 0.0) {
+            trans *= 1.0 - foam;
+            albedo = FOAM_COL;
+        }
     }
     if (terrain_tex) {
         albedo = tcol;
@@ -2569,7 +2726,7 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     sf.emission = emission;
     sf.rough = rough;
     sf.metal = metal;
-    sf.trans = S[mb + 19u];
+    sf.trans = trans;
     sf.transl = S[mb + 27u];
     sf.ior = S[mb + 20u];
     sf.absorb = select(v3(mb + 16u), WATER_ABSORB, water);
@@ -2607,6 +2764,10 @@ fn refract_tir(d: vec3f, nf: vec3f, eta: f32) -> vec4f {
 }
 
 const WATER_IOR = 1.33;
+/// The most of the water's surface foam covers, and its colour (above 1:
+/// for what the cover leaves out).
+const FOAM_COVER = 0.45;
+const FOAM_COL = vec3f(1.25, 1.28, 1.30);
 
 /// Sunlight reaching `p`, `depth` under the water: toward the light inside
 /// the water (xyz), refracted through the waves, and the metres it crossed (w).
