@@ -145,6 +145,15 @@ pub fn size(view: (usize, usize), (w, h): (usize, usize)) -> Option<(usize, usiz
     (vw >= w && vh >= h && w >= 16 && h >= 16).then_some((vw, vh))
 }
 
+/// The size a view of `view` pixels asks to be gathered at on `threads`: as
+/// many pixels as they gather and post in about 5 ms (50 ns of a thread
+/// each). None: too few threads for it to be worth what it takes from the
+/// frame rate.
+pub fn room(view: (usize, usize), threads: usize) -> Option<(usize, usize)> {
+    let k = (threads as f32 * 100_000.0 / (view.0 * view.1).max(1) as f32).sqrt().min(1.0);
+    (threads >= 4).then_some(((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize))
+}
+
 /// A row of the frame made ready for the history's rows that fall on it.
 struct Row {
     at: usize,
@@ -680,6 +689,15 @@ mod tests {
             let back = distance(w).lane(0);
             assert!((back / t - 1.0).abs() < 1.0e-3, "{t} came back {back}");
         }
+    }
+
+    /// Many threads gather a view whole, few a part of it, two nothing.
+    #[test]
+    fn few_threads_gather_less() {
+        assert_eq!(room((1280, 720), 22), Some((1280, 720)));
+        let (w, h) = room((1920, 1080), 8).unwrap();
+        assert!((700_000..=800_000).contains(&(w * h)) && (w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.01, "{w} x {h}");
+        assert_eq!(room((1280, 720), 2), None);
     }
 
     /// The offsets cover the pixel evenly: each quarter as often, about its

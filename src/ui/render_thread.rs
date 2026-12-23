@@ -307,7 +307,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let started = Instant::now();
         renderer.stop = sh.alert.load(Ordering::Relaxed).then(|| sh.stop.clone());
         renderer.view_kind(job.live, job.w, job.h);
-        renderer.gather = job.gather.filter(|_| job.live);
+        renderer.gather = job.gather.filter(|_| job.live).and_then(|v| crate::render::temporal::room(v, rayon::current_num_threads()));
         renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
         if renderer.stopped {
             // given up for the job that waits: nothing to show
