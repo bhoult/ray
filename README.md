@@ -344,7 +344,7 @@ Frames in these tests are a 60 Hz display's (the viewer keeps to that pace under
 
 Not covered: real mouse and keyboard input on a real desktop (the checks inject keys and buttons), the egui layout itself (looked at, not asserted), the microphone, NVENC on other hardware.
 
-`RAY_BENCH_SLICED=1` with `--bench` traces every pass as the viewer traces a still view's while someone is at the controls (the GPU's part in chunks), to measure what that costs. `RAY_PASS_LOG=1` makes the viewer log every pass on stderr (the job, its size, its mode, whether it is a moving view's, its bounces, the samples so far and added, what the GPU and the CPU each took and the GPU's share of the rows, the time since the last pass): where a frame's time goes, for a video's frames as for a view.
+`RAY_BENCH_SLICED=1` with `--bench` traces every pass as the viewer traces a still view's while someone is at the controls (the GPU's part in chunks), to measure what that costs. `RAY_GATHER_THREADS=22` gathers a moving view's frames as with that many threads, for a check held to two cores. `RAY_PASS_LOG=1` makes the viewer log every pass on stderr (the job, its size, its mode, whether it is a moving view's, its bounces, the samples so far and added, what the GPU and the CPU each took and the GPU's share of the rows, the time since the last pass): where a frame's time goes, for a video's frames as for a view.
 
 `RAY_DROP_ALL=1` with `--drop N` lets every movable object fall too (Drop all), printing when each comes to rest; `RAY_DROP_FPS` sets the frame rate the physics steps at (default 60). `--time T` sets the water's clock (its waves as at T seconds) and the stars' twinkle, and `RAY_TEST_RIPPLES="x,z,age,height;..."` adds ripples, to test moving water headless.
 

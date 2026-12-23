@@ -272,6 +272,9 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
     // RAY_PASS_LOG=1: every pass on stderr (its size, samples, what each
     // device took and its share), to see where a frame's time goes
     let log = std::env::var_os("RAY_PASS_LOG").is_some();
+    // RAY_GATHER_THREADS=n: moving frames are gathered as with n threads
+    // (a check pinned to two cores would gather none)
+    let threads = std::env::var("RAY_GATHER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(rayon::current_num_threads);
     let mut last_end: Option<Instant> = None;
     loop {
         {
@@ -307,7 +310,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let started = Instant::now();
         renderer.stop = sh.alert.load(Ordering::Relaxed).then(|| sh.stop.clone());
         renderer.view_kind(job.live, job.w, job.h);
-        renderer.gather = job.gather.filter(|_| job.live).and_then(|v| crate::render::temporal::room(v, rayon::current_num_threads()));
+        renderer.gather = job.gather.filter(|_| job.live).and_then(|v| crate::render::temporal::room(v, threads));
         renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
         if renderer.stopped {
             // given up for the job that waits: nothing to show
