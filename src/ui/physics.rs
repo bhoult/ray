@@ -552,6 +552,8 @@ pub fn throw_speed(mass: f32, charge: f32) -> f32 {
 struct Touch {
     a: usize,
     b: Option<usize>,
+    /// the compiled object of the fixed scene it touches (b: None)
+    o: u32,
     p: Vec3,
     n: Vec3,
     depth: f32,
@@ -590,6 +592,123 @@ pub struct World {
     pub budget: Option<std::time::Duration>,
     /// how much of the last step was let go, seconds (0: it kept up)
     pub let_go: f32,
+    /// what can be heard of the last step, when somebody listens (sound.rs)
+    pub heard: Option<Heard>,
+}
+
+/// What can be heard of a step (`World::step`): things striking each other,
+/// sliding and rolling, and breaking the water's surface. Times are seconds
+/// from the step's start.
+#[derive(Default)]
+pub struct Heard {
+    pub blows: Vec<Blow>,
+    pub rubs: Vec<Rubbing>,
+    pub splashes: Vec<Splash>,
+    /// how far the step has got
+    pub t: f32,
+}
+
+/// What a body touches: another (its place among the document's objects)
+/// or an object of the fixed scene (its place among the compiled ones).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Other {
+    Body(usize),
+    Fixed(u32),
+}
+
+/// Body `a` (its place among the document's objects) struck something at
+/// `v` m/s, with `m` kg behind it (the pair's, as felt at the point).
+#[derive(Clone, Copy, Debug)]
+pub struct Blow {
+    pub a: usize,
+    pub b: Other,
+    pub at: Vec3,
+    pub v: f32,
+    pub m: f32,
+    pub t: f32,
+}
+
+/// Body `a` slides at `slide` m/s, or rolls at `roll`, on something.
+#[derive(Clone, Copy, Debug)]
+pub struct Rubbing {
+    pub a: usize,
+    pub at: Vec3,
+    pub slide: f32,
+    pub roll: f32,
+    pub m: f32,
+}
+
+/// A body `size` metres across goes through the water's surface at `v` m/s.
+#[derive(Clone, Copy, Debug)]
+pub struct Splash {
+    pub at: Vec3,
+    pub v: f32,
+    pub size: f32,
+    /// it was dry before
+    pub enters: bool,
+    pub t: f32,
+}
+
+/// The slowest blow that is heard (m/s): what gravity adds to a resting
+/// body in one step is a third of it.
+const HEARD: f32 = 0.12;
+/// Blows, rubs and splashes a step keeps at most, of each (the hardest).
+const HEARD_MOST: usize = 64;
+
+/// Adds `x` to what is heard, in the faintest's place where there are as many
+/// as are kept and it is louder than that.
+fn hear<T>(list: &mut Vec<T>, x: T, loud: impl Fn(&T) -> f32) {
+    if list.len() < HEARD_MOST {
+        list.push(x);
+    } else if let Some(least) = list.iter_mut().min_by(|a, b| loud(a).total_cmp(&loud(b)))
+        && loud(least) < loud(&x)
+    {
+        *least = x;
+    }
+}
+
+impl Heard {
+    /// The contacts of a substep, before they are solved, in which gravity
+    /// added `fell` m/s to everything.
+    fn contacts(&mut self, bodies: &[Body], contacts: &[Contact], fell: f32) {
+        let least = HEARD.max(3.0 * fell);
+        for c in contacts {
+            let t = &c.t;
+            let a = &bodies[t.a];
+            let b = t.b.map(|j| &bodies[j]);
+            let (la, lb) = (t.p - a.x, b.map_or(Vec3::ZERO, |b| t.p - b.x));
+            let rel = a.velocity_at(la) - b.map_or(Vec3::ZERO, |b| b.velocity_at(lb));
+            let v = -rel.dot(t.n);
+            let k = a.k(a.q.to_mat(), la, t.n) + b.map_or(0.0, |b| b.k(b.q.to_mat(), lb, t.n));
+            let m = if k > 1e-9 { 1.0 / k } else { a.mass };
+            let other = b.map_or(Other::Fixed(t.o), |b| Other::Body(b.top));
+            if v > least {
+                // (once for the pair, whichever of the two's points it was
+                // found by, and once for the four corners of a face)
+                let same = |x: &Blow| (x.a == a.top && x.b == other) || (x.b == Other::Body(a.top) && other == Other::Body(x.a));
+                match self.blows.iter_mut().find(|x| same(x) && self.t - x.t < 0.02) {
+                    Some(x) if x.v < v => (x.v, x.m, x.at) = (v, m.max(x.m), t.p),
+                    Some(x) => x.m = x.m.max(m),
+                    None => hear(&mut self.blows, Blow { a: a.top, b: other, at: t.p, v, m, t: self.t }, |b| b.v),
+                }
+            }
+            if a.held {
+                continue;
+            }
+            // sliding: the point moves over what it touches; rolling: it does
+            // not, and the body goes on
+            let slide = (rel - t.n * rel.dot(t.n)).length();
+            let along = a.v - b.map_or(Vec3::ZERO, |b| b.v);
+            let along = (along - t.n * along.dot(t.n)).length();
+            let roll = if slide < 0.35 * along && a.w.length() * a.radius > 0.3 * along { along } else { 0.0 };
+            if slide.max(roll) > 0.1 {
+                match self.rubs.iter_mut().find(|r| r.a == a.top) {
+                    Some(r) => (r.slide, r.roll) = (r.slide.max(slide), r.roll.max(roll)),
+                    None => hear(&mut self.rubs, Rubbing { a: a.top, at: t.p, slide, roll, m: a.mass }, |r| r.slide.max(r.roll)),
+                }
+            }
+        }
+    }
 }
 
 impl World {
@@ -622,6 +741,9 @@ impl World {
     /// Advances every body by `dt` seconds. `wake(object)` turns a resting
     /// scene object that got hit into a body (None: it stays put).
     pub fn step(&mut self, scene: &Scene, s: &Settings, dt: f32, wake: &mut dyn FnMut(u32) -> Option<Body>) {
+        if let Some(h) = &mut self.heard {
+            *h = Heard::default();
+        }
         if self.bodies.is_empty() {
             return;
         }
@@ -692,7 +814,12 @@ impl World {
                 gravity: ctx.scene.gravity,
             };
             for b in &mut self.bodies {
+                let dry = b.wet <= 0.0;
                 if let Some(amp) = b.float(&w, h, self.time) {
+                    if let Some(heard) = &mut self.heard {
+                        let x = Splash { at: Vec3::new(b.x.x, level, b.x.z), v: b.v.length(), size: b.radius * 2.0, enters: dry, t: heard.t };
+                        hear(&mut heard.splashes, x, |s| s.v * s.size);
+                    }
                     made.push(Ripple { x: b.x.x, z: b.x.z, t0: self.time, amp });
                 }
             }
@@ -702,6 +829,9 @@ impl World {
             }
         }
         self.time += h;
+        if let Some(heard) = &mut self.heard {
+            heard.t += h;
+        }
         let mut touches = Vec::new();
         // against the fixed scene (a carried body passes through it, but still
         // wakes what it touches). What gets hit joins in at once, in another
@@ -740,6 +870,7 @@ impl World {
                             touches.push(Touch {
                                 a: i,
                                 b: None,
+                                o: ww[k] as u32,
                                 p: pw.lane(k),
                                 n: g.lane(k),
                                 depth: dd[k],
@@ -799,6 +930,7 @@ impl World {
                             touches.push(Touch {
                                 a: i,
                                 b: Some(j),
+                                o: 0,
                                 p: pw.lane(k),
                                 n: gw.lane(k),
                                 depth: dd[k],
@@ -811,6 +943,9 @@ impl World {
             }
         }
         let contacts = merge(&touches);
+        if let Some(heard) = &mut self.heard {
+            heard.contacts(&self.bodies, &contacts, ctx.scene.gravity.abs() * h);
+        }
         let mut touched = vec![false; self.bodies.len()];
         for c in &contacts {
             touched[c.t.a] = true;
@@ -1265,7 +1400,7 @@ mod tests {
                         // (normals about three axes: three surfaces a pair, and strays)
                         let axis = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)][(rnd() * 3.0) as usize % 3];
                         let n = (axis + Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5) * 0.7).normalize();
-                        touches.push(Touch { a, b, p: Vec3::new(rnd(), rnd(), rnd()), n, depth: rnd() * 0.01 - 0.005, mu: rnd(), e: rnd() });
+                        touches.push(Touch { a, b, o: 0, p: Vec3::new(rnd(), rnd(), rnd()), n, depth: rnd() * 0.01 - 0.005, mu: rnd(), e: rnd() });
                     }
                 }
             }
@@ -1306,6 +1441,41 @@ mod tests {
             let (radius, _) = body(node.clone(), 1e3);
             assert!(radius.is_some_and(|r| r.is_finite() && r > 300.0 && r < 3000.0), "{name} scaled 1000: radius {radius:?}");
         }
+    }
+
+    /// What a listener is told of a dropped box: the blow of its landing,
+    /// at about the speed it fell to, a few smaller ones, and then nothing
+    /// while it rests; and of the same box pushed along the floor, that it
+    /// slides.
+    #[test]
+    fn a_landing_is_heard_once() {
+        let (scene, mut w) = world(serde_json::json!([{ "type": "plane" }, { "type": "box", "position": [0, 2.5, 0], "size": [1, 1, 1] }]), serde_json::json!({}), &[1]);
+        w.heard = Some(Heard::default());
+        let s = Settings::default();
+        let mut blows: Vec<(f32, f32)> = Vec::new();
+        for f in 0..240 {
+            w.step(&scene, &s, 1.0 / 60.0, &mut |_| None);
+            blows.extend(w.heard.as_ref().unwrap().blows.iter().map(|b| (f as f32 / 60.0 + b.t, b.v)));
+        }
+        let hardest = blows.iter().map(|b| b.1).fold(0.0, f32::max);
+        assert!((4.0..8.0).contains(&hardest), "{blows:?}");
+        assert!(blows.len() < 25, "{} blows", blows.len());
+        assert!(blows.iter().all(|b| b.0 < 2.5), "it is heard at rest: {blows:?}");
+        w.bodies[0].v = Vec3::new(3.0, 0.0, 0.0);
+        w.step(&scene, &s, 1.0 / 60.0, &mut |_| None);
+        assert!(w.heard.as_ref().unwrap().rubs.iter().any(|r| r.slide > 1.0));
+    }
+
+    /// Of more than a step keeps, the hardest are heard, whenever they came.
+    #[test]
+    fn the_hardest_are_heard() {
+        let mut list = Vec::new();
+        for k in 0..HEARD_MOST * 2 {
+            hear(&mut list, k as f32, |v| *v);
+        }
+        hear(&mut list, 0.5, |v| *v);
+        assert_eq!(list.len(), HEARD_MOST);
+        assert!(list.iter().all(|v| *v >= HEARD_MOST as f32), "{list:?}");
     }
 
     /// A box dropped onto the floor comes to rest on it, flat, and sleeps.
