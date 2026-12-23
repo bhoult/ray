@@ -11,6 +11,7 @@ pub mod nurbs;
 pub mod pattern;
 mod post;
 pub mod shade;
+pub mod temporal;
 pub mod trace;
 pub mod vm;
 pub mod volume;
@@ -54,6 +55,10 @@ const SLICE_MS: f32 = 25.0;
 /// The fewest bands of a chunk.
 const SLICE_BANDS: usize = 8;
 
+/// A view in motion that does not change (the next is late): its frames are
+/// gathered (temporal.rs) this many times, and then it is done.
+const GATHERED_ALIKE: u32 = 2 * temporal::PHASES as u32;
+
 /// How urgently a newer view waits (`Renderer::stop`): one that starts the
 /// image anew ends a pass that only adds samples to the old one; one of a
 /// view in motion ends a still view's first pass too.
@@ -92,6 +97,9 @@ pub struct Ctx<'a> {
     /// depth of field: the lens's radius and the distance in focus, metres
     /// (zeros: a pinhole)
     pub lens: [f32; 2],
+    /// a frame gathered with others (temporal.rs): which of its round, 1 on
+    /// (0: one of its own)
+    pub phase: u32,
 }
 
 impl Ctx<'_> {
@@ -535,6 +543,13 @@ pub struct Renderer {
     apart: bool,
     /// the view in hand is one in motion: its first pass is never given up
     live: bool,
+    /// a view in motion: the size the view has, for its frames to be
+    /// gathered into a picture of (about) that size (temporal.rs). None:
+    /// each frame is shown as it is
+    pub gather: Option<(usize, usize)>,
+    gathered: temporal::Temporal,
+    /// the last pass's picture is the gathered one (`picture`)
+    of_many: bool,
     /// how urgently a newer view waits (STOP_SAMPLES, STOP_STILL; 0: none
     /// does), set from another thread while a pass runs: the pass is then
     /// traced in slices and given up between two of them (`stopped`). None:
@@ -584,6 +599,9 @@ impl Default for Renderer {
             other: (None, None, 0),
             apart: false,
             live: false,
+            gather: None,
+            gathered: Default::default(),
+            of_many: false,
             stop: None,
             stopped: false,
             pixel_ms: 0.0,
@@ -800,7 +818,7 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     let lamp = ctx.lamp;
     w.extend([lamp.x.to_bits(), lamp.y.to_bits(), lamp.z.to_bits(), ctx.s.headlight_reach.max(1e-4).to_bits()]);
     let fine = c.fine;
-    w.extend([fine.x.to_bits(), fine.y.to_bits(), fine.z.to_bits(), 0]);
+    w.extend([fine.x.to_bits(), fine.y.to_bits(), fine.z.to_bits(), ctx.phase]);
     // (the haze as the render settings make it)
     w.extend([e.haze_col.x.to_bits(), e.haze_col.y.to_bits(), e.haze_col.z.to_bits(), (e.haze * s.haze_strength.max(0.0)).to_bits()]);
     w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), 0]);
@@ -1008,6 +1026,11 @@ impl Renderer {
         }
     }
 
+    /// The last pass's picture: its frame, or the one it was gathered into.
+    pub fn picture(&self) -> Option<&Frame> {
+        if self.of_many { self.gathered.frame.as_ref() } else { self.frame.as_ref() }
+    }
+
     /// Renders `w` x `h` pixels of `scene` from `cam`. `scene_id` changes when
     /// the scene does (a reload, an edit); moving water (`waves`) restarts the
     /// accumulation every frame.
@@ -1037,7 +1060,12 @@ impl Renderer {
         cam.setup(w as u32, h as u32);
         let key = Key { pose: cam.pose(), s: s.trace_key(), env: scene.env, w, h, scene_id, waves: waves.clone(), timed: view.heat || view.profile };
         let debug = !matches!(s.mode, Mode::Direct | Mode::PathTrace);
-        let accumulate = s.accumulate && !debug;
+        // a frame of a view in motion, gathered with the ones before
+        let gather = self.gather.filter(|_| self.live && !debug && !view.heat && s.spp <= 1 && scene.objects.len() <= temporal::MOST_OBJECTS).and_then(|v| temporal::size(v, (w, h)));
+        if gather.is_none() && self.of_many {
+            self.gathered.forget();
+        }
+        let accumulate = s.accumulate && !debug && gather.is_none();
         // (the cost heat map just turned on: its plane has nothing in it,
         // and a pass is traced to fill it, the CPU's alone, whether or not
         // the view had all its samples: one more of them, added to what was
@@ -1048,7 +1076,19 @@ impl Renderer {
         // not accumulating, a frame of an unchanged view is the same frame
         // again (the same jitter and seeds): done once it is traced (the
         // debug views ran CPU and GPU flat out redrawing it)
-        let done = !accumulate && self.key.as_ref() == Some(&key) && self.samples > 0 && !heat_new;
+        // (gathered: once it has gone round often enough)
+        let same = self.key.as_ref() == Some(&key) && self.samples > 0;
+        let done = !accumulate && same && !heat_new && (gather.is_none() || (self.of_many && self.gathered.rounds >= GATHERED_ALIKE));
+        let phase = if gather.is_some() && !done { self.gathered.begin(same) } else { 0 };
+        let full = cam;
+        // (hits as near as the gathered picture's pixels want them: at the
+        // frame's own, everything is fatter by a part of its large pixels)
+        let fine = gather.map_or(1.0, |(gw, _)| w as f32 / gw as f32);
+        if phase > 0 {
+            let [x, y] = temporal::offset(phase);
+            cam.bx += x * cam.kx;
+            cam.by += y * cam.ky;
+        }
         if fresh && !done {
             self.samples = 0;
         }
@@ -1064,8 +1104,9 @@ impl Renderer {
         // (a pass that traces nothing keeps the last one's)
         let mut focus = if s.aperture > 0.0 && !debug { self.stats.focus } else { 0.0 };
         let mut cpu_pixels = (frame.pw * frame.ph) as f32;
+        let pixels = cpu_pixels;
         if !converged {
-            let cone = cam.pixel_angle * s.detail.max(0.05);
+            let cone = cam.pixel_angle * fine * s.detail.max(0.05);
             // depth of field (not in the views that show one thing a pixel)
             if s.aperture > 0.0 && !debug {
                 focus = focus_of(scene, &cam, s);
@@ -1073,7 +1114,7 @@ impl Renderer {
             let lens = [s.aperture.max(0.0) * focus, focus];
             let tables = anchors(scene, &cam);
             let detail = fractal_detail(scene, &cam, s, cone, &tables);
-            let mut ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone, profile: view.profile, waves, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens };
+            let mut ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone, profile: view.profile, waves, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens, phase };
             ctx.lamp = shade::lamp(&ctx);
             // the cost view: the prices, measured as the view starts anew
             let ramp_at;
@@ -1286,13 +1327,24 @@ impl Renderer {
         }
         let trace_ms = t0.elapsed().as_secs_f32() * 1000.0;
         let t1 = Instant::now();
-        let pixels = (frame.pw * frame.ph) as f32;
+        self.of_many = gather.is_some();
+        if let Some(size) = gather.filter(|_| !converged) {
+            self.gathered.gather(frame, &full, scene, scene_id, size);
+        }
+        // (from here on the picture to be shown)
+        let frame = match (&mut self.gathered.frame, gather) {
+            (Some(f), Some(_)) => f,
+            _ => frame,
+        };
+        let cone = full.pixel_angle * fine * s.detail.max(0.05);
+        cam = full;
+        cam.setup(frame.w as u32, frame.h as u32);
         let heat_max = (cycles as f32 / cpu_pixels * 3.0).max(1.0);
         if debug {
             post::plain(frame, s.mode == Mode::Albedo);
         } else {
-            let tw = view.twinkle.filter(|_| s.twinkle).map(|time| post::Twinkle { cam: &cam, env: &scene.env, cone: cam.pixel_angle * s.detail.max(0.05), time });
-            post::run(s, frame, s.edge_aa && self.samples < 4, tw.as_ref());
+            let tw = view.twinkle.filter(|_| s.twinkle).map(|time| post::Twinkle { cam: &cam, env: &scene.env, cone, time });
+            post::run(s, frame, s.edge_aa && self.samples < 4 && gather.is_none(), tw.as_ref());
         }
         if view.heat {
             post::heat(frame, heat_max);
@@ -1463,11 +1515,11 @@ fn render_rows(
                 };
                 let smp = match ctx.s.mode {
                     Mode::Direct => {
-                        let mut rng = Rng8::new(pix, sample);
+                        let mut rng = Rng8::new(pix, sample + ctx.phase);
                         shade::direct(ctx, regs, &mut rng, o, d, ctx.cone)
                     }
                     Mode::PathTrace => {
-                        let mut rng = Rng8::new(pix, sample);
+                        let mut rng = Rng8::new(pix, sample + ctx.phase);
                         shade::path(ctx, regs, &mut rng, o, d, ctx.cone)
                     }
                     m => shade::debug(ctx, regs, o, d, ctx.cone, m),
@@ -1477,7 +1529,7 @@ fn render_rows(
                 sum += V8::new(clean(smp.col.x), clean(smp.col.y), clean(smp.col.z));
                 if k == 0 {
                     st = smp.steps;
-                    ids = smp.obj;
+                    ids = if ctx.phase > 0 { temporal::pack(smp.obj, smp.t) } else { smp.obj };
                 }
             }
             let c = [sum.x, sum.y, sum.z];
@@ -1628,7 +1680,7 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
     // once, and the wheel and WASD, which step by its distance, stood still)
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2] };
+    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     // (from the camera: `fine` from the anchor, Camera::fine)
     let od = o - cam.pos + if o == cam.pos { cam.fine } else { Vec3::ZERO };
@@ -1649,7 +1701,7 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
 pub fn view_query<R>(scene: &Scene, cam: &Camera, s: &Settings, f: impl FnOnce(&Ctx, &mut vm::Regs) -> R) -> R {
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2] };
+    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     f(&ctx, &mut regs)
 }
@@ -1657,7 +1709,7 @@ pub fn view_query<R>(scene: &Scene, cam: &Camera, s: &Settings, f: impl FnOnce(&
 /// A Ctx for queries outside rendering (physics).
 pub fn query<R>(scene: &Scene, s: &Settings, f: impl FnOnce(&Ctx, &mut vm::Regs) -> R) -> R {
     let cam = Camera::default();
-    let ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone: 0.001, profile: false, waves: STILL, detail: &[], lamp: Vec3::ZERO, anchor: cam.pos, tables: &[], prices: &[], lens: [0.0; 2] };
+    let ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone: 0.001, profile: false, waves: STILL, detail: &[], lamp: Vec3::ZERO, anchor: cam.pos, tables: &[], prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     f(&ctx, &mut regs)
 }
@@ -2719,6 +2771,182 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A view in motion gathered over its frames (temporal.rs): nearer the
+    /// still view than a frame alone, on either device; at rest once it has
+    /// gone round often enough; and a ball that moved leaves nothing behind
+    /// where it was, nor does a turn of the camera.
+    #[test]
+    fn a_moving_view_is_gathered() {
+        let ball = |x: f32| {
+            scene(serde_json::json!({ "environment": { "preset": "golden" }, "objects": [
+                { "type": "plane", "material": { "color": [0.7, 0.7, 0.7], "color2": [0.3, 0.3, 0.3], "texture": "checker", "space": "world" } },
+                { "type": "sphere", "radius": 0.5, "position": [x, 0.6, 0], "material": { "color": [0.9, 0.1, 0.1] } },
+                { "type": "box", "size": [0.5, 1.5, 0.5], "position": [0.4, 0.75, -2] }
+            ] }))
+        };
+        let (w, h, cw, ch) = (240, 136, 96, 54);
+        let start = Camera::new(Vec3::new(0.0, 1.2, 4.0), 0.0, -0.15, 55.0);
+        for device in [Device::Cpu, Device::Gpu] {
+            let mut live = Renderer::new();
+            let mut whole = Renderer::new();
+            if device == Device::Gpu {
+                match (Gpu::headless(), Gpu::headless()) {
+                    (Ok(a), Ok(b)) => (live.gpu, whole.gpu) = (Some(a), Some(b)),
+                    _ => return eprintln!("no GPU: only the CPU is checked"),
+                }
+            }
+            let s = Settings { device, ..Settings::default() };
+            let step = |r: &mut Renderer, sc: &Scene, cam: &Camera, id: u64| {
+                r.view_kind(true, cw, ch);
+                r.gather = Some((w, h));
+                r.render(sc, cam, &s, cw, ch, id, &View::default(), STILL);
+                assert_eq!((r.picture().unwrap().w, r.picture().unwrap().h), (w, h));
+            };
+            let far = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>().sqrt() / (a.len() as f64).sqrt();
+            let mut truth = |sc: &Scene, cam: &Camera, id: u64| whole.render(sc, cam, &Settings { spp: 32, ..s }, w, h, id, &View::default(), STILL).rgba();
+            // standing still, from a frame alone to a gathered one
+            let one = ball(-0.8);
+            let still = truth(&one, &start, 1);
+            step(&mut live, &one, &start, 1);
+            let first = far(&live.picture().unwrap().rgba(), &still);
+            let mut n = 0;
+            while live.stats.traced {
+                step(&mut live, &one, &start, 1);
+                n += 1;
+                assert!(n < 100, "it goes on for ever");
+            }
+            let last = far(&live.picture().unwrap().rgba(), &still);
+            assert!(last < first * 0.6, "{device:?}: {last:.2} from the still view gathered, {first:.2} at first");
+            // the ball goes to the other side, and what it hid is there
+            let two = ball(0.9);
+            for _ in 0..12 {
+                step(&mut live, &two, &start, 2);
+            }
+            let moved = far(&live.picture().unwrap().rgba(), &truth(&two, &start, 2));
+            assert!(moved < first * 0.8, "{device:?}: {moved:.2} from the still view after the ball moved, {first:.2} a frame alone");
+            // and turning
+            let mut cam = start;
+            for _ in 0..12 {
+                cam.yaw += 0.01;
+                step(&mut live, &two, &cam, 2);
+            }
+            let turned = far(&live.picture().unwrap().rgba(), &truth(&two, &cam, 2));
+            assert!(turned < first * 0.8, "{device:?}: {turned:.2} from the still view turning, {first:.2} a frame alone");
+        }
+    }
+
+    /// How near the gathered moving view (temporal.rs) is to the still view,
+    /// against its frames shown alone, on saved scenes: standing still,
+    /// turning, sliding sideways and with an object moving. A helper, run by
+    /// hand: RAY_GATHER_SCENES=name,name, RAY_GATHER_OUT=folder for the
+    /// pictures (still view | a frame alone | gathered).
+    #[test]
+    #[ignore = "a measurement, run by hand"]
+    fn gathered_quality() {
+        let names = std::env::var("RAY_GATHER_SCENES").unwrap_or_else(|_| "showcase,island".into());
+        let out = std::env::var("RAY_GATHER_OUT").ok();
+        let (w, h) = (640usize, 360usize);
+        let share: f32 = std::env::var("RAY_GATHER_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.4);
+        let (cw, ch) = ((w as f32 * share) as usize, (h as f32 * share) as usize);
+        let mut id = 0;
+        for name in names.split(',') {
+            let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("saves/{name}.json")).unwrap()).unwrap();
+            let s = doc.get("render").map(|r| Settings::from_json(r).unwrap()).unwrap_or_default();
+            let s = Settings { device: Device::Gpu, mode: Mode::Direct, spp: 1, bounces: s.moving_bounces(), ..s };
+            let mut cache = TerrainCache::default();
+            // (what moves: the first sphere)
+            let mover = doc["objects"].as_array().unwrap().iter().position(|o| o["type"] == "sphere" && o.get("position").is_some());
+            for case in ["still", "turning", "sliding", "object"] {
+                let mut live = Renderer::new();
+                live.gpu = Some(Gpu::headless().unwrap());
+                let sc = Scene::from_value(&doc, &mut cache).unwrap();
+                let start = Camera::new(sc.camera.pos, sc.camera.yaw, sc.camera.pitch, sc.camera.fov);
+                let (mut cam, mut now, mut ms) = (start, sc, Vec::new());
+                const FRAMES: usize = 40;
+                let mut traced = Vec::new();
+                let gather = |live: &mut Renderer, now: &Scene, cam: &Camera, id: u64| {
+                    live.view_kind(true, cw, ch);
+                    live.gather = Some((w, h));
+                    live.render(now, cam, &s, cw, ch, id, &View::default(), STILL);
+                    live.stats.post_ms
+                };
+                id += 1;
+                for f in 0..FRAMES {
+                    match case {
+                        "turning" => cam.yaw = start.yaw + 0.008 * f as f32,
+                        "sliding" => {
+                            cam = start;
+                            cam.fly(Vec3::new(0.05 * f as f32, 0.0, 0.0));
+                        }
+                        "object" if mover.is_some() => {
+                            let p = &mut doc["objects"][mover.unwrap()]["position"][0];
+                            *p = serde_json::json!(p.as_f64().unwrap() + 0.03);
+                            now = Scene::from_value(&doc, &mut cache).unwrap();
+                            id += 1;
+                        }
+                        _ => {}
+                    }
+                    ms.push(gather(&mut live, &now, &cam, id));
+                    traced.push(live.stats.trace_ms);
+                }
+                assert!(live.of_many);
+                let many = live.picture().unwrap().rgba();
+                // the frame alone, as it was shown
+                live.gather = None;
+                live.frame = None;
+                live.render(&now, &cam, &s, cw, ch, id, &View::default(), STILL);
+                let mut lone: Vec<f32> = (0..15)
+                    .map(|k| {
+                        live.render(&now, &cam, &Settings { accumulate: false, exposure: 1.0 + k as f32 * 1e-6, max_steps: s.max_steps + k % 2, ..s }, cw, ch, id, &View::default(), STILL);
+                        live.stats.trace_ms
+                    })
+                    .collect();
+                live.render(&now, &cam, &s, cw, ch, id, &View::default(), STILL);
+                lone.sort_by(f32::total_cmp);
+                traced.sort_by(f32::total_cmp);
+                let alone = live.frame.as_ref().unwrap().rgba();
+                let mut still = Renderer::new();
+                still.gpu = live.gpu.take();
+                still.render(&now, &cam, &Settings { spp: 64, ..s }, w, h, id, &View::default(), STILL);
+                let truth = still.frame.as_ref().unwrap().rgba();
+                // stretched bilinearly, as the window does
+                let mut stretched = vec![255u8; w * h * 4];
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = |v: usize, n: usize, m: usize| {
+                            let u = ((v as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, m as f32 - 1.0);
+                            (u as usize, (u as usize + 1).min(m - 1), u.fract())
+                        };
+                        let ((x0, x1, fx), (y0, y1, fy)) = (at(x, w, cw), at(y, h, ch));
+                        for c in 0..3 {
+                            let g = |x: usize, y: usize| alone[(y * cw + x) * 4 + c] as f32;
+                            let v = (g(x0, y0) * (1.0 - fx) + g(x1, y0) * fx) * (1.0 - fy) + (g(x0, y1) * (1.0 - fx) + g(x1, y1) * fx) * fy;
+                            stretched[(y * w + x) * 4 + c] = v.round() as u8;
+                        }
+                    }
+                }
+                let rms = |a: &[u8]| (a.iter().zip(&truth).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>() / (w * h * 3) as f64).sqrt();
+                // (the differences between neighbours: how sharp)
+                let sharp = |a: &[u8]| a.chunks_exact(w * 4).flat_map(|r| r.windows(5).map(|p| p[0].abs_diff(p[4]) as f64)).sum::<f64>() / sharpness(&truth, w);
+                ms.sort_by(f32::total_cmp);
+                println!("{name:12} {case:8} from the still view: alone {:5.2}, gathered {:5.2}; sharpness of its {:.2}, {:.2}; trace {:.1} ms alone, {:.1} gathered; gathering and post {:.2} ms at best on {} threads", rms(&stretched), rms(&many), sharp(&stretched), sharp(&many), lone[7], traced[traced.len() / 2], ms[0], rayon::current_num_threads());
+                if let Some(dir) = &out {
+                    let mut all = vec![255u8; w * h * 12];
+                    for y in 0..h {
+                        for (k, p) in [&truth, &stretched, &many].into_iter().enumerate() {
+                            all[(y * w * 3 + k * w) * 4..][..w * 4].copy_from_slice(&p[y * w * 4..][..w * 4]);
+                        }
+                    }
+                    write_png(&std::path::Path::new(dir).join(format!("{name}-{case}.png")), w * 3, h, &all).unwrap();
+                }
+            }
+        }
+    }
+
+    fn sharpness(a: &[u8], w: usize) -> f64 {
+        a.chunks_exact(w * 4).flat_map(|r| r.windows(5).map(|p| p[0].abs_diff(p[4]) as f64)).sum()
     }
 
     /// The GPU draws what the CPU does: small scenes of every kind of thing

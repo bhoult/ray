@@ -177,6 +177,10 @@ pub struct Settings {
     /// 19.6 ms where 4 take 12.9), and little of what it adds shows while
     /// the view moves. All of `bounces` again when it stops
     pub motion_bounces: u32,
+    /// while the view or the scene changes, its frames are gathered into a
+    /// picture of the view's own size (render/temporal.rs): what stands
+    /// still turns sharp, edges are smooth
+    pub motion_gather: bool,
     /// water waves move (the picture never settles while there is water)
     pub animate_water: bool,
     // ---- post: no accumulation restart
@@ -253,6 +257,7 @@ impl Default for Settings {
             motion_fps: MotionRate::Display,
             motion_direct: true,
             motion_bounces: 4,
+            motion_gather: true,
             animate_water: false,
             exposure: 1.0,
             bloom: true,
@@ -305,6 +310,7 @@ impl Settings {
             motion_fps: MotionRate::Display,
             motion_direct: true,
             motion_bounces: 4,
+            motion_gather: true,
             device: Device::Both,
             ..*self
         }

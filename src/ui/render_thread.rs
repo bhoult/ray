@@ -37,6 +37,9 @@ pub struct Job {
     /// the view or the scene is changing (another job follows shortly): drawn
     /// once, in the moving view's frame, and never given up for a newer one
     pub live: bool,
+    /// a view in motion: the size its frames are gathered into a picture of
+    /// (render/temporal.rs; None: each is shown as it is)
+    pub gather: Option<(usize, usize)>,
     /// only the finished image is of use (a steady recording's frame, a
     /// screenshot rendered whole): the passes before it go to the window
     /// SHOW_EVERY apart at most
@@ -46,7 +49,7 @@ pub struct Job {
 impl Job {
     /// Whether two jobs render the same image.
     pub fn same(&self, b: &Job) -> bool {
-        self.live == b.live && self.whole == b.whole && self.s == b.s && self.view == b.view && self.same_trace(b)
+        self.live == b.live && self.gather == b.gather && self.whole == b.whole && self.s == b.s && self.view == b.view && self.same_trace(b)
     }
 
     /// Whether two jobs trace the same image: one goes on gathering samples
@@ -67,6 +70,8 @@ impl Job {
 pub struct Output {
     /// shared with the texture and screenshots (no copies)
     pub image: Arc<egui::ColorImage>,
+    /// the pixels traced (the image has more where frames are gathered)
+    pub drawn: [usize; 2],
     pub stats: FrameStats,
     /// per scene object
     pub costs: Vec<ObjCost>,
@@ -302,13 +307,14 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let started = Instant::now();
         renderer.stop = sh.alert.load(Ordering::Relaxed).then(|| sh.stop.clone());
         renderer.view_kind(job.live, job.w, job.h);
+        renderer.gather = job.gather.filter(|_| job.live);
         renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
         if renderer.stopped {
             // given up for the job that waits: nothing to show
             sh.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let frame = renderer.frame.as_ref().unwrap();
+        let frame = renderer.picture().unwrap();
         let traced = renderer.stats.traced;
         if log {
             let st = renderer.stats;
@@ -350,6 +356,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             unsafe { pixels.set_len(n) };
             let out = Output {
                 image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
+                drawn: [job.w.max(8), job.h.max(8)],
                 stats: renderer.stats,
                 costs: renderer.costs.clone(),
                 prices: renderer.prices.clone(),

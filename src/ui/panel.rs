@@ -156,6 +156,13 @@ impl App {
                 style::slider_if(ui, s.fast_motion, "moving resolution", tip, &mut s.motion_scale, 0.25..=1.0, false);
                 style::check_if(
                     ui,
+                    s.fast_motion,
+                    "moving: gather frames",
+                    "While the view or the scene changes, its frames, each drawn a fraction of a pixel aside, are gathered into a picture of the view's own size: what stands still turns sharp within a few frames, and edges are smooth. What moves, and its shadow and reflections, is held to the newest frame. Off: every frame is shown alone, stretched over the view.",
+                    &mut s.motion_gather,
+                );
+                style::check_if(
+                    ui,
                     s.mode == Mode::PathTrace,
                     "moving: direct light",
                     "While the view or the scene changes, a path-traced view is drawn with direct light only: a single path-traced sample a pixel is all speckle, direct light is clean and quicker. It is path traced again as soon as everything stops (Z holds a scene still that never does). Off: path traced while moving too. (Path-traced mode only.)",

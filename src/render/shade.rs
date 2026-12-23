@@ -81,6 +81,8 @@ pub struct Sample {
     pub steps: I8,
     /// the object the primary ray hit (-1: sky)
     pub obj: I8,
+    /// how far away
+    pub t: F8,
 }
 
 /// Eight independent random streams (counter-based: a hashed counter).
@@ -935,7 +937,7 @@ fn clouded_sky(hit: &trace::Hit, through: F8, obj: I8) -> I8 {
 pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32) -> Sample {
     let s = ctx.s;
     let env = ctx.env;
-    let mut out = Sample { col: V8::zero(), steps: I8::zero(), obj: I8::splat(-1) };
+    let mut out = Sample { col: V8::zero(), steps: I8::zero(), obj: I8::splat(-1), t: F8::splat(BIG) };
     let mut path = Path::new(ctx, o, d);
     let mut col = V8::zero();
     for bounce in 0..=s.bounces {
@@ -943,6 +945,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
         if bounce == 0 {
             out.steps = hit.steps;
             out.obj = hit.obj;
+            out.t = hit.t;
         }
         let clear = path.through_clouds(ctx, &hit, &mut col, rng);
         if bounce == 0 {
@@ -1109,7 +1112,7 @@ fn headlight(ctx: &Ctx, regs: &mut Regs, sf: &Surf, nf: V8, lm: M8) -> V8 {
 /// Monte Carlo path tracing.
 pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32) -> Sample {
     let s = ctx.s;
-    let mut out = Sample { col: V8::zero(), steps: I8::zero(), obj: I8::splat(-1) };
+    let mut out = Sample { col: V8::zero(), steps: I8::zero(), obj: I8::splat(-1), t: F8::splat(BIG) };
     let mut path = Path::new(ctx, o, d);
     let mut col = V8::zero();
     let mut disk = M8::all_true();
@@ -1123,6 +1126,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
         if bounce == 0 {
             out.steps = hit.steps;
             out.obj = hit.obj;
+            out.t = hit.t;
         }
         let clear = path.through_clouds(ctx, &hit, &mut col, rng);
         if bounce == 0 {
@@ -1254,7 +1258,7 @@ pub fn debug(ctx: &Ctx, regs: &mut Regs, o: V8, d: V8, cone: f32, mode: Mode) ->
             }
         }
     };
-    Sample { col, steps: hit.steps, obj: hit.obj }
+    Sample { col, steps: hit.steps, obj: hit.obj, t: hit.t }
 }
 
 trait AndMask {
