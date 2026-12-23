@@ -1442,7 +1442,8 @@ fn time_of_day(env: &mut Env, h: f32, e: &json::EnvDef, sun_level: f32, sky_ligh
     let sunset_hor = Vec3::new(1.0, 0.42, 0.18) * (env.sky_hor.length() * 0.8);
     env.sky_hor = (env.sky_hor + (sunset_hor - env.sky_hor) * warm) * dim;
     env.sky_zen = (env.sky_zen + (Vec3::new(0.06, 0.09, 0.22) - env.sky_zen) * (1.0 - day)) * dim;
-    env.fog_col = (env.fog_col + (sunset_hor * 0.6 - env.fog_col) * warm) * dim;
+    // (no sunset in the fog either where there is no sky)
+    env.fog_col = (env.fog_col + (sunset_hor * (0.6 * sky_light) - env.fog_col) * warm) * dim;
     // the sky's light: warm while the sun is low (the glow around it lights
     // the shadows too), then the blue of night
     let amb = env.amb_col.length();

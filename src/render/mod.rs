@@ -2759,10 +2759,12 @@ mod tests {
             // f32 does not hold)
             ("foam", serde_json::json!([{ "type": "terrain", "size": 60, "resolution": 64, "height": 1.5, "base": 2.6 }, { "type": "water", "level": 3.1, "waves": 2.4 }]),
                 Vec3::new(0.0, 6.0, 12.0), -0.5),
-            // (no water: things that wear its texture, one of them opaque)
+            // (no water: things that wear its texture, one of them opaque. Not
+            // a closed one that is clear: the waves' slope is not its own, and
+            // its rays start on the wrong side of it, on either device)
             ("water texture", serde_json::json!([{ "type": "terrain", "size": 60, "resolution": 64, "height": 1, "base": 0.5 },
                 { "type": "box", "size": [3, 1, 3], "position": [-1.8, 1.6, 0], "material": { "color": [0.6, 0.2, 0.2], "texture": "water" } },
-                { "type": "sphere", "radius": 1.2, "position": [1.6, 2.2, 0], "material": { "color": [0.9, 0.9, 0.9], "transmission": 1, "ior": 1.33, "texture": "water" } }
+                { "type": "plane", "offset": 0.9, "material": { "color": [0.9, 0.9, 0.9], "transmission": 1, "ior": 1.33, "texture": "water" } }
             ]), Vec3::new(0.0, 3.4, 5.0), -0.35),
             ("night", serde_json::json!([floor.clone(), { "type": "sphere", "radius": 0.6, "position": [0, 0.6, 0] }]), Vec3::new(0.0, 1.2, 4.0), 0.5),
             ("under water", serde_json::json!([{ "type": "water", "waves": 0.3 }, { "type": "box", "size": [2, 2, 2], "position": [0, -3, -6] }]),
