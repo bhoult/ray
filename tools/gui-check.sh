@@ -83,7 +83,8 @@ from PIL import Image
 im = Image.open('$tmp/window-look.png').convert('RGB')
 w, h = im.size
 v = im.crop((int(w*.35), int(h*.35), int(w*.65), int(h*.6)))
-print(sum(max(p)-min(p) > 24 for p in v.getdata()) * 100 // (v.width * v.height))")
+b = v.tobytes()
+print(sum(max(b[i:i+3])-min(b[i:i+3]) > 24 for i in range(0, len(b), 3)) * 100 // (v.width * v.height))")
 if [ "${noir:-99}" -le 3 ]; then pass "the Noir look takes the colour out ($noir% coloured)"; else fail "the Noir look: ${noir:-?}% of the view still coloured"; fi
 
 # game mode in deep water: it floats with three quarters of it under
