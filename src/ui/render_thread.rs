@@ -275,6 +275,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
     // RAY_GATHER_THREADS=n: moving frames are gathered as with n threads
     // (a check pinned to two cores would gather none)
     let threads = std::env::var("RAY_GATHER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(rayon::current_num_threads);
+    let mut room = crate::render::temporal::Room::new(threads);
     let mut last_end: Option<Instant> = None;
     loop {
         {
@@ -310,7 +311,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let started = Instant::now();
         renderer.stop = sh.alert.load(Ordering::Relaxed).then(|| sh.stop.clone());
         renderer.view_kind(job.live, job.w, job.h);
-        renderer.gather = job.gather.filter(|_| job.live).and_then(|v| crate::render::temporal::room(v, threads));
+        renderer.gather = job.gather.filter(|_| job.live).and_then(|v| room.of(v));
         renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
         if renderer.stopped {
             // given up for the job that waits: nothing to show
@@ -319,6 +320,9 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         }
         let frame = renderer.picture().unwrap();
         let traced = renderer.stats.traced;
+        if job.live && traced && job.gather.is_some() {
+            room.frame(if renderer.of_many() { frame.w * frame.h } else { 0 }, renderer.stats.post_ms);
+        }
         if log {
             let st = renderer.stats;
             let since = last_end.map_or(0.0, |t| (started - t).as_secs_f32() * 1000.0);
@@ -377,7 +381,8 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         if traced {
             sample_ms = started.elapsed().as_secs_f32() * 1000.0 / s.spp.clamp(1, 64) as f32;
             // (its first pass: left alone that long, it gathers samples)
-            if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) {
+            // (a gathered view's: the first of its frames)
+            if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) && renderer.rounds() == 0 {
                 linger = Some(Instant::now() + LINGER);
             }
         }

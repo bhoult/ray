@@ -121,6 +121,8 @@ pub struct Temporal {
     /// the last frame's objects and distances (`pack`), its camera, size
     seen: Vec<i32>,
     last: Option<(Camera, usize, usize)>,
+    /// and how far aside of its pixels' middles it sampled
+    last_off: [f32; 2],
     /// each phase's last picture (a grey, 16 bits) while the camera and the
     /// frame's size stay; which of them there are; and for how many frames
     /// each pixel has been as it was a round before
@@ -134,24 +136,109 @@ pub struct Temporal {
     pub phase: u32,
     /// frames gathered of a view that did not change since
     pub rounds: u32,
+    /// how near the sample each pixel's object is from (0 to 255)
+    best: Vec<u8>,
+    /// when a frame was last gathered
+    used: Option<std::time::Instant>,
 }
 
+/// What was gathered is let go once nothing was for this long: a hundred
+/// megabytes for a large view (sooner, a view about to move again would wait
+/// for the pages).
+const KEEP: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The history's size for a view of `view` pixels drawn at `w` x `h`: the
-/// view's own up to MOST_PIXELS. None: the frame has as many already.
-pub fn size(view: (usize, usize), (w, h): (usize, usize)) -> Option<(usize, usize)> {
+/// view's own up to MOST_PIXELS. None: the frame has about as many already
+/// (`on`, frames are being gathered: they go on being until it has as many,
+/// so that a frame near the limit does not go from one to the other).
+pub fn size(view: (usize, usize), (w, h): (usize, usize), on: bool) -> Option<(usize, usize)> {
     let area = (view.0 * view.1) as f32;
     let k = (MOST_PIXELS / area.max(1.0)).sqrt().min(1.0);
     let (vw, vh) = ((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize);
-    (vw >= w && vh >= h && w >= 16 && h >= 16).then_some((vw, vh))
+    let least = (w * h) as f32 * if on { 1.05 } else { 1.3 };
+    ((vw * vh) as f32 >= least && vw >= w && vh >= h && w >= 16 && h >= 16).then_some((vw, vh))
 }
 
-/// The size a view of `view` pixels asks to be gathered at on `threads`: as
-/// many pixels as they gather and post in about 5 ms (50 ns of a thread
-/// each). None: too few threads for it to be worth what it takes from the
-/// frame rate.
-pub fn room(view: (usize, usize), threads: usize) -> Option<(usize, usize)> {
-    let k = (threads as f32 * 100_000.0 / (view.0 * view.1).max(1) as f32).sqrt().min(1.0);
-    (threads >= 4).then_some(((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize))
+/// Sets `cam` up for a frame of `w` x `h` pixels that is gathered into a
+/// picture of `size`: its pixels cover just what the picture's do. (By its own
+/// sides, which are cut to whole pixels, the view was a little narrower or
+/// wider at every size the frame rate asked for, and shifted as it changed.)
+pub fn grid(cam: &mut Camera, size: (usize, usize), (w, h): (usize, usize)) {
+    cam.setup(size.0 as u32, size.1 as u32);
+    let (kx, ky) = (size.0 as f32 / w as f32, size.1 as f32 / h as f32);
+    let (left, top) = (cam.bx - cam.kx * 0.5, cam.by - cam.ky * 0.5);
+    (cam.kx, cam.ky) = (cam.kx * kx, cam.ky * ky);
+    (cam.bx, cam.by) = (left + cam.kx * 0.5, top + cam.ky * 0.5);
+    cam.pixel_angle *= ky;
+}
+
+/// How many pixels there is time to gather: 5 ms' worth of what gathering
+/// and the post pass take, first by the threads (50 ns of one a pixel), then
+/// as measured.
+pub struct Room {
+    /// the pixels the threads are good for, and as many as are asked for now
+    /// (0: gathering would take time the frame rate needs)
+    whole: f32,
+    pixels: f32,
+    /// milliseconds a million pixels, smoothed, of how many frames; and
+    /// frames since `pixels` changed
+    cost: f32,
+    timed: u32,
+    since: u32,
+    /// frames until more are tried again, twice as many each time it failed
+    wait: u32,
+}
+
+/// Milliseconds a frame for gathering and post; and how far over is too far.
+const SPEND: f32 = 5.0;
+const OVER: f32 = 1.4;
+/// Fewer pixels than this are not worth gathering.
+const LEAST_PIXELS: f32 = 250_000.0;
+
+impl Room {
+    pub fn new(threads: usize) -> Room {
+        let whole = if threads >= 4 { (threads as f32 * 100_000.0).min(MOST_PIXELS) } else { 0.0 };
+        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600 }
+    }
+
+    /// The size to gather a view of `view` pixels at. None: not at all.
+    pub fn of(&self, view: (usize, usize)) -> Option<(usize, usize)> {
+        let k = (self.pixels / (view.0 * view.1).max(1) as f32).sqrt().min(1.0);
+        (self.pixels > 0.0).then_some(((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize))
+    }
+
+    /// A moving frame was drawn: `ms` it took to gather `pixels` and make the
+    /// picture (`pixels` 0: it was not gathered). In time, nothing changes;
+    /// over it for a while, as many fewer pixels as it is over, or none; and
+    /// after a longer while the whole is tried again (the machine may have
+    /// been busy). Every change begins the picture anew, so they are few.
+    pub fn frame(&mut self, pixels: usize, ms: f32) {
+        self.since = self.since.saturating_add(1);
+        if pixels > 0 {
+            let cost = ms * 1.0e6 / pixels as f32;
+            self.timed += 1;
+            // (one slow frame is none)
+            self.cost = if self.timed == 1 { cost } else { self.cost + (cost.min(self.cost * 3.0) - self.cost) * 0.1 };
+            if self.timed >= 20 && self.cost * pixels as f32 > SPEND * OVER * 1.0e6 {
+                let fit = (SPEND * 1.0e6 / self.cost).min(pixels as f32 * 0.7);
+                if self.pixels < self.whole {
+                    self.wait = (self.wait * 2).min(20_000);
+                }
+                (self.pixels, self.timed, self.since) = (if fit >= LEAST_PIXELS { fit } else { 0.0 }, 0, 0);
+                return;
+            }
+        }
+        if self.pixels < self.whole && self.since >= self.wait {
+            // (it fits there with time to spare, or is not known to)
+            let fit = if self.timed >= 20 { (SPEND * 1.0e6 / self.cost).min(self.whole) } else { self.whole };
+            if fit > self.pixels * 1.3 {
+                self.pixels = fit;
+                self.timed = 0;
+                self.wait = (self.wait * 2).min(20_000);
+            }
+            self.since = 0;
+        }
+    }
 }
 
 /// A row of the frame made ready for the history's rows that fall on it.
@@ -185,6 +272,16 @@ impl Temporal {
     pub fn forget(&mut self) {
         self.last = None;
         self.known = 0;
+    }
+
+    /// A pass that gathers nothing (`was`: the one before did).
+    pub fn rest(&mut self, was: bool) {
+        if was {
+            self.forget();
+        }
+        if self.used.is_some_and(|t| t.elapsed() > KEEP) {
+            *self = Temporal::default();
+        }
     }
 
     /// Where the objects that moved since the last frame were. Empty: none did.
@@ -229,6 +326,7 @@ impl Temporal {
     /// the phase's offset), into the history of `w` x `h` pixels, and leaves
     /// the picture in `frame`.
     pub fn gather(&mut self, src: &mut Frame, cam: &Camera, scene: &Scene, scene_id: u64, (w, h): (usize, usize)) {
+        self.used = Some(std::time::Instant::now());
         let backs = self.backs(scene, scene_id);
         if self.frame.as_ref().is_none_or(|f| f.w != w || f.h != h) {
             self.frame = Some(Frame::new(w, h));
@@ -241,6 +339,7 @@ impl Temporal {
         if self.past[0].len() != n {
             self.past = [vec![0; n], vec![0; n]];
             self.next = [vec![0; n], vec![0; n]];
+            self.best = vec![0; n];
             self.last = None;
         }
         let (sw, sh) = (src.pw, src.ph);
@@ -316,13 +415,14 @@ impl Temporal {
         let ratio = [w as f32 / src.w as f32, h as f32 / src.h as f32];
         let off = offset(self.phase);
         let prev = self.last.map(|(mut c, lw, lh)| {
-            c.setup(src.w as u32, src.h as u32);
+            grid(&mut c, (w, h), (src.w, src.h));
             (c, lw, lh, lw.next_multiple_of(64), lh.next_multiple_of(super::TILE))
         });
-        let maker = Maker { src, calm: &self.calm, seen: &self.seen, prev, cam, still, backs: &backs, ratio, off };
+        let maker = Maker { src, calm: &self.calm, seen: &self.seen, prev, cam, still, backs: &backs, ratio, off, was_off: self.last_off };
         let [o0, o1, o2] = &mut out.acc;
         let acc = [Shared::new(o0), Shared::new(o1), Shared::new(o2)];
         let ids = Shared::new(&mut out.ids);
+        let best = Shared::new(&mut self.best);
         let [n0, n1] = &mut self.next;
         let next = [Shared::new(n0), Shared::new(n1)];
         let past = [&self.past[0][..], &self.past[1][..]];
@@ -342,7 +442,7 @@ impl Temporal {
                     let (dst, ids, next) = unsafe {
                         (
                             [acc[0].slice(y * pw, pw), acc[1].slice(y * pw, pw), acc[2].slice(y * pw, pw)],
-                            ids.slice(y * pw, pw),
+                            (ids.slice(y * pw, pw), best.slice(y * pw, pw)),
                             [next[0].slice(y * pw, pw), next[1].slice(y * pw, pw)],
                         )
                     };
@@ -357,6 +457,7 @@ impl Temporal {
         let long = src.acc[0].len();
         src.ids.resize(long, -1);
         self.last = Some((*cam, src.w, src.h));
+        self.last_off = off;
     }
 }
 
@@ -373,6 +474,8 @@ struct Maker<'a> {
     backs: &'a [Option<Back>],
     ratio: [f32; 2],
     off: [f32; 2],
+    /// the last frame's
+    was_off: [f32; 2],
 }
 
 impl Maker<'_> {
@@ -383,6 +486,7 @@ impl Maker<'_> {
         Row { at: usize::MAX, c: [v3(), v3(), v3()], lo: v3(), hi: v3(), dx: v(), dy: v(), kind: v(), moved: false }
     }
 
+    /// The row's colours, their ranges, and what each pixel's history is.
     fn ready(&self, row: &mut Row, iy: usize) {
         let (sw, sh) = (self.src.pw, self.src.ph);
         row.at = iy;
@@ -444,6 +548,8 @@ impl Maker<'_> {
         // (the camera's step, as finely as it is known)
         let (e, e0) = (cam.exact(), prev.exact());
         let step = Vec3::new((e[0] - e0[0]) as f32, (e[1] - e0[1]) as f32, (e[2] - e0[2]) as f32);
+        // (a camera that only turns uncovers nothing: what is in view was)
+        let still_there = if step == Vec3::ZERO { M8::all_true() } else { M8::none_set() };
         let load = |y: usize, x: isize| I8::from_array(std::array::from_fn(|j| ids[y * sw + (x + j as isize).clamp(0, sw as isize - 1) as usize]));
         for x in (0..sw).step_by(8) {
             let own = load(iy, x as isize);
@@ -495,14 +601,25 @@ impl Maker<'_> {
             // was it in sight? The same object there then, or something as
             // far away
             let (kx, ky) = (*lw as f32 / self.src.w as f32, *lh as f32 / self.src.h as f32);
-            let lx = ((qx + 0.5) * kx).clamp(0.0, *lpw as f32 - 1.0).to_i8();
-            let ly = ((qy + 0.5) * ky).clamp(0.0, *lph as f32 - 1.0).to_i8();
-            let was = I8::gather(self.seen, ly.mul_lo(I8::splat(*lpw as i32)) + lx);
-            let (wo, wt) = (object(was), distance(was));
             let far = p.length();
-            let near = (wt - far).abs().lt(far * 0.05);
-            let sky_was = wo.lt(I8::zero());
-            let ok = wo.eq(obj) | wo.eq(object(own)) | near | (sky & sky_was);
+            let mut ok = still_there & !moved;
+            if !ok.all() {
+                // (its samples lay `was_off` aside of its pixels' middles;
+                // any of the nine about the place will do: one looked up
+                // alone took what lies just inside an outline for new, and
+                // showed one large sample of it, a dark speck now and then)
+                let lx = ((qx + 0.5) * kx - self.was_off[0]).floor();
+                let ly = ((qy + 0.5) * ky - self.was_off[1]).floor();
+                for oy in -1..=1 {
+                    let y = (ly + oy as f32).clamp(0.0, *lph as f32 - 1.0).to_i8().mul_lo(I8::splat(*lpw as i32));
+                    for ox in -1..=1 {
+                        let was = I8::gather(self.seen, y + (lx + ox as f32).clamp(0.0, *lpw as f32 - 1.0).to_i8());
+                        let (wo, wt) = (object(was), distance(was));
+                        let near = (wt - far).abs().lt(far * 0.05);
+                        ok |= wo.eq(obj) | wo.eq(object(own)) | near | (sky & wo.lt(I8::zero()));
+                    }
+                }
+            }
             let ok = (ok & front) | stays;
             let kind = F8::select(ok, F8::zero(), F8::splat(-1.0));
             let calm = I8::from_array(std::array::from_fn(|j| calm[x + j] as i32)).gt(I8::splat(PHASES as i32 - 1));
@@ -551,7 +668,7 @@ fn gather_words(s: &[u32], i: I8) -> I8 {
 /// One row of the history: `y`, `dv` below the middle of the frame's sample
 /// it falls on (in the frame's pixels).
 #[allow(clippy::too_many_arguments)]
-fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w, h): (usize, usize, usize), dst: [&mut [f32]; 3], ids: &mut [i32], next: [&mut [u32]; 2]) {
+fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w, h): (usize, usize, usize), dst: [&mut [f32]; 3], (ids, best): (&mut [i32], &mut [u8]), next: [&mut [u32]; 2]) {
     let sw = m.src.pw;
     let [rx, ry] = m.ratio;
     let [d0, d1, d2] = dst;
@@ -622,8 +739,17 @@ fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w
         c.x.store(&mut d0[x..]);
         c.y.store(&mut d1[x..]);
         c.z.store(&mut d2[x..]);
-        let id = object(I8::gather(seen, i - PAD as i32));
-        ids[x..x + 8].copy_from_slice(&id.to_array());
+        // (its object: where nothing changes, the nearest sample's of the
+        // round, or the outline of what is selected went from side to side
+        // with the frames' offsets)
+        let id = object(I8::gather(seen, i - PAD as i32)).to_array();
+        let w = (weight * 255.0).to_i8().to_array();
+        let free = free.bits();
+        for j in 0..8 {
+            if free & (1 << j) == 0 || w[j] as u8 > best[x + j] {
+                (ids[x + j], best[x + j]) = (id[j], w[j] as u8);
+            }
+        }
     }
 }
 
@@ -691,13 +817,59 @@ mod tests {
         }
     }
 
-    /// Many threads gather a view whole, few a part of it, two nothing.
+    /// Many threads gather a view whole, few a part of it, two nothing; and
+    /// where it takes too long it is done at fewer pixels, or not at all,
+    /// and tried again after a while.
     #[test]
-    fn few_threads_gather_less() {
-        assert_eq!(room((1280, 720), 22), Some((1280, 720)));
-        let (w, h) = room((1920, 1080), 8).unwrap();
+    fn gathering_makes_room() {
+        assert_eq!(Room::new(22).of((1280, 720)), Some((1280, 720)));
+        assert_eq!(Room::new(2).of((1280, 720)), None);
+        let mut room = Room::new(8);
+        let (w, h) = room.of((1920, 1080)).unwrap();
         assert!((700_000..=800_000).contains(&(w * h)) && (w as f32 / h as f32 - 16.0 / 9.0).abs() < 0.01, "{w} x {h}");
-        assert_eq!(room((1280, 720), 2), None);
+        let run = |room: &mut Room, ns: f32, frames: usize| {
+            let mut changes = 0;
+            for _ in 0..frames {
+                let was = room.of((1920, 1080));
+                let n = was.map_or(0, |(w, h)| w * h);
+                room.frame(n, n as f32 * ns * 1.0e-6);
+                changes += (room.of((1920, 1080)) != was) as u32;
+            }
+            changes
+        };
+        // in time (and a slow frame now and then): as it was
+        assert_eq!(run(&mut room, 6.0, 500), 0);
+        room.frame(w * h, 60.0);
+        assert_eq!(run(&mut room, 6.0, 500), 0);
+        // twice as slow: fewer pixels, that fit
+        run(&mut room, 13.0, 300);
+        let n = room.of((1920, 1080)).map(|(w, h)| w * h).unwrap();
+        assert!((250_000..450_000).contains(&n), "{n}");
+        // far too slow: none; and few tries
+        run(&mut room, 60.0, 300);
+        assert_eq!(room.of((1920, 1080)), None);
+        assert!(run(&mut room, 60.0, 30_000) < 20);
+        // no longer: all of it again
+        run(&mut room, 5.0, 45_000);
+        assert_eq!(room.of((1920, 1080)), Some((w, h)));
+    }
+
+    /// A frame's pixels cover what the gathered picture's do, whatever its
+    /// size: a point of the view stays where it is as the size changes.
+    #[test]
+    fn sizes_share_a_view() {
+        let size = (1217, 683);
+        let mut whole = Camera::new(Vec3::ZERO, 0.3, -0.2, 60.0);
+        whole.setup(size.0 as u32, size.1 as u32);
+        for frame in [(243, 136), (301, 170), (487, 273), (1216, 683)] {
+            let mut cam = whole;
+            grid(&mut cam, size, frame);
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.37, 1.0), (1.0, 1.0)] {
+                let at = |c: &Camera, w: usize, h: usize| c.ray(x * w as f32 - 0.5, y * h as f32 - 0.5);
+                let off = (at(&cam, frame.0, frame.1) - at(&whole, size.0, size.1)).length();
+                assert!(off < whole.pixel_angle * 0.02, "{frame:?} at {x}, {y}: {} pixels aside", off / whole.pixel_angle);
+            }
+        }
     }
 
     /// The offsets cover the pixel evenly: each quarter as often, about its

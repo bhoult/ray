@@ -76,8 +76,12 @@ pub struct Ctx<'a> {
     pub env: &'a Env,
     pub s: &'a Settings,
     pub cam: &'a Camera,
-    /// hit threshold per metre: the pixel footprint times `detail`
+    /// the pixel footprint per metre, times `detail`: how wide a ray is
     pub cone: f32,
+    /// the same as the camera's rays march and shade by: hit threshold per
+    /// metre (a gathered frame's: the gathered picture's pixels, `cone` its
+    /// own, which the sky's stars are drawn as wide as)
+    pub near: f32,
     /// count cycles per object
     pub profile: bool,
     pub waves: &'a Waves,
@@ -527,6 +531,9 @@ struct Key {
     /// the cost heat map or profiling: traced on the CPU alone, timed (an
     /// image the GPU drew has no costs: it is traced again)
     timed: bool,
+    /// a frame gathered with others: its samples lie aside of the pixels'
+    /// middles, and its objects are packed with their distances
+    gathered: bool,
 }
 
 pub struct Renderer {
@@ -818,7 +825,7 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     let lamp = ctx.lamp;
     w.extend([lamp.x.to_bits(), lamp.y.to_bits(), lamp.z.to_bits(), ctx.s.headlight_reach.max(1e-4).to_bits()]);
     let fine = c.fine;
-    w.extend([fine.x.to_bits(), fine.y.to_bits(), fine.z.to_bits(), ctx.phase]);
+    w.extend([fine.x.to_bits(), fine.y.to_bits(), fine.z.to_bits(), if ctx.phase > 0 { ctx.phase | near_share(ctx.near / ctx.cone) << 16 } else { 0 }]);
     // (the haze as the render settings make it)
     w.extend([e.haze_col.x.to_bits(), e.haze_col.y.to_bits(), e.haze_col.z.to_bits(), (e.haze * s.haze_strength.max(0.0)).to_bits()]);
     w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), 0]);
@@ -996,6 +1003,14 @@ pub fn ticks_per_us() -> f64 {
     })
 }
 
+/// A share (0 to 1) in the 16 bits the GPU has for it (Frame.phase), and back.
+fn near_share(share: f32) -> u32 {
+    (share * 65535.0).round().clamp(1.0, 65535.0) as u32
+}
+fn near_of(share: u32) -> f32 {
+    share as f32 / 65535.0
+}
+
 impl Renderer {
     pub fn new() -> Renderer {
         Renderer::default()
@@ -1024,6 +1039,16 @@ impl Renderer {
             std::mem::swap(&mut self.samples, &mut self.other.2);
             self.apart = live;
         }
+    }
+
+    /// Whether the last pass's picture was gathered.
+    pub fn of_many(&self) -> bool {
+        self.of_many
+    }
+
+    /// Frames gathered of the last pass's view before it (0: none were).
+    pub fn rounds(&self) -> u32 {
+        if self.of_many { self.gathered.rounds } else { 0 }
     }
 
     /// The last pass's picture: its frame, or the one it was gathered into.
@@ -1057,13 +1082,16 @@ impl Renderer {
             self.key = None;
         }
         let mut cam = *cam;
-        cam.setup(w as u32, h as u32);
-        let key = Key { pose: cam.pose(), s: s.trace_key(), env: scene.env, w, h, scene_id, waves: waves.clone(), timed: view.heat || view.profile };
         let debug = !matches!(s.mode, Mode::Direct | Mode::PathTrace);
         // a frame of a view in motion, gathered with the ones before
-        let gather = self.gather.filter(|_| self.live && !debug && !view.heat && s.spp <= 1 && scene.objects.len() <= temporal::MOST_OBJECTS).and_then(|v| temporal::size(v, (w, h)));
-        if gather.is_none() && self.of_many {
-            self.gathered.forget();
+        let gather = self.gather.filter(|_| self.live && !debug && !view.heat && s.spp <= 1 && scene.objects.len() <= temporal::MOST_OBJECTS).and_then(|v| temporal::size(v, (w, h), self.of_many));
+        match gather {
+            Some(size) => temporal::grid(&mut cam, size, (w, h)),
+            None => cam.setup(w as u32, h as u32),
+        }
+        let key = Key { pose: cam.pose(), s: s.trace_key(), env: scene.env, w, h, scene_id, waves: waves.clone(), timed: view.heat || view.profile, gathered: gather.is_some() };
+        if gather.is_none() {
+            self.gathered.rest(self.of_many);
         }
         let accumulate = s.accumulate && !debug && gather.is_none();
         // (the cost heat map just turned on: its plane has nothing in it,
@@ -1083,7 +1111,7 @@ impl Renderer {
         let full = cam;
         // (hits as near as the gathered picture's pixels want them: at the
         // frame's own, everything is fatter by a part of its large pixels)
-        let fine = gather.map_or(1.0, |(gw, _)| w as f32 / gw as f32);
+        let fine = gather.map_or(1.0, |(_, gh)| near_of(near_share(h as f32 / gh as f32)));
         if phase > 0 {
             let [x, y] = temporal::offset(phase);
             cam.bx += x * cam.kx;
@@ -1106,15 +1134,16 @@ impl Renderer {
         let mut cpu_pixels = (frame.pw * frame.ph) as f32;
         let pixels = cpu_pixels;
         if !converged {
-            let cone = cam.pixel_angle * fine * s.detail.max(0.05);
+            let cone = cam.pixel_angle * s.detail.max(0.05);
+            let near = cone * fine;
             // depth of field (not in the views that show one thing a pixel)
             if s.aperture > 0.0 && !debug {
                 focus = focus_of(scene, &cam, s);
             }
             let lens = [s.aperture.max(0.0) * focus, focus];
             let tables = anchors(scene, &cam);
-            let detail = fractal_detail(scene, &cam, s, cone, &tables);
-            let mut ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone, profile: view.profile, waves, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens, phase };
+            let detail = fractal_detail(scene, &cam, s, near, &tables);
+            let mut ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone, near, profile: view.profile, waves, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens, phase };
             ctx.lamp = shade::lamp(&ctx);
             // the cost view: the prices, measured as the view starts anew
             let ramp_at;
@@ -1336,7 +1365,8 @@ impl Renderer {
             (Some(f), Some(_)) => f,
             _ => frame,
         };
-        let cone = full.pixel_angle * fine * s.detail.max(0.05);
+        // (stars twinkle as wide as they were traced)
+        let cone = full.pixel_angle * s.detail.max(0.05);
         cam = full;
         cam.setup(frame.w as u32, frame.h as u32);
         let heat_max = (cycles as f32 / cpu_pixels * 3.0).max(1.0);
@@ -1516,11 +1546,11 @@ fn render_rows(
                 let smp = match ctx.s.mode {
                     Mode::Direct => {
                         let mut rng = Rng8::new(pix, sample + ctx.phase);
-                        shade::direct(ctx, regs, &mut rng, o, d, ctx.cone)
+                        shade::direct(ctx, regs, &mut rng, o, d, ctx.near)
                     }
                     Mode::PathTrace => {
                         let mut rng = Rng8::new(pix, sample + ctx.phase);
-                        shade::path(ctx, regs, &mut rng, o, d, ctx.cone)
+                        shade::path(ctx, regs, &mut rng, o, d, ctx.near)
                     }
                     m => shade::debug(ctx, regs, o, d, ctx.cone, m),
                 };
@@ -1680,7 +1710,7 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
     // once, and the wheel and WASD, which step by its distance, stood still)
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
+    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, near: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     // (from the camera: `fine` from the anchor, Camera::fine)
     let od = o - cam.pos + if o == cam.pos { cam.fine } else { Vec3::ZERO };
@@ -1701,7 +1731,7 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
 pub fn view_query<R>(scene: &Scene, cam: &Camera, s: &Settings, f: impl FnOnce(&Ctx, &mut vm::Regs) -> R) -> R {
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
+    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, near: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     f(&ctx, &mut regs)
 }
@@ -1709,7 +1739,7 @@ pub fn view_query<R>(scene: &Scene, cam: &Camera, s: &Settings, f: impl FnOnce(&
 /// A Ctx for queries outside rendering (physics).
 pub fn query<R>(scene: &Scene, s: &Settings, f: impl FnOnce(&Ctx, &mut vm::Regs) -> R) -> R {
     let cam = Camera::default();
-    let ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone: 0.001, profile: false, waves: STILL, detail: &[], lamp: Vec3::ZERO, anchor: cam.pos, tables: &[], prices: &[], lens: [0.0; 2], phase: 0 };
+    let ctx = Ctx { scene, env: &scene.env, s, cam: &cam, cone: 0.001, near: 0.001, profile: false, waves: STILL, detail: &[], lamp: Vec3::ZERO, anchor: cam.pos, tables: &[], prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     f(&ctx, &mut regs)
 }
@@ -2834,6 +2864,36 @@ mod tests {
             }
             let turned = far(&live.picture().unwrap().rgba(), &truth(&two, &cam, 2));
             assert!(turned < first * 0.8, "{device:?}: {turned:.2} from the still view turning, {first:.2} a frame alone");
+        }
+    }
+
+    /// What comes after a gathered frame owes it nothing: a still view of the
+    /// same size, or one frame shown alone, is the picture it is without
+    /// (its samples in the pixels' middles, its objects plain numbers).
+    #[test]
+    fn a_gathered_frame_is_not_reused() {
+        let sc = scene(serde_json::json!({ "environment": { "preset": "golden" }, "objects": [{ "type": "plane" }, { "type": "sphere", "radius": 0.5, "position": [0, 0.6, 0] }] }));
+        let cam = Camera::new(Vec3::new(0.0, 1.2, 4.0), 0.0, -0.15, 55.0);
+        let (w, h) = (96, 54);
+        for accumulate in [false, true] {
+            let s = Settings { device: Device::Cpu, accumulate, max_samples: 1, ..Settings::default() };
+            let draw = |r: &mut Renderer, live: bool, gather: Option<(usize, usize)>| {
+                r.view_kind(live, w, h);
+                r.gather = gather;
+                r.render(&sc, &cam, &s, w, h, 1, &View { selected: Some((1, 2)), ..View::default() }, STILL);
+                (r.picture().unwrap().rgba(), r.picture().unwrap().ids.clone())
+            };
+            let alone = draw(&mut Renderer::new(), false, None);
+            for live in [false, true] {
+                let mut r = Renderer::new();
+                for _ in 0..3 {
+                    draw(&mut r, true, Some((240, 135)));
+                    assert!(r.of_many);
+                }
+                let after = draw(&mut r, live, None);
+                assert!(!r.of_many);
+                assert!(after == alone, "accumulate {accumulate}, live {live}: another picture after gathered frames");
+            }
         }
     }
 

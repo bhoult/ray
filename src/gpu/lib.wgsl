@@ -45,7 +45,8 @@ struct Frame {
     cam_fine: vec3f,
     /// a frame gathered with others (render/temporal.rs): which of its
     /// round it is, 1 on, for the random numbers; it hands over how far each
-    /// ray's object is too (0: neither)
+    /// ray's object is too (0: neither). Above its 16 bits the cone of the
+    /// camera's rays, as a share of `cone` (render/mod.rs Ctx.near)
     phase: u32,
     /// the haze (scene/mod.rs Env): its colour, per metre (times the render
     /// settings' haze_strength), its top, the points lit along a segment
@@ -3356,16 +3357,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = normalize(d * (F.focus / dot(d, F.cam_f)) - off);
         o = F.cam_pos + off;
     }
-    rng_init(pix, smp + F.phase);
+    let phase = F.phase & 0xffffu;
+    rng_init(pix, smp + phase);
     THR_K = thr_jitter(smp, pix);
-    let s = render_sample(o, d, F.cone);
+    let s = render_sample(o, d, select(F.cone, F.cone * (f32(F.phase >> 16u) / 65535.0), phase > 0u));
     // the CPU's NaN and firefly guard
     let c = select(s.col, vec3f(0.0), s.col != s.col);
     var sum = clamp(c, vec3f(0.0), vec3f(256.0));
     // the pass's other samples: each a dispatch of its own, the sum handed
     // on in A (and the object the first one saw)
     var obj = s.obj;
-    if (F.phase > 0u) {
+    if (phase > 0u) {
         obj = bitcast<i32>(pack_seen(s.obj, s.t));
     }
     let at = gid.y * F.width + x;
