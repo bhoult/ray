@@ -29,7 +29,9 @@ const DUST_GRID: f32 = 110.0;
 
 /// The clouds' thickness at (x, y) on their plane, about -0.6 to 0.6: value
 /// noise in `n` octaves (whole ones and a part), each turned against the last.
-fn cloud_field(x: F8, y: F8, n: F8) -> F8 {
+/// Where it cannot come over `bare` any more the rest is left out (it is
+/// under it then, by how much is not told).
+fn cloud_field(x: F8, y: F8, n: F8, bare: f32) -> F8 {
     let seed = I8::splat(CLOUD_SEED);
     let mut sum = F8::zero();
     let mut amp = 0.5;
@@ -42,16 +44,32 @@ fn cloud_field(x: F8, y: F8, n: F8) -> F8 {
         sum += (noised8(x, y, seed).0 - 0.5) * (w * amp);
         (x, y) = (x * 1.68 + y * 1.26 + 3.7, y * 1.68 - x * 1.26 + 1.9);
         amp *= 0.52;
+        // (the octaves left add at most half of amp * (1 + 0.52 + ...))
+        if !(sum + amp * 1.042).gt(F8::splat(bare)).any() {
+            break;
+        }
     }
     sum
 }
 
-/// The day sky's cloud layer along `d` (where it climbs): its colour, and
-/// how much it hides. Lit through what lies toward the light (a second look
-/// at the noise, a step that way), brighter near the sun and at the edges
-/// there; its finest octaves fade as they shrink below a couple of pixels,
-/// so the far ones by the horizon do not crawl. `hor`: the horizon's colour.
-fn flat_clouds(env: &crate::scene::Env, cone: f32, d: V8, hor: V8) -> (V8, F8) {
+/// The day sky's cloud layer along `d`: where on its plane that is, the
+/// octaves of noise a pixel shows there, how thick it is, its edge (0 to 1),
+/// and how much it hides.
+struct Cover {
+    x: F8,
+    y: F8,
+    n: F8,
+    dens: F8,
+    edge: F8,
+    hides: F8,
+}
+
+/// The least of the noise that is cloud.
+fn cloud_bare(env: &crate::scene::Env) -> f32 {
+    0.18 - env.clouds * 0.68
+}
+
+fn cloud_cover(env: &crate::scene::Env, cone: f32, d: V8) -> Cover {
     let k = F8::one() / (d.y.max(F8::zero()) + 0.16);
     let (x, y) = (d.x * k * CLOUD_SCALE, d.z * k * CLOUD_SCALE);
     let foot = k * k * (cone.max(1e-5) * CLOUD_SCALE);
@@ -59,24 +77,34 @@ fn flat_clouds(env: &crate::scene::Env, cone: f32, d: V8, hor: V8) -> (V8, F8) {
     // pushed about by a slow noise: puffs and tears, no lattice
     let (_, wx, wy) = noised8(x * 0.55 + 7.3, y * 0.55 + 2.1, I8::splat(CLOUD_SEED));
     let (x, y) = (x + wx * 0.22, y + wy * 0.22);
-    let bare = 0.18 - env.clouds * 0.68;
-    let dens = cloud_field(x, y, n) - bare;
+    let bare = cloud_bare(env);
+    let dens = cloud_field(x, y, n, bare) - bare;
     let a = (dens * 5.0).clamp(0.0, 1.0);
-    if !a.gt(F8::zero()).any() {
+    let hides = (a * a * (F8::splat(3.0) - a * 2.0) * 0.94 * (d.y * 9.0).clamp(0.0, 1.0)).and(d.y.gt(F8::zero()));
+    Cover { x, y, n, dens, edge: a, hides }
+}
+
+/// The cloud layer's colour, and how much it hides. Lit through what lies
+/// toward the light (a second look at the noise, a step that way), brighter
+/// near the sun and at the edges there; its finest octaves fade as they shrink below a couple of pixels,
+/// so the far ones by the horizon do not crawl. `hor`: the horizon's colour.
+fn flat_clouds(env: &crate::scene::Env, cone: f32, d: V8, hor: V8) -> (V8, F8) {
+    let Cover { x, y, n, dens, edge: a, hides } = cloud_cover(env, cone, d);
+    if !hides.gt(F8::zero()).any() {
         return (V8::zero(), F8::zero());
     }
+    let bare = cloud_bare(env);
     // how thick it is on the way to the light
     let l = env.sun_dir;
     let step = 0.16 / (l.x * l.x + l.z * l.z).sqrt().max(0.35);
-    let d1 = cloud_field(x + l.x * step, y + l.z * step, n.min(F8::splat(4.0))) - bare;
+    let d1 = cloud_field(x + l.x * step, y + l.z * step, n.min(F8::splat(4.0)), bare) - bare;
     let shade = ((d1.max(F8::zero()) * 3.5 + dens * 1.8) * -1.0).exp2();
     let c = d.dot3(l).max(F8::zero());
     let c4 = (c * c) * (c * c);
     let c16 = (c4 * c4) * (c4 * c4);
     let body = V8::lerp(hor, V8::splat(env.sky_zen), F8::splat(0.3)) * 0.7 + hor * (shade * 0.8);
     let sun = V8::splat(env.sun_col) * (shade * (c4 * 0.45 + 0.11 + c16 * (F8::one() - a) * 0.9));
-    let cover = a * a * (F8::splat(3.0) - a * 2.0) * 0.94 * (d.y * 9.0).clamp(0.0, 1.0);
-    (body + sun, cover)
+    (body + sun, hides)
 }
 
 /// The sky along unit directions `d`. Lanes in `disk` include the sun's disk
@@ -100,10 +128,9 @@ pub fn sky(ctx: &Ctx, d: V8, disk: M8) -> V8 {
 
     // clouds, where the ray climbs; alpha also hides the sun
     let mut alpha = F8::zero();
-    let up = d.y.gt(F8::zero());
-    if ctx.s.clouds && env.clouds > 0.0 && up.any() {
+    if ctx.s.clouds && env.clouds > 0.0 && d.y.gt(F8::zero()).any() {
         let (cloud, a) = flat_clouds(env, ctx.cone, d, hor);
-        alpha = a.and(up);
+        alpha = a;
         col = V8::lerp(col, cloud, alpha);
     }
 
@@ -124,7 +151,10 @@ pub fn sky(ctx: &Ctx, d: V8, disk: M8) -> V8 {
         col += moon(env, d, disk & above, alpha);
     }
     if env.night > 0.0 {
-        col += stars(ctx, d) * ((F8::one() - alpha) * env.night * (d.y * 20.0 + 0.2).clamp(0.0, 1.0));
+        let shows = (F8::one() - alpha) * env.night * (d.y * 20.0 + 0.2).clamp(0.0, 1.0);
+        if shows.gt(F8::zero()).any() {
+            col += stars(ctx, d) * shows;
+        }
     }
     col
 }
@@ -220,8 +250,9 @@ fn star_dust(cone: f32, d: V8, band: F8) -> V8 {
 /// How much brighter or dimmer than in the traced image the stars along `d`
 /// are at time `t` (seconds): each star swells and fades a little at its
 /// own pace. The post pass adds this to the sky it shows, so the traced image
-/// can keep accumulating while they twinkle.
-pub fn twinkle(env: &crate::scene::Env, cone: f32, d: V8, t: f32) -> V8 {
+/// can keep accumulating while they twinkle. `clouds`: the day sky has its
+/// clouds, which hide stars and their twinkling alike.
+pub fn twinkle(env: &crate::scene::Env, clouds: bool, cone: f32, d: V8, t: f32) -> V8 {
     let weight = match env.sky {
         Sky::Stars => F8::one(),
         Sky::Day if env.night > 0.0 => (d.y * 20.0 + 0.2).clamp(0.0, 1.0) * env.night,
@@ -230,7 +261,12 @@ pub fn twinkle(env: &crate::scene::Env, cone: f32, d: V8, t: f32) -> V8 {
     let b = d.dot3(BAND);
     let band = (b * b * -40.0).exp2();
     let turned = V8::new(d.dot3(TURN[0]), d.dot3(TURN[1]), d.dot3(TURN[2]));
-    (star_layer(cone, d, STAR_GRID, 0, band, Some(t)) + star_layer(cone, turned, STAR_GRID * 0.83, 0x5f35_6495, band, Some(t))) * weight
+    let change = (star_layer(cone, d, STAR_GRID, 0, band, Some(t)) + star_layer(cone, turned, STAR_GRID * 0.83, 0x5f35_6495, band, Some(t))) * weight;
+    // (the clouds are looked up only where a star is)
+    if clouds && env.sky == Sky::Day && env.clouds > 0.0 && change.abs().max_comp().gt(F8::zero()).any() {
+        return change * (F8::one() - cloud_cover(env, cone, d).hides);
+    }
+    change
 }
 
 /// One layer of stars: a cell of a grid over directions holds one star or

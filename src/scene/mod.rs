@@ -591,6 +591,9 @@ pub struct Scene {
     pub unbounded: Vec<u32>,
     /// the water plane's height and deep colour, when there is water
     pub water: Option<(f32, Vec3)>,
+    /// the material of that water, when it is the built-in one: the only one
+    /// foam forms on
+    pub water_mat: Option<u16>,
     /// m/s², down (the environment's `gravity`; Earth's by default)
     pub gravity: f32,
     /// the size and speed of its waves (multiples)
@@ -613,6 +616,8 @@ struct MatTable {
     defs: BTreeMap<String, MaterialDef>,
     list: Vec<Material>,
     by_name: BTreeMap<String, u16>,
+    /// the built-in water's place in `list`, once there is one
+    water: Option<u16>,
 }
 
 impl MaterialSource for MatTable {
@@ -956,7 +961,7 @@ impl Scene {
         let all = std::mem::replace(&mut cache.failed, true);
         cache.drafted.clear();
         let env = compile_env(def)?;
-        let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new() };
+        let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new(), water: None };
         let default = MaterialDef::default();
         mats.push("default".into(), Material::from_def("default", &default)?);
 
@@ -1164,6 +1169,7 @@ impl Scene {
             }
             None => (c.yaw.to_radians(), c.pitch.to_radians()),
         };
+        let water_mat = mats.water;
         let materials = mats.list;
         cache.failed = false;
         Ok(Scene {
@@ -1182,6 +1188,7 @@ impl Scene {
             bvh,
             unbounded,
             water,
+            water_mat,
             wave_height,
             gravity: def.environment.gravity.unwrap_or(EARTH_GRAVITY).clamp(0.0, 1000.0),
             wave_speed,
@@ -1591,11 +1598,16 @@ fn compile_object(
             let col = Vec3::new(0.02, 0.07, 0.09);
             let m = match &node.material {
                 Some(_) => mat,
-                None => {
-                    let i = mats.list.len() as u16;
-                    mats.list.push(Material::water(col));
-                    i
-                }
+                // (one for all of them, at the one level there is)
+                None => match mats.water {
+                    Some(i) => i,
+                    None => {
+                        let i = mats.list.len() as u16;
+                        mats.list.push(Material::water(col));
+                        mats.water = Some(i);
+                        i
+                    }
+                },
             };
             return Ok(obj(Shape::Plane { n: Vec3::Y, d: level }, Aabb::INFINITE, m, node.shadow.unwrap_or(false)));
         }

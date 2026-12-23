@@ -46,7 +46,9 @@ struct Frame {
     /// the haze (scene/mod.rs Env): its colour, per metre (times the render
     /// settings' haze_strength), its top, the points lit along a segment
     haze_col: vec3f, haze: f32,
-    haze_top: f32, haze_n: u32, haze_contrast: f32, pad_h2: f32,
+    haze_top: f32, haze_n: u32, haze_contrast: f32,
+    /// the material of the scene's own water (foam is only on it)
+    water_mat: u32,
 }
 
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -1981,8 +1983,9 @@ fn star_layer(d: vec3f, grid: f32, seed: u32, band: f32) -> vec3f {
 
 /// The clouds' thickness at (x, y) on their plane, about -0.6 to 0.6: value
 /// noise in `n` octaves (whole ones and a part), each turned against the
-/// last (atmos.rs cloud_field).
-fn cloud_field(x: f32, y: f32, n: f32) -> f32 {
+/// last; under `bare`, where it cannot come over it any more, the rest is
+/// left out (atmos.rs cloud_field).
+fn cloud_field(x: f32, y: f32, n: f32, bare: f32) -> f32 {
     var sum = 0.0;
     var amp = 0.5;
     var p = vec2f(x, y);
@@ -1994,6 +1997,9 @@ fn cloud_field(x: f32, y: f32, n: f32) -> f32 {
         sum += (noised(p.x, p.y, 0x5bd1e995u).x - 0.5) * (amp * w);
         p = vec2f(p.x * 1.68 + p.y * 1.26 + 3.7, p.y * 1.68 - p.x * 1.26 + 1.9);
         amp *= 0.52;
+        if (sum + amp * 1.042 <= bare) {
+            break;
+        }
     }
     return sum;
 }
@@ -2012,7 +2018,7 @@ fn flat_clouds(d: vec3f, hor: vec3f) -> vec4f {
     let qx = x + wn.y * 0.22;
     let qy = y + wn.z * 0.22;
     let bare = 0.18 - F.clouds * 0.68;
-    let dens = cloud_field(qx, qy, n) - bare;
+    let dens = cloud_field(qx, qy, n, bare) - bare;
     let a = clamp(dens * 5.0, 0.0, 1.0);
     if (a <= 0.0) {
         return vec4f(0.0);
@@ -2020,7 +2026,7 @@ fn flat_clouds(d: vec3f, hor: vec3f) -> vec4f {
     // how thick it is on the way to the light
     let l = F.sun_dir;
     let step = 0.16 / max(length(l.xz), 0.35);
-    let d1 = cloud_field(qx + l.x * step, qy + l.z * step, min(n, 4.0)) - bare;
+    let d1 = cloud_field(qx + l.x * step, qy + l.z * step, min(n, 4.0), bare) - bare;
     let shade = exp2(-(max(d1, 0.0) * 3.5 + dens * 1.8));
     let c = max(dot(d, l), 0.0);
     let c4 = (c * c) * (c * c);
@@ -2077,7 +2083,10 @@ fn sky(d: vec3f, disk: bool) -> vec3f {
         col += moon_disk(d, show, alpha);
     }
     if (F.night > 0.0) {
-        col += stars(d) * ((1.0 - alpha) * F.night * clamp(d.y * 20.0 + 0.2, 0.0, 1.0));
+        let shows = (1.0 - alpha) * F.night * clamp(d.y * 20.0 + 0.2, 0.0, 1.0);
+        if (shows > 0.0) {
+            col += stars(d) * shows;
+        }
     }
     return col;
 }
@@ -2374,6 +2383,8 @@ struct Surf {
     metal: f32,
     trans: f32,
     ior: f32,
+    /// how much of the sun's highlight shows (the water's: only its foam's)
+    spec: f32,
     absorb: vec3f,
     scatter: vec3f,
     ao: f32,
@@ -2435,13 +2446,16 @@ fn wave_slope(x: f32, z: f32) -> vec2f {
 /// The water's normal (calmer with distance), with ripples too small for
 /// the physics and the caustics, each gone where a pixel is wider than it;
 /// and in w how much of it is foam (shade.rs wave_normal).
-fn wave_normal(p: vec3f, t: f32, n: vec3f, dy: f32, cone: f32) -> vec4f {
+fn wave_normal(p: vec3f, t: f32, n: vec3f, dy: f32, cone: f32, sea: bool) -> vec4f {
     var s = wave_slope(p.x, p.z);
     let foot = t * cone / max(abs(dy), 0.03);
-    let foam = water_foam(p, length(s), foot);
+    var foam = 0.0;
+    if (sea) {
+        foam = water_foam(p, length(s), foot);
+    }
     let tt = F.wave_time;
     let f1 = clamp(1.5 - foot * 27.0, 0.0, 1.0);
-    if (f1 > 0.0) {
+    if (f1 > 0.0 && F.wave_height > 0.0) {
         let seed = 0x165667b1u;
         let g1 = noised((p.x + p.z) * 6.3 - tt * 1.5, (p.z - p.x) * 6.3 + tt * 1.1, seed);
         var fine = vec2f(g1.y - g1.z, g1.y + g1.z) * (0.10 * f1);
@@ -2465,7 +2479,7 @@ fn wave_normal(p: vec3f, t: f32, n: vec3f, dy: f32, cone: f32) -> vec4f {
 /// and on crests steeper than a calm sea has (shade.rs water_foam).
 fn water_foam(p: vec3f, steep: f32, foot: f32) -> f32 {
     let h = min(F.wave_height, 2.5);
-    if (h <= 0.0) {
+    if (h <= 0.0 || !on(F_WATER)) {
         return 0.0;
     }
     var depth = BIG;
@@ -2706,8 +2720,16 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     }
     let water = texk == TX_WATER;
     var trans = S[mb + 19u];
+    var spec = 1.0;
     if (water) {
-        let wf = wave_normal(p, hit.t, n, r.d.y, cone);
+        let sea = on(F_WATER) && mat == F.water_mat;
+        // exactly on its level: the hit rounds to either side of it, and its
+        // foam took the light of under the water where that was below
+        if (sea) {
+            dp.y += F.water_level - p.y;
+            p.y = F.water_level;
+        }
+        let wf = wave_normal(p, hit.t, n, r.d.y, cone, sea);
         n = wf.xyz;
         // foam lets less through and scatters white (never so much that the
         // water under it is not traced on)
@@ -2715,6 +2737,9 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
         if (foam > 0.0) {
             trans *= 1.0 - foam;
             albedo = FOAM_COL;
+        }
+        if (sea) {
+            spec = 1.0 - trans;
         }
     }
     if (terrain_tex) {
@@ -2727,6 +2752,7 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     sf.rough = rough;
     sf.metal = metal;
     sf.trans = trans;
+    sf.spec = spec;
     sf.transl = S[mb + 27u];
     sf.ior = S[mb + 20u];
     sf.absorb = select(v3(mb + 16u), WATER_ABSORB, water);
@@ -3266,7 +3292,10 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                 let light = F.sun_col * ndl + F.amb_col * ((nf.y * 0.45 + 0.55) * sf.ao * (AMBIENT * F.ambient));
                 let kd = (1.0 - sf.metal) * (1.0 - sf.trans);
                 let shiny = max(sf.metal, sf.trans);
-                let refl = sky(reflect(ray.d, nf), false);
+                var refl = vec3f(0.0);
+                if (shiny > 0.0) {
+                    refl = sky(reflect(ray.d, nf), false);
+                }
                 c = light * sf.albedo * kd + sf.emission + refl * mix(vec3f(1.0), sf.albedo, sf.metal) * (shiny * 0.5) + sf.scatter;
                 let f = fog(hit.t, ray.d);
                 c = c * f.w + f.xyz;
@@ -3341,12 +3370,15 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                 }
                 let amb = F.amb_col * ((nf.y * 0.45 + 0.55) * ao * (AMBIENT * F.ambient));
                 let diffuse = (dl.xyz + amb + thru) * sf.albedo * kd;
-                let spec = sun_spec(nf, v, sf.rough, f0, dl.w);
+                let spec = sun_spec(nf, v, sf.rough, f0, dl.w) * sf.spec;
                 col += path.thr * (diffuse + spec);
                 if (sf.metal > 0.0) {
                     let gloss = (1.0 - sf.rough) * (1.0 - sf.rough);
-                    let env_l = sky(nf, false) * ((1.0 - gloss) * sf.metal * ao * 0.6);
-                    col += path.thr * (env_l * sf.albedo);
+                    let k = (1.0 - gloss) * sf.metal * ao * 0.6;
+                    // (a mirror has none)
+                    if (k > 0.0) {
+                        col += path.thr * (sky(nf, false) * k * sf.albedo);
+                    }
                 }
             }
         }
