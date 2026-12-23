@@ -194,6 +194,11 @@ pub struct Settings {
     pub vignette: bool,
     /// ACES filmic tone map (off: clamp)
     pub tonemap: bool,
+    /// how far bright light keeps its own colour through the tone map,
+    /// paling to white the brighter it is (1), rather than each channel
+    /// clipping by itself (0), which turns warm lights yellow and coloured
+    /// signs pale. Neon and lamps gain by it; a low sun and a fire lose glare
+    pub highlight_hue: f32,
     /// the picture's colour, after the tone map: how strong (1 as traced, 0
     /// grey), and how far light and dark are apart about the middle grey (1
     /// as traced)
@@ -266,6 +271,7 @@ impl Default for Settings {
             edge_aa: true,
             vignette: true,
             tonemap: true,
+            highlight_hue: 0.0,
             saturation: 1.0,
             contrast: 1.0,
             warmth: 0.0,
@@ -300,6 +306,7 @@ impl Settings {
             edge_aa: true,
             vignette: true,
             tonemap: true,
+            highlight_hue: 0.0,
             saturation: 1.0,
             contrast: 1.0,
             warmth: 0.0,

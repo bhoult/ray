@@ -576,7 +576,7 @@ fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w
             } else {
                 let (px, py) = (xs + dx, dy + y as f32);
                 let inside = px.gt(F8::splat(-0.5)) & py.gt(F8::splat(-0.5)) & px.lt(F8::splat(w as f32 - 0.5)) & py.lt(F8::splat(h as f32 - 0.5));
-                anew = anew | !inside;
+                anew |= !inside;
                 let (px, py) = (px.clamp(0.0, w as f32 - 1.0), py.clamp(0.0, h as f32 - 1.0));
                 (old, held) = cubic(past, px, py, pw, ph);
             }

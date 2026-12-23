@@ -134,6 +134,10 @@ Every panel is built from the same rows: a property's name on the left and its e
 
 Rendering runs on its own thread, so the panels stay smooth while a heavy scene renders.
 
+### Bright light
+
+Light over the bloom threshold glows (Render > Post): blurred at five sizes and added up, so a lamp has a bright halo close by that thins out over a good part of the picture. The glow holds as much light as when it had two sizes; it is spread wider, and no longer fades toward the picture's sides. *highlight colour* (`highlight_hue`, 0 to 1, off at 0) is how far bright light keeps its own colour through the tone map, paling to white the brighter it is. Each of red, green and blue is otherwise compressed by itself: a red neon sign comes out salmon and an orange lamp yellow, which it mends (`night-city`); a low sun and a fire owe that same yellow their glare, and look duller with it (`island`, `night`), so it is an option.
+
 ### Depth of field
 
 <img src="docs/images/depth-of-field.jpg" alt="The glass chess set through a lens: the pieces in the middle sharp, the near ones and the sea behind blurred" width="640">
@@ -554,7 +558,7 @@ A light is any object whose material has emission. The scene panel's **+ Light**
 | `src/render/shade.rs` | surfaces, textures, lighting, and the Direct, path-traced and debug integrators |
 | `src/render/mod.rs` | frames, accumulation, the tile pass |
 | `src/render/temporal.rs` | the moving view gathered over its frames |
-| `src/render/post.rs` | bloom, edge AA, tone mapping |
+| `src/render/post.rs` | bloom (five levels, a quarter to a sixty-fourth of the resolution), edge AA, tone mapping |
 | `src/render/atmos.rs` | sky and fog |
 | `src/render/pattern.rs` | procedural patterns (Voronoi, marble, wood, bricks, ...) and bump |
 | `src/ui/mod.rs` | the editor: state, view controls, drag and drop, menus |

@@ -226,6 +226,7 @@ impl App {
             style::props(ui, "post", |ui| {
                 style::slider(ui, "exposure", "Overall brightness, like a camera's exposure.", &mut s.exposure, 0.05..=16.0, true);
                 style::check(ui, "tone map (ACES)", "Film-like compression of bright light into the screen's range; off clips it.", &mut s.tonemap);
+                style::slider_if(ui, s.tonemap, "highlight colour", "How far bright light keeps its own colour, paling to white the brighter it is: neon signs and coloured lamps keep their tint. 0: each of red, green and blue is compressed by itself, which gives a low sun and a fire their yellow glare.", &mut s.highlight_hue, 0.0..=1.0, false);
                 style::slider(ui, "saturation", "How strong the colours are: 1 as traced, 0 a grey picture, above 1 more vivid.", &mut s.saturation, 0.0..=2.0, false);
                 style::slider(ui, "contrast", "How far light and dark are apart, about the middle grey: 1 as traced, below 1 flatter, above 1 harder.", &mut s.contrast, 0.5..=2.0, false);
                 style::slider(ui, "warmth", "The picture's colour temperature: above 0 warmer (redder, less blue, as a low sun or a lamp), below 0 cooler. 0 as traced.", &mut s.warmth, -1.0..=1.0, false);

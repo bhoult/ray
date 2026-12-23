@@ -1,24 +1,30 @@
-//! Post-processing (fraktal256's bloom and composite): a thresholded bloom at
-//! 1/4 and 1/8 resolution (separable 9-tap blurs), then the composite: edge
-//! anti-aliasing on the HDR image, bilinear bloom upsampling, exposure and
-//! vignette, ACES, gamma and dither into the 8-bit output. The frame's
-//! padded size (width a multiple of 64, height of 16) is what the bloom's
-//! octet downsamples need.
+//! Post-processing (from fraktal256's bloom and composite): a thresholded
+//! bloom from 1/4 of the resolution down to 1/64 (separable 9-tap blurs, each
+//! level added to the finer one above it, so that a lamp's glow is bright
+//! close by and thins out over a good part of the picture), then the
+//! composite: edge anti-aliasing on the HDR image, the bloom stretched
+//! bilinearly, exposure and vignette, ACES, gamma and dither into the 8-bit
+//! output. The frame's padded size (width a multiple of 64, height of 16) is
+//! what the bloom's first downsample needs.
 
 use super::Frame;
 use crate::pool::Shared;
 use crate::settings::Settings;
-use crate::simd::{F8, I8};
+use crate::simd::{F8, I8, V8};
 use rayon::prelude::*;
 
-/// Zero floats on both sides of every bloom row (the blurs and the upsample
-/// read past the row ends and must see black).
+/// Floats on both sides of every bloom row (the blurs and the upsamples
+/// read past the row ends: they see the row's last value, `Level::edges`).
 const PAD: usize = 8;
 /// 9-tap gaussian, centre first.
 const G: [f32; 5] = [0.2270, 0.1945, 0.1216, 0.0540, 0.0162];
-/// Weights of the two bloom levels in the composite (times the settings'
-/// bloom_strength).
-const BLOOM_WEIGHT: [f32; 2] = [0.10, 0.16];
+/// The bloom levels' shares of the light that glows, finest first (times
+/// the settings' bloom_strength): together as much as the two there were
+/// (0.10 and 0.16, at a quarter and an eighth), spread wider.
+const BLOOM_WEIGHT: [f32; 5] = [0.085, 0.065, 0.050, 0.035, 0.025];
+/// How soon bright light pales to white, by how far past 1 it is
+/// (`highlight_hue`): half way at 1 + 1 / PALE.
+const PALE: f32 = 0.2;
 const VIGNETTE: f32 = 0.55;
 /// How far `warmth` 1 moves the red and the blue, in stops (the red up by
 /// this, the blue down by it).
@@ -28,7 +34,7 @@ const AA_THRESHOLD: f32 = 0.18;
 const EXPOSURE: f32 = 0.5;
 
 /// One bloom level: three colour planes (r, g, b) of `w` x `h` values with
-/// `PAD` zero floats around every row.
+/// `PAD` floats and more around every row (rows are worked on in eights).
 struct Level {
     w: usize,
     h: usize,
@@ -39,20 +45,50 @@ struct Level {
 
 impl Level {
     fn new(w: usize, h: usize) -> Level {
-        let stride = w + 2 * PAD;
+        let (w, h) = (w.max(1), h.max(1));
+        let stride = w.next_multiple_of(8) + 2 * PAD;
         let plane = || vec![0.0f32; stride * h];
         Level { w, h, stride, c: [plane(), plane(), plane()], tmp: [plane(), plane(), plane()] }
+    }
+
+    /// Every row's ends carried on past them (black there took half the
+    /// glow off along the picture's sides).
+    fn edges(&mut self) {
+        let (w, stride) = (self.w, self.stride);
+        for p in self.c.iter_mut() {
+            for row in p.chunks_exact_mut(stride) {
+                let (first, last) = (row[PAD], row[PAD + w - 1]);
+                row[..PAD].fill(first);
+                row[PAD + w..].fill(last);
+            }
+        }
     }
 }
 
 pub(crate) struct Bloom {
-    l0: Level,
-    l1: Level,
+    levels: Vec<Level>,
 }
 
 impl Bloom {
     pub fn new(w: usize, h: usize) -> Bloom {
-        Bloom { l0: Level::new(w / 4, h / 4), l1: Level::new(w / 8, h / 8) }
+        Bloom { levels: (0..BLOOM_WEIGHT.len()).map(|k| Level::new((w / 4).div_ceil(1 << k), (h / 4).div_ceil(1 << k))).collect() }
+    }
+
+    /// The light brighter than `threshold`, blurred at every level and
+    /// gathered in the finest.
+    fn make(&mut self, sums: &[&[f32]; 3], inv: f32, w: usize, threshold: f32) {
+        let l = &mut self.levels;
+        downsample4(sums, inv, w, threshold, &mut l[0]);
+        blur(&mut l[0]);
+        for k in 1..l.len() {
+            let (a, b) = l.split_at_mut(k);
+            downsample2(&a[k - 1], &mut b[0]);
+            blur(&mut b[0]);
+        }
+        for k in (0..l.len()).rev() {
+            let (a, b) = l.split_at_mut(k + 1);
+            add_up(&mut a[k], BLOOM_WEIGHT[k], b.first());
+        }
     }
 }
 
@@ -74,10 +110,7 @@ pub(crate) fn run(s: &Settings, frame: &mut Frame, edge_aa: bool, tw: Option<&Tw
     let Frame { acc, inv, out, bloom, ids, .. } = frame;
     let (sums, inv) = ([&acc[0][..], &acc[1][..], &acc[2][..]], *inv);
     if s.bloom {
-        downsample4(&sums, inv, w, s.bloom_threshold.max(0.0), &mut bloom.l0);
-        blur(&mut bloom.l0);
-        downsample2(&mut bloom.l0, &mut bloom.l1);
-        blur(&mut bloom.l1);
+        bloom.make(&sums, inv, w, s.bloom_threshold.max(0.0));
     }
     composite(s, &sums, inv, bloom, w, h, out, edge_aa, ids, tw);
 }
@@ -137,31 +170,49 @@ fn downsample4(sums: &[&[f32]; 3], inv: f32, w: usize, threshold: f32, l: &mut L
     });
 }
 
-/// 2 x 2 average of level 0 into level 1.
-fn downsample2(l0: &mut Level, l1: &mut Level) {
-    let (s0, s1, w1) = (l0.stride, l1.stride, l1.w);
-    let perm = I8::from_array([0, 1, 4, 5, 2, 3, 6, 7]);
-    let src = &l0.c;
-    let [c0, c1, c2] = &mut l1.c;
-    let out = [Shared::new(c0), Shared::new(c1), Shared::new(c2)];
-    (0..l1.h).into_par_iter().for_each(|row| {
-        for ch in 0..3 {
-            // SAFETY: each job writes only its own row.
-            let dst = unsafe { out[ch].slice(row * s1 + PAD, w1) };
-            let top = (2 * row) * s0 + PAD;
-            for oct in 0..w1 / 8 {
-                let i = top + oct * 16;
-                let a = F8::load(&src[ch][i..]) + F8::load(&src[ch][i + s0..]);
-                let b = F8::load(&src[ch][i + 8..]) + F8::load(&src[ch][i + 8 + s0..]);
-                (a.hadd(b).permute(perm) * 0.25).store(&mut dst[oct * 8..]);
+/// The 2 x 2 average of a level into the next.
+fn downsample2(l0: &Level, l1: &mut Level) {
+    let (s0, s1, w1, last) = (l0.stride, l1.stride, l1.w, l0.h - 1);
+    for (src, dst) in l0.c.iter().zip(l1.c.iter_mut()) {
+        dst.par_chunks_exact_mut(s1).with_min_len(16).enumerate().for_each(|(row, dst)| {
+            let line = |y: usize| &src[y.min(last) * s0 + PAD..][..2 * w1];
+            let (a, b) = (line(2 * row), line(2 * row + 1));
+            for ((d, a), b) in dst[PAD..].iter_mut().zip(a.as_chunks::<2>().0).zip(b.as_chunks::<2>().0) {
+                *d = (a[0] + a[1] + b[0] + b[1]) * 0.25;
             }
-        }
-    });
+        });
+    }
+    l1.edges();
+}
+
+/// `l` times `weight`, and the coarser level added to it, stretched to twice
+/// its size bilinearly.
+fn add_up(l: &mut Level, weight: f32, coarser: Option<&Level>) {
+    let (stride, w) = (l.stride, l.w);
+    for (ch, dst) in l.c.iter_mut().enumerate() {
+        dst.par_chunks_exact_mut(stride).with_min_len(16).enumerate().for_each_init(Vec::new, |line: &mut Vec<f32>, (row, dst)| {
+            dst.iter_mut().for_each(|v| *v *= weight);
+            let Some(c) = coarser else { return };
+            // (its rows a quarter and three quarters of the way)
+            let near = row / 2;
+            let far = if row % 2 == 0 { near.saturating_sub(1) } else { (near + 1).min(c.h - 1) };
+            let at = |y: usize| &c.c[ch][y * c.stride..][..c.stride];
+            line.clear();
+            line.extend(at(near).iter().zip(at(far)).map(|(n, f)| n * 0.75 + f * 0.25));
+            for (x, d) in dst[PAD..][..w.next_multiple_of(2)].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let m = line[PAD + x] * 0.75;
+                d[0] += m + line[PAD + x - 1] * 0.25;
+                d[1] += m + line[PAD + x + 1] * 0.25;
+            }
+        });
+    }
+    l.edges();
 }
 
 /// Separable 9-tap gaussian of all three planes (rows, then columns with the
 /// edge rows repeated).
 fn blur(l: &mut Level) {
+    l.edges();
     let (stride, w, h) = (l.stride, l.w, l.h);
     {
         let src = &l.c;
@@ -170,9 +221,9 @@ fn blur(l: &mut Level) {
         (0..h).into_par_iter().for_each(|row| {
             for ch in 0..3 {
                 // SAFETY: each job writes only its own row.
-                let dst = unsafe { out[ch].slice(row * stride + PAD, w) };
+                let dst = unsafe { out[ch].slice(row * stride + PAD, w.next_multiple_of(8)) };
                 let at = row * stride + PAD;
-                for oct in 0..w / 8 {
+                for oct in 0..w.div_ceil(8) {
                     let i = at + oct * 8;
                     let s = &src[ch];
                     let mut acc = F8::load(&s[i..]) * G[0];
@@ -193,9 +244,9 @@ fn blur(l: &mut Level) {
         (0..h).into_par_iter().for_each(|row| {
             for ch in 0..3 {
                 // SAFETY: each job writes only its own row.
-                let dst = unsafe { out[ch].slice(row * stride + PAD, w) };
+                let dst = unsafe { out[ch].slice(row * stride + PAD, w.next_multiple_of(8)) };
                 let at = |y: isize| y.clamp(0, h as isize - 1) as usize * stride + PAD;
-                for oct in 0..w / 8 {
+                for oct in 0..w.div_ceil(8) {
                     let s = &src[ch];
                     let o = oct * 8;
                     let mut acc = F8::load(&s[at(row as isize) + o..]) * G[0];
@@ -209,6 +260,7 @@ fn blur(l: &mut Level) {
             }
         });
     }
+    l.edges();
 }
 
 /// `v` rows of a bloom level interpolated vertically for output row `row`
@@ -234,12 +286,10 @@ fn lerp_rows(l: &Level, scale: usize, row: usize, buf: &mut [f32]) {
 fn composite(s: &Settings, sums: &[&[f32]; 3], inv: f32, bloom: &Bloom, w: usize, h: usize, out: &mut [u32], edge_aa: bool, ids: &[i32], tw: Option<&Twinkle>) {
     // (a pixel's colour: its samples' sum times `inv`)
     let hdr_at = |p: &[f32], i: isize| load_at(p, i) * inv;
-    let (l0, l1) = (&bloom.l0, &bloom.l1);
+    let l0 = &bloom.levels[0];
     let lanes = F8::iota();
     let (i4, j4) = (I8::from_array([0, 0, 1, 1, 1, 1, 2, 2]), I8::from_array([1, 1, 2, 2, 2, 2, 3, 3]));
     let f4 = F8::from_array([0.625, 0.875, 0.125, 0.375, 0.625, 0.875, 0.125, 0.375]);
-    let (i8_, j8) = (I8::from_array([0, 0, 0, 0, 1, 1, 1, 1]), I8::from_array([1, 1, 1, 1, 2, 2, 2, 2]));
-    let f8_ = F8::from_array([0.5625, 0.6875, 0.8125, 0.9375, 0.0625, 0.1875, 0.3125, 0.4375]);
     let inv_w = 1.0 / w as f32;
     let expo = EXPOSURE * s.exposure;
     let vignette = if s.vignette { VIGNETTE } else { 0.0 };
@@ -249,15 +299,16 @@ fn composite(s: &Settings, sums: &[&[f32]; 3], inv: f32, bloom: &Bloom, w: usize
     let warm = s.warmth != 0.0;
     let k = s.warmth.clamp(-1.0, 1.0) * WARMTH;
     let (gain_r, gain_b) = (F8::splat(k.exp2()), F8::splat((-k).exp2()));
+    let keep_hue = s.tonemap && s.highlight_hue > 0.0;
+    let hue = F8::splat(s.highlight_hue.clamp(0.0, 1.0));
     let graded = s.saturation != 1.0 || s.contrast != 1.0;
     let (saturation, contrast) = (F8::splat(s.saturation.clamp(0.0, 4.0)), F8::splat(s.contrast.clamp(0.0, 4.0)));
     // the bloom rows of an output row, in buffers each job keeps for its rows
     // (eight rows at least: rayon would otherwise split down to single rows)
-    let bufs = || (vec![0.0f32; 3 * l0.stride], vec![0.0f32; 3 * l1.stride]);
-    out.par_chunks_mut(w).enumerate().with_min_len(8).for_each_init(bufs, |(buf0, buf1), (row, dst)| {
+    let bufs = || vec![0.0f32; 3 * l0.stride];
+    out.par_chunks_mut(w).enumerate().with_min_len(8).for_each_init(bufs, |buf0, (row, dst)| {
         if s.bloom {
             lerp_rows(l0, 4, row, buf0);
-            lerp_rows(l1, 8, row, buf1);
         }
         let dy = row as f32 / h as f32 - 0.5;
         let dy2 = F8::splat(dy * dy);
@@ -307,17 +358,13 @@ fn composite(s: &Settings, sums: &[&[f32]; 3], inv: f32, bloom: &Bloom, w: usize
                 }
             }
             if s.bloom {
-                // ---- bloom: bilinear upsample of both levels
+                // ---- bloom: bilinear upsample
                 for ch in 0..3 {
                     let base0 = ch * l0.stride + (x >> 2) + PAD - 1;
                     let v0 = F8::load(&buf0[base0..]);
                     let (lo0, hi0) = (v0.permute(i4), v0.permute(j4));
                     let s0 = (hi0 - lo0).mul_add(f4, lo0);
-                    let base1 = ch * l1.stride + (x >> 3) + PAD - 1;
-                    let v1 = F8::load(&buf1[base1..]);
-                    let (lo1, hi1) = (v1.permute(i8_), v1.permute(j8));
-                    let s1 = (hi1 - lo1).mul_add(f8_, lo1);
-                    col[ch] += s1.mul_add(F8::splat(BLOOM_WEIGHT[1] * strength), s0 * (BLOOM_WEIGHT[0] * strength));
+                    col[ch] = s0.mul_add(F8::splat(strength), col[ch]);
                 }
             }
             // ---- exposure * vignette
@@ -331,8 +378,24 @@ fn composite(s: &Settings, sums: &[&[f32]; 3], inv: f32, bloom: &Bloom, w: usize
             let row_h = I8::splat(row as i32).mul_lo(I8::splat(0x85EB_CA77u32 as i32));
             let hash = (hash ^ row_h).mul_lo(I8::splat(0x9E37_79B1u32 as i32));
             let noise = (hash.shr::<9>() | 0x3f80_0000).cast_f8() - 1.5;
-            let tone = |c: F8| if s.tonemap { aces(c) } else { c.max(F8::zero()).min(F8::one()).sqrt() };
+            let tone = |c: F8| if s.tonemap { aces(c) } else { c.max(F8::zero()).min(F8::one()) };
+            let lin = V8::new(r, g, b);
             let (mut r, mut g, mut b) = (tone(r), tone(g), tone(b));
+            if keep_hue {
+                // ---- bright light in its own colour, paling to white the
+                // brighter it is. (Each channel through the curve alone, all
+                // three come out near one: a red sign is salmon, an orange
+                // lamp yellow.)
+                let m = lin.max_comp();
+                let over = (m - 1.0).max(F8::zero()) * PALE;
+                let white = over / (over + 1.0);
+                let top = tone(m);
+                let share = lin * m.max(F8::splat(1e-6)).recip();
+                let w = ((m - 0.4) * 0.8).saturate() * hue;
+                let own = |c: F8, old: F8| F8::lerp(old, F8::lerp(c.max(F8::zero()), F8::one(), white) * top, w);
+                (r, g, b) = (own(share.x, r), own(share.y, g), own(share.z, b));
+            }
+            (r, g, b) = (r.sqrt(), g.sqrt(), b.sqrt());
             // ---- saturation and contrast, on the picture as the screen has
             // it: each colour from its grey, then all from the middle grey
             if graded {
@@ -364,12 +427,12 @@ fn load_at(p: &[f32], i: isize) -> F8 {
     }
 }
 
-/// The ACES filmic fit, clamped, then gamma 1/2 by a square root.
+/// The ACES filmic fit, clamped (the gamma, 1/2, comes after it).
 #[inline(always)]
 fn aces(x: F8) -> F8 {
     let num = (x * 2.51 + 0.03) * x;
     let den = (x * 2.43 + 0.59).mul_add(x, F8::splat(0.14));
-    (num / den).max(F8::zero()).min(F8::one()).sqrt()
+    (num / den).max(F8::zero()).min(F8::one())
 }
 
 /// The cost heat map: cycles per pixel through the sequential ramp, `max`
