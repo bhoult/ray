@@ -177,6 +177,10 @@ pub struct Settings {
     /// 19.6 ms where 4 take 12.9), and little of what it adds shows while
     /// the view moves. All of `bounces` again when it stops
     pub motion_bounces: u32,
+    /// while the view or the scene changes, its frames are gathered into a
+    /// picture of the view's own size (render/temporal.rs): what stands
+    /// still turns sharp, edges are smooth
+    pub motion_gather: bool,
     /// water waves move (the picture never settles while there is water)
     pub animate_water: bool,
     // ---- post: no accumulation restart
@@ -190,6 +194,11 @@ pub struct Settings {
     pub vignette: bool,
     /// ACES filmic tone map (off: clamp)
     pub tonemap: bool,
+    /// how far bright light keeps its own colour through the tone map,
+    /// paling to white the brighter it is (1), rather than each channel
+    /// clipping by itself (0), which turns warm lights yellow and coloured
+    /// signs pale. Neon and lamps gain by it; a low sun and a fire lose glare
+    pub highlight_hue: f32,
     /// the picture's colour, after the tone map: how strong (1 as traced, 0
     /// grey), and how far light and dark are apart about the middle grey (1
     /// as traced)
@@ -253,6 +262,7 @@ impl Default for Settings {
             motion_fps: MotionRate::Display,
             motion_direct: true,
             motion_bounces: 4,
+            motion_gather: true,
             animate_water: false,
             exposure: 1.0,
             bloom: true,
@@ -261,6 +271,7 @@ impl Default for Settings {
             edge_aa: true,
             vignette: true,
             tonemap: true,
+            highlight_hue: 0.0,
             saturation: 1.0,
             contrast: 1.0,
             warmth: 0.0,
@@ -295,6 +306,7 @@ impl Settings {
             edge_aa: true,
             vignette: true,
             tonemap: true,
+            highlight_hue: 0.0,
             saturation: 1.0,
             contrast: 1.0,
             warmth: 0.0,
@@ -305,6 +317,7 @@ impl Settings {
             motion_fps: MotionRate::Display,
             motion_direct: true,
             motion_bounces: 4,
+            motion_gather: true,
             device: Device::Both,
             ..*self
         }

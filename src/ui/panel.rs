@@ -156,6 +156,13 @@ impl App {
                 style::slider_if(ui, s.fast_motion, "moving resolution", tip, &mut s.motion_scale, 0.25..=1.0, false);
                 style::check_if(
                     ui,
+                    s.fast_motion,
+                    "moving: gather frames",
+                    "While the view or the scene changes, its frames, each drawn a fraction of a pixel aside, are gathered into a picture of the view's own size: what stands still turns sharp within a few frames, and edges are smooth. What moves, and its shadow and reflections, is held to the newest frame. Off: every frame is shown alone, stretched over the view.",
+                    &mut s.motion_gather,
+                );
+                style::check_if(
+                    ui,
                     s.mode == Mode::PathTrace,
                     "moving: direct light",
                     "While the view or the scene changes, a path-traced view is drawn with direct light only: a single path-traced sample a pixel is all speckle, direct light is clean and quicker. It is path traced again as soon as everything stops (Z holds a scene still that never does). Off: path traced while moving too. (Path-traced mode only.)",
@@ -219,6 +226,7 @@ impl App {
             style::props(ui, "post", |ui| {
                 style::slider(ui, "exposure", "Overall brightness, like a camera's exposure.", &mut s.exposure, 0.05..=16.0, true);
                 style::check(ui, "tone map (ACES)", "Film-like compression of bright light into the screen's range; off clips it.", &mut s.tonemap);
+                style::slider_if(ui, s.tonemap, "highlight colour", "How far bright light keeps its own colour, paling to white the brighter it is: neon signs and coloured lamps keep their tint. 0: each of red, green and blue is compressed by itself, which gives a low sun and a fire their yellow glare.", &mut s.highlight_hue, 0.0..=1.0, false);
                 style::slider(ui, "saturation", "How strong the colours are: 1 as traced, 0 a grey picture, above 1 more vivid.", &mut s.saturation, 0.0..=2.0, false);
                 style::slider(ui, "contrast", "How far light and dark are apart, about the middle grey: 1 as traced, below 1 flatter, above 1 harder.", &mut s.contrast, 0.5..=2.0, false);
                 style::slider(ui, "warmth", "The picture's colour temperature: above 0 warmer (redder, less blue, as a low sun or a lamp), below 0 cooler. 0 as traced.", &mut s.warmth, -1.0..=1.0, false);

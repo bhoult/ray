@@ -37,6 +37,9 @@ pub struct Job {
     /// the view or the scene is changing (another job follows shortly): drawn
     /// once, in the moving view's frame, and never given up for a newer one
     pub live: bool,
+    /// a view in motion: the size its frames are gathered into a picture of
+    /// (render/temporal.rs; None: each is shown as it is)
+    pub gather: Option<(usize, usize)>,
     /// only the finished image is of use (a steady recording's frame, a
     /// screenshot rendered whole): the passes before it go to the window
     /// SHOW_EVERY apart at most
@@ -46,7 +49,7 @@ pub struct Job {
 impl Job {
     /// Whether two jobs render the same image.
     pub fn same(&self, b: &Job) -> bool {
-        self.live == b.live && self.whole == b.whole && self.s == b.s && self.view == b.view && self.same_trace(b)
+        self.live == b.live && self.gather == b.gather && self.whole == b.whole && self.s == b.s && self.view == b.view && self.same_trace(b)
     }
 
     /// Whether two jobs trace the same image: one goes on gathering samples
@@ -67,6 +70,8 @@ impl Job {
 pub struct Output {
     /// shared with the texture and screenshots (no copies)
     pub image: Arc<egui::ColorImage>,
+    /// the pixels traced (the image has more where frames are gathered)
+    pub drawn: [usize; 2],
     pub stats: FrameStats,
     /// per scene object
     pub costs: Vec<ObjCost>,
@@ -267,6 +272,10 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
     // RAY_PASS_LOG=1: every pass on stderr (its size, samples, what each
     // device took and its share), to see where a frame's time goes
     let log = std::env::var_os("RAY_PASS_LOG").is_some();
+    // RAY_GATHER_THREADS=n: moving frames are gathered as with n threads
+    // (a check pinned to two cores would gather none)
+    let threads = std::env::var("RAY_GATHER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(rayon::current_num_threads);
+    let mut room = crate::render::temporal::Room::new(threads);
     let mut last_end: Option<Instant> = None;
     loop {
         {
@@ -302,14 +311,18 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let started = Instant::now();
         renderer.stop = sh.alert.load(Ordering::Relaxed).then(|| sh.stop.clone());
         renderer.view_kind(job.live, job.w, job.h);
+        renderer.gather = job.gather.filter(|_| job.live).and_then(|v| room.of(v));
         renderer.render(&job.scene, &job.cam, &s, job.w, job.h, job.scene_id, &job.view, &job.waves);
         if renderer.stopped {
             // given up for the job that waits: nothing to show
             sh.dropped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
-        let frame = renderer.frame.as_ref().unwrap();
+        let frame = renderer.picture().unwrap();
         let traced = renderer.stats.traced;
+        if job.live && traced && job.gather.is_some() {
+            room.frame(if renderer.of_many() { frame.w * frame.h } else { 0 }, renderer.stats.post_ms);
+        }
         if log {
             let st = renderer.stats;
             let since = last_end.map_or(0.0, |t| (started - t).as_secs_f32() * 1000.0);
@@ -350,6 +363,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             unsafe { pixels.set_len(n) };
             let out = Output {
                 image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
+                drawn: [job.w.max(8), job.h.max(8)],
                 stats: renderer.stats,
                 costs: renderer.costs.clone(),
                 prices: renderer.prices.clone(),
@@ -367,7 +381,8 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         if traced {
             sample_ms = started.elapsed().as_secs_f32() * 1000.0 / s.spp.clamp(1, 64) as f32;
             // (its first pass: left alone that long, it gathers samples)
-            if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) {
+            // (a gathered view's: the first of its frames)
+            if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) && renderer.rounds() == 0 {
                 linger = Some(Instant::now() + LINGER);
             }
         }

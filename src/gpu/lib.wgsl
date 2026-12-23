@@ -42,7 +42,12 @@ struct Frame {
     /// metres it reaches
     lamp: vec3f, lamp_reach: f32,
     /// what f32 cannot hold of the camera's position (camera.rs Camera::fine)
-    cam_fine: vec3f, pad_cf: f32,
+    cam_fine: vec3f,
+    /// a frame gathered with others (render/temporal.rs): which of its
+    /// round it is, 1 on, for the random numbers; it hands over how far each
+    /// ray's object is too (0: neither). Above its 16 bits the cone of the
+    /// camera's rays, as a share of `cone` (render/mod.rs Ctx.near)
+    phase: u32,
     /// the haze (scene/mod.rs Env): its colour, per metre (times the render
     /// settings' haze_strength), its top, the points lit along a segment
     haze_col: vec3f, haze: f32,
@@ -3516,6 +3521,12 @@ fn pack_rgb9e5(c: vec3f) -> u32 {
     return (q.x & 511u) | ((q.y & 511u) << 9u) | ((q.z & 511u) << 18u) | (u32(e + 15) << 27u);
 }
 
+/// The object and its distance in a word: render/temporal.rs pack.
+fn pack_seen(obj: i32, t: f32) -> u32 {
+    let code = u32(clamp((log2(max(t, 1.0e-10)) + 34.0) * 1000.0, 0.0, 65535.0));
+    return (bitcast<u32>(obj) & 0xffffu) | (code << 16u);
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let x = gid.x;
@@ -3539,15 +3550,19 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = normalize(d * (F.focus / dot(d, F.cam_f)) - off);
         o = F.cam_pos + off;
     }
-    rng_init(pix, smp);
+    let phase = F.phase & 0xffffu;
+    rng_init(pix, smp + phase);
     THR_K = thr_jitter(smp, pix);
-    let s = render_sample(o, d, F.cone);
+    let s = render_sample(o, d, select(F.cone, F.cone * (f32(F.phase >> 16u) / 65535.0), phase > 0u));
     // the CPU's NaN and firefly guard
     let c = select(s.col, vec3f(0.0), s.col != s.col);
     var sum = clamp(c, vec3f(0.0), vec3f(256.0));
     // the pass's other samples: each a dispatch of its own, the sum handed
     // on in A (and the object the first one saw)
     var obj = s.obj;
+    if (phase > 0u) {
+        obj = bitcast<i32>(pack_seen(s.obj, s.t));
+    }
     let at = gid.y * F.width + x;
     if ((F.part & PART_ADD) != 0u) {
         let a = A[at];

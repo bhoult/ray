@@ -5050,6 +5050,7 @@ impl App {
             // and leave the desktop its share as a still view does)
             load: self.steady.as_ref().map_or(if live && (!self.self_moving() || self.motion_budget().is_some()) { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
             live,
+            gather: (live && self.settings.motion_gather && self.steady.is_none() && self.shots.is_empty()).then_some(self.render_size),
             whole: self.steady.is_some(),
         };
         if self.last_job.as_ref().is_none_or(|j| !j.same(&job)) {
@@ -5393,11 +5394,11 @@ impl eframe::App for App {
                     p.note(|| {
                         format!(
                             "image of job {} after {gap:.0} ms: {} x {}, live {}, pass {:.1} ms (trace {:.1}: GPU {:.0}% of rows in {:.1}, CPU {:.1}; post {:.1}), {} samples, {} posted",
-                            out.serial, out.image.size[0], out.image.size[1], out.live, out.pass_ms, st.trace_ms, st.gpu_share * 100.0, st.gpu_ms, st.cpu_ms, st.post_ms, st.samples, self.posted
+                            out.serial, out.drawn[0], out.drawn[1], out.live, out.pass_ms, st.trace_ms, st.gpu_share * 100.0, st.gpu_ms, st.cpu_ms, st.post_ms, st.samples, self.posted
                         )
                     });
                 }
-                p.image(out.serial, out.image.size, out.live);
+                p.image(out.serial, out.drawn, out.live);
             }
             // (the menu bar's frames a second: of the moving view's images)
             if out.live && out.stats.traced {
@@ -5426,7 +5427,7 @@ impl eframe::App for App {
                     } else {
                         self.motion.still(out.pass_ms / out.stats.spp.max(1) as f32);
                     }
-                } else if out.live && out.image.size == [self.motion_size.0.max(8), self.motion_size.1.max(8)] && out.image.size == <[usize; 2]>::from(self.motion_size_of(self.render_size)) {
+                } else if out.live && out.drawn == [self.motion_size.0.max(8), self.motion_size.1.max(8)] && out.drawn == <[usize; 2]>::from(self.motion_size_of(self.render_size)) {
                     if self.paced_job {
                         // (a frame at the floor under a scene moving by
                         // itself: its beats follow its time, and the frame
@@ -5447,13 +5448,13 @@ impl eframe::App for App {
                     // (the scene's first moving frame, at another size than
                     // a moving view's: whole, for a screenshot. It says what
                     // frames take all the same, by its pixels)
-                    let pixels = (out.image.size[0] * out.image.size[1]) as f32 / (self.render_size.0 * self.render_size.1) as f32;
+                    let pixels = (out.drawn[0] * out.drawn[1]) as f32 / (self.render_size.0 * self.render_size.1) as f32;
                     self.motion.first_frame(out.pass_ms, pixels, budget, most);
                 }
                 if let Some(p) = &self.pace
                     && self.motion.scale != was
                 {
-                    p.note(|| format!("moving resolution {was:.3} -> {:.3} after a pass of {:.1} ms at {} x {} (live {}), budget {budget:.1} ms", self.motion.scale, out.pass_ms, out.image.size[0], out.image.size[1], out.live));
+                    p.note(|| format!("moving resolution {was:.3} -> {:.3} after a pass of {:.1} ms at {} x {} (live {}), budget {budget:.1} ms", self.motion.scale, out.pass_ms, out.drawn[0], out.drawn[1], out.live));
                 }
             }
             let size = out.image.size;
