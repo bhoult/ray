@@ -612,7 +612,7 @@ input start - 80 "20:ArrowRight;40:Escape"
 said start ArrowRight "scene showcase.json.*browser in saves" "with no scene named the scene browser opens"
 said start Escape "browser closed" "Esc closes it over the first scene"
 input search saves/cornell.json 180 "20:Ctrl+O;35:Enter;50:=zzzz;70:Enter;85:Ctrl+A;95:=chess;115:Enter"
-grep -F "test: after Enter:" "$tmp/in-search.log" | head -2 | grep -vc "scene cornell.json.*browser in saves" | grep -qx 0 && pass "Enter in a search not typed, or that finds nothing, opens nothing" || fail "Enter in an empty search: $(grep -F 'after Enter' "$tmp/in-search.log" | head -2 | cut -c1-200)"
+if [ "$(grep -F "test: after Enter:" "$tmp/in-search.log" | head -2 | grep -c "scene cornell.json.*browser in saves")" = 2 ]; then pass "Enter in a search not typed, or that finds nothing, opens nothing"; else fail "Enter in an empty search: $(grep -F 'after Enter' "$tmp/in-search.log" | head -2 | cut -c1-200)"; fi
 said search Enter "scene glass.json.*browser closed" "words typed in the browser find a scene, and Enter opens it"
 input arrows saves/cornell.json 120 "20:Ctrl+O;40:ArrowDown;60:@bonsai.json;80:@@clouds.json"
 said arrows ArrowDown "scene cornell.json.*browser in saves on '[^']*.json'" "the browser takes the arrow keys"

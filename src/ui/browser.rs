@@ -258,7 +258,7 @@ impl App {
                         }
                     }
                     super::script::mark(ctx, "search", r.rect);
-                    d.typing |= r.has_focus();
+                    d.typing |= ctx.memory(|m| m.has_focus(r.id));
                     let (glass, _) = ui.allocate_exact_size(egui::Vec2::splat(15.0), egui::Sense::hover());
                     icons::paint(ui.painter(), glass, Icon::Search, ui.visuals().weak_text_color());
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -354,7 +354,7 @@ impl App {
                     d.confirm = None;
                 }
                 super::script::mark(ctx, "name", r.rect);
-                d.typing |= r.has_focus();
+                d.typing |= ctx.memory(|m| m.has_focus(r.id));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     go = true;
                 }

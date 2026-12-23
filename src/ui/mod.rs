@@ -1121,6 +1121,8 @@ struct Desk {
     before: Option<crate::settings::Settings>,
     /// a look saved into the file: its settings, and the scene's own under it
     under: Option<looks::Under>,
+    /// how far each step of RAY_TEST_INPUT is (tests)
+    script: Vec<u8>,
     /// the scene browser's pictures (from when it is first opened)
     thumbs: Option<thumbs::Thumbs>,
 }
@@ -4814,7 +4816,7 @@ impl App {
     fn test_hook(&mut self, ctx: &egui::Context) {
         let Some((path, n)) = self.test_shot.clone() else { return };
         self.test_drag_step();
-        self.script_log();
+        self.script_log(ctx);
         if self.frames.is_multiple_of(5) {
             eprintln!(
                 "test: frame {} at {:.1} s, samples {}, gpu share {:.2} ({:.1} ms gpu, {:.1} ms cpu), traced {}, bodies {}, ripples {}",
