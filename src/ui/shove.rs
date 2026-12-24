@@ -830,7 +830,7 @@ mod tests {
     /// the document: it is not carried off by, nor weighs, what is there now.
     #[test]
     fn it_starts_over_when_things_are_deleted() {
-        let mut p = Play::new(json!([floor(), crate_of([0.2; 3], [5.0, 0.1, 5.0], 1.0), crate_of([2.0, 0.4, 2.0], [0.0, 0.2, 0.0], 400.0), crate_of([0.4; 3], [0.1, 0.2, 0.2], 1.0)]), [0.0, 0.4, 0.0], 1.8);
+        let mut p = Play::new(json!([floor(), crate_of([0.2; 3], [5.0, 0.1, 5.0], 1.0), crate_of([2.0, 0.4, 2.0], [0.0, 0.2, 0.0], 400.0), crate_of([0.4; 3], [-5.0, 0.2, 5.0], 1.0)]), [0.0, 0.4, 0.0], 1.8);
         p.run(IDLE, 0.2);
         assert_eq!(p.shove.stands.map(|s| s.0), Some(2));
         p.shove.weighs.insert(2, (400.0, 2000.0));
