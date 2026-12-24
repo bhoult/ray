@@ -7,10 +7,15 @@
 //! the wheel moves forward and back, WASD flies.
 
 pub(crate) mod actions;
+mod browser;
 pub mod doc;
 mod emitter;
 mod config;
 mod game;
+mod hud;
+mod icons;
+mod looks;
+mod palette;
 mod record;
 mod recover;
 mod help;
@@ -29,7 +34,10 @@ mod remote;
 pub mod sound;
 mod render_thread;
 pub mod schema;
+mod script;
 mod style;
+mod thumbs;
+mod toasts;
 
 use crate::camera::Camera;
 use crate::math::{Mat3, Vec3};
@@ -37,6 +45,8 @@ use crate::render::{FrameStats, ObjCost, View, Waves, pick_ray};
 use crate::scene::{Scene, TerrainCache};
 use crate::settings::{Mode, MotionRate, Settings};
 use actions::Act;
+use icons::Icon;
+use browser::FileDialog;
 use doc::{Doc, Selection};
 use eframe::egui;
 use materials::Library;
@@ -60,7 +70,9 @@ pub(crate) fn since_start() -> u128 {
     STARTED.get().map_or(0, |t| t.elapsed().as_millis())
 }
 
-pub fn run(path: PathBuf) -> Result<(), String> {
+/// The viewer on the scene at `path`; `browse`: with the scene browser over
+/// it (no scene was named).
+pub fn run(path: PathBuf, browse: bool) -> Result<(), String> {
     STARTED.get_or_init(Instant::now);
     let (config, config_error) = config::Config::load();
     // the renderer may use a share of the cores (90% unless the preferences
@@ -70,6 +82,7 @@ pub fn run(path: PathBuf) -> Result<(), String> {
         .num_threads(((cores as f32 * config.cpu_share.clamp(0.1, 1.0)).round() as usize).max(1))
         .thread_name(|i| format!("trace {i}"))
         .build_global();
+    crate::scene::flame::threads();
     // (the cycle counter's rate, measured over 20 ms off the interface's
     // thread: the heat map's and the inspector's costs ask for it)
     std::thread::spawn(crate::render::ticks_per_us);
@@ -80,10 +93,10 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     std::thread::spawn(|| recover::prune(&recover::dir(), recover::KEEP));
     // the window on Vulkan (probing GL as well took 70 ms at start); where
     // that cannot open a window, again with GL
-    match launch(&path, wgpu::Backends::PRIMARY, &config, config_error.clone()) {
+    match launch(&path, browse, wgpu::Backends::PRIMARY, &config, config_error.clone()) {
         Err(e) if !e.contains("ray:") && wgpu::Backends::from_env().is_none() => {
             eprintln!("ray: {e}; trying again with OpenGL as well");
-            launch(&path, wgpu::Backends::PRIMARY | wgpu::Backends::GL, &config, config_error)
+            launch(&path, browse, wgpu::Backends::PRIMARY | wgpu::Backends::GL, &config, config_error)
         }
         r => r,
     }
@@ -199,7 +212,7 @@ impl Drop for FullFlames {
 type Compiled = (serde_json::Value, Arc<Scene>, TerrainCache, Settings, Option<FullFlames>);
 
 /// Opens the window on `backends` (the scene loaded afresh for it).
-fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Config, config_error: Option<String>) -> Result<(), String> {
+fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config: &config::Config, config_error: Option<String>) -> Result<(), String> {
     let config = config.clone();
     let (mut v, moment) = crate::scene::read_doc(path).map_err(|e| format!("ray: {}: {e}", path.display()))?;
     crate::scene::json::migrate(&mut v);
@@ -295,6 +308,9 @@ fn launch(path: &std::path::Path, backends: wgpu::Backends, config: &config::Con
             }
             app.config_error = config_error;
             app.remember();
+            if browse {
+                app.file_dialog = Some(FileDialog::new(false, &app.path));
+            }
             Ok(Box::new(app))
         }),
     )
@@ -617,8 +633,6 @@ const WHOLE_LOAD: f32 = 0.9;
 /// Once around (View > Go once around): how long it takes, seconds.
 const AROUND_SECS: f32 = 8.0;
 
-/// The Open and Save as window: the scene files in a folder, and the name
-/// typed or picked.
 /// A screenshot rendering whole (P): the moment as it was when P went down
 /// (the file and the picture's text chunks: keyword, text, compressed),
 /// written once the view, held still at the screenshot's size, has every
@@ -627,66 +641,6 @@ struct Still {
     out: PathBuf,
     text: Vec<(&'static str, String, bool)>,
     posted: Option<u64>,
-}
-
-struct FileDialog {
-    save: bool,
-    dir: PathBuf,
-    name: String,
-    /// each file: its path, objects, and description
-    files: Vec<(PathBuf, usize, String)>,
-    /// the folders in `dir`
-    dirs: Vec<PathBuf>,
-    /// Save as onto an existing file asks again
-    confirm: bool,
-}
-
-impl FileDialog {
-    fn new(save: bool, current: &std::path::Path) -> FileDialog {
-        let dir = current.parent().filter(|d| d.is_dir()).map_or_else(|| PathBuf::from("saves"), PathBuf::from);
-        let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut d = FileDialog { save, dir, name, files: Vec::new(), dirs: Vec::new(), confirm: false };
-        d.list();
-        d
-    }
-
-    /// Reads the folder: its scenes (with their sizes and descriptions) and folders.
-    fn list(&mut self) {
-        let entries: Vec<PathBuf> = std::fs::read_dir(&self.dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
-        self.dirs = entries.iter().filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).cloned().collect();
-        self.dirs.sort();
-        self.files = entries
-            .into_iter()
-            .filter_map(|p| match p.extension().and_then(|x| x.to_str()) {
-                Some("json") => {
-                    let v: serde_json::Value = std::fs::read_to_string(&p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-                    let n = v.get("objects").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
-                    let d = v.get("description").and_then(serde_json::Value::as_str).unwrap_or("").to_string();
-                    Some((p, n, d))
-                }
-                // (screenshots open as the moment they were taken)
-                Some("png") if !self.save => still_entry(&p).map(|(n, d)| (p, n, d)),
-                _ => None,
-            })
-            .collect();
-        self.files.sort();
-        self.confirm = false;
-    }
-
-    /// Into another folder.
-    fn go(&mut self, dir: PathBuf) {
-        self.dir = dir;
-        self.list();
-    }
-
-    /// The typed name as a path: in the folder unless it has one, with .json.
-    fn target(&self) -> PathBuf {
-        let mut p = PathBuf::from(self.name.trim());
-        if p.extension().is_none() {
-            p.set_extension("json");
-        }
-        if p.components().count() == 1 { self.dir.join(p) } else { p }
-    }
 }
 
 /// What the selected object's handles do (the view's toolbar, or T).
@@ -946,6 +900,8 @@ pub struct App {
     /// Camera > focus on; Esc gives it up)
     pick_focus: bool,
     file_dialog: Option<FileDialog>,
+    /// the interface's own: toasts, the command palette, the looks' tiles
+    desk: Desk,
     /// the control socket (the MCP server's way in), and screenshots it
     /// asked for that wait for the image to settle
     remote: Option<remote::Remote>,
@@ -1161,6 +1117,23 @@ pub struct App {
 /// How long a closing window waits for its videos to be finished.
 const VIDEO_FINISH: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// What the interface keeps for itself, nothing of the scene.
+#[derive(Default)]
+struct Desk {
+    toasts: toasts::Toasts,
+    /// the command palette, while it is open
+    palette: Option<palette::Palette>,
+    tiles: looks::Tiles,
+    /// the picture's settings made by hand that a look took the place of
+    before: Option<crate::settings::Settings>,
+    /// a look saved into the file: its settings, and the scene's own under it
+    under: Option<looks::Under>,
+    /// how far each step of RAY_TEST_INPUT is (tests)
+    script: Vec<u8>,
+    /// the scene browser's pictures (from when it is first opened)
+    thumbs: Option<thumbs::Thumbs>,
+}
+
 /// The time the physics may take of a frame of the window: beyond it the
 /// simulation runs slow and the window keeps its rate. Not of a frame
 /// rendered whole (a video's): those take their physics whole.
@@ -1307,6 +1280,7 @@ impl App {
             test_wheel: None,
             pick_focus: false,
             file_dialog: None,
+            desk: Desk::default(),
             remote: if std::env::var_os("RAY_NO_SOCKET").is_some() { None } else { remote::Remote::start(ctx.clone()) },
             shots: Vec::new(),
             window_shot: None,
@@ -1400,6 +1374,7 @@ impl App {
             ctx: ctx.clone(),
         };
         app.offer_kept();
+        app.desk.under = looks::recall(&looks::file(), &app.path);
         // RAY_TEST_SELECT=n selects object n, n/a/b its part a's part b,
         // =env the environment (tests)
         match std::env::var("RAY_TEST_SELECT").ok().as_deref() {
@@ -1415,6 +1390,14 @@ impl App {
         // RAY_TEST_PREFS=1: the Preferences window shows (tests)
         app.show_prefs = std::env::var_os("RAY_TEST_PREFS").is_some();
         // RAY_TEST_OPEN=1: the Open window shows (tests)
+        // RAY_TEST_PALETTE=text: the command palette with that typed (tests)
+        app.desk.palette = std::env::var("RAY_TEST_PALETTE").ok().map(|q| palette::Palette::with(&q));
+        // RAY_TEST_LOOK=n: look n put on (tests)
+        if let Some(i) = std::env::var("RAY_TEST_LOOK").ok().and_then(|v| v.parse::<usize>().ok())
+            && i < looks::LOOKS.len()
+        {
+            app.set_look(i);
+        }
         if std::env::var_os("RAY_TEST_OPEN").is_some() {
             app.file_dialog = Some(FileDialog::new(false, &app.path));
         }
@@ -1463,7 +1446,9 @@ impl App {
     }
 
     fn say(&mut self, m: impl Into<String>) {
-        self.message = Some((m.into(), Instant::now()));
+        let m = m.into();
+        self.desk.toasts.push(&m);
+        self.message = Some((m, Instant::now()));
     }
 
     /// A part of the frame ends here (pace.rs PARTS), when pacing is measured.
@@ -1677,6 +1662,7 @@ impl App {
                 {
                     self.sel = Selection::None;
                 }
+                self.desk.under = looks::recall(&looks::file(), &self.path);
                 self.compile();
                 if self.error.is_none() {
                     if reset_camera {
@@ -1729,9 +1715,12 @@ impl App {
             self.say(e.clone());
             return Err(e);
         }
+        let under = self.under_look();
         self.store_view();
         match self.doc.save(&path) {
             Ok(()) => {
+                looks::remember(&looks::file(), &path, under);
+                self.desk.under = under;
                 self.path = path;
                 self.mtime = mtime(&self.path);
                 self.changed_on_disk = false;
@@ -1772,6 +1761,7 @@ impl App {
             .and_then(|t| std::fs::write(&path, t + "\n").map_err(|e| e.to_string()));
         match r {
             Ok(()) => {
+                looks::remember(&looks::file(), &path, self.under_look());
                 // (the file being edited: no reload of what was just written)
                 if self.path == path {
                     self.mtime = mtime(&self.path);
@@ -1848,6 +1838,8 @@ impl App {
         }
         self.settings = s;
         self.path = moment.as_ref().map_or_else(|| path.clone(), |m| still_source(&path, m));
+        self.desk.before = None;
+        self.desk.under = looks::recall(&looks::file(), &path);
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
         self.original = v.clone();
@@ -2057,126 +2049,6 @@ impl App {
             self.game = Some(g);
         }
         self.say(format!("opened {}: a screenshot of {} (saving writes there)", png.display(), self.path.display()));
-    }
-
-    /// The Open / Save as window.
-    fn file_window(&mut self, ctx: &egui::Context) {
-        // (the quick save slot is named as such in the list)
-        let slot = std::fs::canonicalize(self.quick_save_path()).ok();
-        let shots = config::expand(&self.config.screenshots);
-        let Some(d) = &mut self.file_dialog else { return };
-        let mut open = true;
-        let (mut go, mut pick, mut cancel, mut into) = (false, None, false, None);
-        let title = if d.save { "Save scene as" } else { "Open scene" };
-        // (the list as tall as six tenths of the window: at an area's own
-        // 400 points six of the folder's scenes showed at a time)
-        let list_h = (ctx.content_rect().height() * 0.6).clamp(300.0, 700.0);
-        egui::Window::new(title).open(&mut open).collapsible(false).resizable(true).default_width(520.0).default_height(list_h + 140.0).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let up = d.dir.parent().filter(|p| !p.as_os_str().is_empty()).map(PathBuf::from).or_else(|| std::fs::canonicalize(&d.dir).ok().and_then(|c| c.parent().map(PathBuf::from)));
-                if ui.add_enabled(up.is_some(), egui::Button::new("↑")).on_hover_text("The folder this one is in.").clicked() {
-                    into = up;
-                }
-                if ui.button("saves/").on_hover_text("The scenes that come with ray, and the quick save.").clicked() {
-                    into = Some(PathBuf::from("saves"));
-                }
-                if !d.save && ui.button("screenshots/").on_hover_text("Your screenshots (the folder in Preferences): open one to go back to the moment it shows.").clicked() {
-                    let _ = std::fs::create_dir_all(&shots);
-                    into = Some(shots.clone());
-                }
-                if ui.button("📁").on_hover_text("Open this folder on the desktop.").clicked() {
-                    open_externally(&std::fs::canonicalize(&d.dir).unwrap_or(d.dir.clone()));
-                }
-                style::note(ui, format!("Folder: {}", d.dir.display()));
-            });
-            egui::ScrollArea::vertical().max_height(list_h).show(ui, |ui| {
-                for p in &d.dirs {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    if ui.selectable_label(false, format!("📁 {name}/")).on_hover_text("Open this folder.").clicked() {
-                        into = Some(p.clone());
-                    }
-                }
-                for (p, n, desc) in &d.files {
-                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let tag = if slot.is_some() && std::fs::canonicalize(p).ok() == slot { "   (quick save, F9)" } else { "" };
-                    let r = ui.selectable_label(d.name == name, format!("{name}   ({n} objects){tag}"));
-                    let r = if desc.is_empty() { r } else { r.on_hover_text(desc.as_str()) };
-                    // (the first sentence: the whole of a long one left room
-                    // for three scenes; all of it on hover)
-                    if !desc.is_empty() {
-                        style::note(ui, first_sentence(desc, 110));
-                    }
-                    ui.add_space(2.0);
-                    if r.clicked() {
-                        d.name = name;
-                        d.confirm = false;
-                    }
-                    if r.double_clicked() {
-                        pick = Some(p.clone());
-                    }
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("File");
-                let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(320.0).hint_text("name.json, or a path"));
-                if r.changed() {
-                    d.confirm = false;
-                }
-                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    go = true;
-                }
-            });
-            let exists = d.target().exists();
-            if d.save && d.confirm {
-                ui.colored_label(style::WARN, format!("{} exists: Save again to replace it.", d.target().display()));
-            }
-            if !d.save && self.doc.dirty {
-                ui.colored_label(style::WARN, "Unsaved edits to this scene will be lost.");
-            }
-            ui.horizontal(|ui| {
-                let label = if d.save { if d.confirm { "Replace" } else { "Save" } } else { "Open" };
-                if ui.add_enabled(!d.name.trim().is_empty() && (d.save || exists), egui::Button::new(egui::RichText::new(label).strong())).clicked() {
-                    go = true;
-                }
-                if ui.button("Cancel").on_hover_text("Close this window (Esc).").clicked() {
-                    cancel = true;
-                }
-            });
-        });
-        if let Some(dir) = into {
-            d.go(dir);
-        }
-        let target = d.target();
-        let (save, confirm) = (d.save, d.confirm);
-        if !open || cancel {
-            self.file_dialog = None;
-            return;
-        }
-        if let Some(p) = pick.filter(|_| !save) {
-            go = true;
-            self.file_dialog.as_mut().unwrap().name = p.to_string_lossy().into_owned();
-        }
-        if !go {
-            return;
-        }
-        if save {
-            // replacing another file takes a second click
-            if target.exists() && target != self.path && !confirm {
-                self.file_dialog.as_mut().unwrap().confirm = true;
-                return;
-            }
-            // (a failed save keeps the window open, to try another name)
-            if self.save_as(target).is_ok() {
-                self.file_dialog = None;
-            }
-        } else {
-            let target = self.file_dialog.as_ref().map(FileDialog::target).unwrap_or(target);
-            match self.open(target) {
-                Ok(()) => self.file_dialog = None,
-                Err(e) => self.say(format!("open failed: {e}")),
-            }
-        }
     }
 
     /// P / F12: the 3D view as a PNG, or (Preferences) the whole window as
@@ -2779,7 +2651,7 @@ impl App {
                     if ui.add(egui::Button::new(format!("{}  {name}", i + 1)).shortcut_text(keys)).on_hover_text("Go to this view.").clicked() {
                         go = Some(i);
                     }
-                    if ui.small_button("✕").on_hover_text("Take this view out of the list (Ctrl+Z brings it back).").clicked() {
+                    if icons::tool(ui, Icon::Close, "Remove", false, 20.0).on_hover_text("Take this view out of the list (Ctrl+Z brings it back).").clicked() {
                         remove = Some(i);
                     }
                 });
@@ -3006,130 +2878,6 @@ impl App {
         b.punt(p.point, d, speed);
         let m = b.mass;
         self.say(format!("gravity gun: {m:.1} kg sent off at {speed:.0} m/s"));
-    }
-
-    /// The gravity gun on the crosshair: while it charges, a ring filling
-    /// round it (amber to white-hot, its strength beside it); when it fires,
-    /// a beam from below the view to the crosshair, fading.
-    fn gun_sight(&self, p: &egui::Painter, r: egui::Rect, c: egui::Pos2) {
-        if let Some(t0) = self.gun {
-            let k = ((self.now() - t0) as f32 / physics::GUN_CHARGE).min(1.0);
-            let ring = |a0: f32, a1: f32, w: f32, col: egui::Color32| {
-                let n = ((a1 - a0) * 40.0).ceil().max(2.0) as usize;
-                let pts: Vec<egui::Pos2> = (0..=n).map(|i| {
-                    let a = a0 + (a1 - a0) * i as f32 / n as f32 - std::f32::consts::FRAC_PI_2;
-                    c + egui::vec2(a.cos(), a.sin()) * 20.0
-                }).collect();
-                p.add(egui::Shape::line(pts, egui::Stroke::new(w, col)));
-            };
-            ring(0.0, std::f32::consts::TAU, 4.0, egui::Color32::from_black_alpha(110));
-            let hot = egui::Color32::from_rgb(255, (150.0 + 105.0 * k) as u8, (40.0 + 200.0 * k * k) as u8);
-            ring(0.0, std::f32::consts::TAU * k.max(0.02), 3.0, hot);
-            let strength = 0.1 + 0.9 * k;
-            p.text(c + egui::vec2(28.0, 0.0), egui::Align2::LEFT_CENTER, format!("{:.0}%", strength * 100.0), egui::FontId::proportional(12.0), hot);
-        }
-        if let Some(t) = self.gun_shot {
-            let age = (self.now() - t) as f32;
-            if age < 0.2 {
-                let a = (255.0 * (1.0 - age / 0.2)) as u8;
-                let from = egui::pos2(c.x + r.width() * 0.12, r.bottom());
-                p.line_segment([from, c], egui::Stroke::new(6.0, egui::Color32::from_rgba_unmultiplied(255, 150, 40, a / 3)));
-                p.line_segment([from, c], egui::Stroke::new(2.0, egui::Color32::from_rgba_unmultiplied(255, 230, 180, a)));
-                p.circle_filled(c, 6.0 + 30.0 * age, egui::Color32::from_rgba_unmultiplied(255, 180, 60, a / 2));
-            }
-        }
-    }
-
-    /// Game mode's rocket gauge (bottom right): it fills as the rocket builds
-    /// up, from amber to red, with a tick where its push holds the walker up
-    /// at this lean under this gravity: above it, it climbs.
-    fn rocket_meter(&self, p: &egui::Painter, r: egui::Rect, g: &game::Game) {
-        let (w, h) = (16.0, 160.0);
-        let bar = egui::Rect::from_min_size(egui::pos2(r.right() - 30.0 - w, r.bottom() - 40.0 - h), egui::vec2(w, h));
-        let back = bar.expand2(egui::vec2(10.0, 24.0));
-        p.rect_filled(back, egui::CornerRadius::same(6), egui::Color32::from_black_alpha(if g.power > 0.0 { 150 } else { 90 }));
-        p.rect_stroke(bar, egui::CornerRadius::same(3), egui::Stroke::new(1.0, egui::Color32::from_white_alpha(120)), egui::StrokeKind::Outside);
-        let k = g.power.clamp(0.0, 1.0) as f32;
-        if k > 0.0 {
-            let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * k) as u8;
-            let col = egui::Color32::from_rgb(255, mix(196, 70), mix(64, 24));
-            let fill = egui::Rect::from_min_max(egui::pos2(bar.left(), bar.bottom() - bar.height() * k), bar.max);
-            p.rect_filled(fill, egui::CornerRadius::same(3), col);
-        }
-        if g.lift <= 1.0 {
-            let y = bar.bottom() - bar.height() * g.lift as f32;
-            p.line_segment([egui::pos2(bar.left() - 5.0, y), egui::pos2(bar.right() + 5.0, y)], egui::Stroke::new(2.0, egui::Color32::WHITE));
-            p.text(egui::pos2(bar.left() - 8.0, y), egui::Align2::RIGHT_CENTER, "lift", egui::FontId::proportional(11.0), egui::Color32::from_white_alpha(200));
-        }
-        let font = egui::FontId::proportional(12.0);
-        p.text(egui::pos2(bar.center().x, bar.bottom() + 6.0), egui::Align2::CENTER_TOP, format!("{:.0}%", k * 100.0), font.clone(), egui::Color32::from_white_alpha(230));
-        p.text(egui::pos2(bar.center().x, bar.top() - 6.0), egui::Align2::CENTER_BOTTOM, "rocket", font, egui::Color32::from_white_alpha(200));
-    }
-
-    /// Game mode's crosshair, the walker's height and, for a while, the keys.
-    fn game_hud(&self, ui: &egui::Ui) {
-        let Some(g) = &self.game else { return };
-        let p = ui.painter();
-        let r = self.view_rect;
-        let c = r.center();
-        // (orange over something the gravity gun can move)
-        let lit = if self.gun_target { egui::Color32::from_rgb(255, 160, 40) } else { egui::Color32::from_white_alpha(220) };
-        for (w, col) in [(3.0, egui::Color32::from_black_alpha(140)), (1.5, lit)] {
-            p.line_segment([c - egui::vec2(9.0, 0.0), c + egui::vec2(9.0, 0.0)], egui::Stroke::new(w, col));
-            p.line_segment([c - egui::vec2(0.0, 9.0), c + egui::vec2(0.0, 9.0)], egui::Stroke::new(w, col));
-        }
-        self.gun_sight(p, r, c);
-        let mut text = format!("{} tall", length_text(g.height));
-        if g.jetting {
-            let deg = g.lean.to_degrees().round();
-            let lean = match deg {
-                d if d > 0.0 => format!(", leaning {d}° forward"),
-                d if d < 0.0 => format!(", leaning {}° back", -d),
-                _ => String::new(),
-            };
-            text.push_str(&format!("   ▲ rocket{lean}"));
-        } else if g.diving {
-            text.push_str("   ≈ diving (look and W A S D to swim; Space swims up; come up for air)");
-        } else if g.wet > 0.3 && !g.grounded {
-            text.push_str("   ≈ swimming (Space kicks up, looking down dives; swim into rock to climb out)");
-        }
-        if self.run_on {
-            text.push_str("   » running");
-        }
-        // (two lines, the way back first: one ran under the rocket gauge and
-        // lost its end in a narrower window)
-        if g.since.elapsed().as_secs_f32() < 10.0 {
-            text = format!(
-                "Tab or Esc: back to editing · F1 these keys · F10 record\nW A S D walk or swim · Shift run (tap: keeps running) · Space jump (with W A S D: leap; in water: kick up, looking down: dive) · R / F grow / shrink · O get out (stuck)\nleft button: gravity gun (hold to charge, let go to fire) · right button: rocket (look down to lean)\n{text}"
-            );
-        }
-        self.rocket_meter(p, r, g);
-        let at = egui::pos2(r.left() + 14.0, r.bottom() - 14.0);
-        let font = egui::FontId::proportional(15.0);
-        p.text(at + egui::vec2(1.0, 1.0), egui::Align2::LEFT_BOTTOM, &text, font.clone(), egui::Color32::from_black_alpha(180));
-        p.text(at, egui::Align2::LEFT_BOTTOM, &text, font.clone(), egui::Color32::from_white_alpha(230));
-        // what the menu bar would say (a recording just finished, a quick
-        // save, F9's "again to discard"), at the top; not while recording:
-        // it would be in the video
-        if self.recorder.is_none() {
-            let mut notes = Vec::new();
-            if let Some((path, saved)) = &self.last_video
-                && saved.elapsed().as_secs_f32() < VIDEO_NOTE_SECS
-            {
-                notes.push((format!("🎬 saved {}", path.display()), egui::Color32::from_rgb(255, 210, 120)));
-            }
-            if let Some((m, at)) = &self.message
-                && at.elapsed().as_secs_f32() < 4.0
-            {
-                notes.push((m.clone(), egui::Color32::from_white_alpha(230)));
-            }
-            let mut at = egui::pos2(r.left() + 14.0, r.top() + 14.0);
-            for (note, col) in notes {
-                p.text(at + egui::vec2(1.0, 1.0), egui::Align2::LEFT_TOP, &note, font.clone(), egui::Color32::from_black_alpha(180));
-                p.text(at, egui::Align2::LEFT_TOP, &note, font.clone(), col);
-                at.y += 22.0;
-            }
-        }
     }
 
     fn pick_at(&self, pos: egui::Pos2) -> Option<crate::render::Pick> {
@@ -3985,10 +3733,11 @@ impl App {
     fn tool_bar(&mut self, ui: &egui::Ui) {
         let at = self.view_rect.left_top() + egui::vec2(10.0, 10.0);
         egui::Area::new(egui::Id::new("handle tools")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            style::floating(ui).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 ui.horizontal(|ui| {
-                    for t in Tool::ALL {
-                        if ui.selectable_label(self.tool == t, t.label()).on_hover_text(t.tip()).clicked() {
+                    for (t, icon) in Tool::ALL.into_iter().zip([Icon::Move, Icon::Rotate, Icon::Scale]) {
+                        if icons::tool(ui, icon, t.label(), self.tool == t, 30.0).on_hover_text(format!("{} (T). {}", t.label(), t.tip())).clicked() {
                             self.tool = t;
                         }
                     }
@@ -4028,7 +3777,8 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context, dt: f32) {
-        let typing = ctx.wants_keyboard_input();
+        // (the command palette has them all while it is open)
+        let typing = ctx.wants_keyboard_input() || self.desk.palette.is_some();
         if typing {
             return;
         }
@@ -4293,6 +4043,7 @@ impl App {
                 self.say(format!("handles: {}", self.tool.label().to_lowercase()));
             }
             Act::Help => self.help = !self.help,
+            Act::Palette => self.desk.palette = if self.desk.palette.is_some() { None } else { Some(palette::Palette::default()) },
             Act::Library => self.show_library = !self.show_library,
             Act::Modifiers => self.show_modifiers = !self.show_modifiers,
             Act::Headlight => {
@@ -4773,6 +4524,8 @@ impl App {
             });
             self.test_menu(ui, "view", &view.response);
             ui.menu_button("Help", |ui| {
+                self.item(ui, Act::Palette);
+                ui.separator();
                 for (tab, name, tip) in [
                     (help::Tab::Shapes, "Shapes", "Every shape type and its parameters."),
                     (help::Tab::Materials, "Materials", "Material settings, the patterns and lights."),
@@ -4790,49 +4543,29 @@ impl App {
             ui.separator();
             // the scene's quick actions
             let held = self.paused.is_some();
-            for (act, icon) in [(Act::DropAll, "⬇"), (Act::Reset, "⟲"), (Act::Pause, if held { "⏵" } else { "⏸" }), (Act::Game, "▶")] {
+            for (act, icon) in [(Act::DropAll, Icon::Drop), (Act::Reset, Icon::Reset), (Act::Pause, if held { Icon::Play } else { Icon::Pause }), (Act::Game, Icon::Walk)] {
                 let a = actions::get(act);
                 let keys = actions::keys_text(ui.ctx(), a);
                 let tip = if keys.is_empty() { a.tip.to_string() } else { format!("{} ({keys})", a.tip) };
                 // (a switch that is on shows it: the scene held still)
-                let button = egui::Button::selectable(self.act_on(act) && act == Act::Pause, format!("{icon} {}", self.act_name(act)));
-                if ui.add(button).on_hover_text(tip).clicked() {
+                let on = self.act_on(act) && act == Act::Pause;
+                if icons::button(ui, icon, &self.act_name(act), on).on_hover_text(tip).clicked() {
                     self.run_act(act);
                 }
             }
             ui.separator();
             let name = self.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             if self.doc.dirty {
-                ui.label(egui::RichText::new(format!("{name} ●")).strong()).on_hover_text("Unsaved edits (Ctrl+S saves).");
+                ui.label(egui::RichText::new(format!("{name} ●")).font(style::strong(13.0)).color(ui.visuals().strong_text_color())).on_hover_text("Unsaved edits (Ctrl+S saves).");
             } else {
                 ui.label(name).on_hover_text("Saved.");
             }
             if self.changed_on_disk {
-                ui.colored_label(style::WARN, "⚠ changed on disk")
+                ui.colored_label(style::WARN, "changed on disk")
                     .on_hover_text("The file changed outside ray while you have unsaved edits. File > Revert loads it (losing your edits); Save overwrites it.");
             }
             if let Some(e) = &self.error {
                 ui.colored_label(style::ERROR, format!("⛔ {e}"));
-            }
-            if let Some((m, at)) = &self.message
-                && at.elapsed().as_secs_f32() < 4.0
-            {
-                ui.label(egui::RichText::new(m).color(ui.visuals().weak_text_color()));
-            }
-            // a finished recording: where it is, for a while
-            if let Some((path, at)) = &self.last_video
-                && at.elapsed().as_secs_f32() < VIDEO_NOTE_SECS
-            {
-                let path = path.clone();
-                ui.label(egui::RichText::new(format!("🎬 saved {}", path.display())).color(style::WARN));
-                if ui.small_button("▶ play").on_hover_text("Open it in the desktop's video player.").clicked() {
-                    open_externally(&path);
-                }
-                if ui.small_button("📁 folder").on_hover_text("Open the folder it is in.").clicked()
-                    && let Some(dir) = path.parent()
-                {
-                    open_externally(dir);
-                }
             }
             // what the view is doing, at the right end (where there is room
             // for it: a narrow window's menu bar is full already)
@@ -4840,7 +4573,7 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     self.view_status(ui);
                     if self.paused.is_some() {
-                        ui.label(egui::RichText::new("held still ·").color(style::WARN)).on_hover_text("The scene is held still (Edit > Resume, or Z, lets it go on): its emitters, falling objects and waves wait.");
+                        ui.label(egui::RichText::new("held still").color(style::ACCENT)).on_hover_text("The scene is held still (Edit > Resume, or Z, lets it go on): its emitters, falling objects and waves wait.");
                     }
                 });
             }
@@ -4900,7 +4633,7 @@ impl App {
         // of focus is known to be on its way to a sharp one)
         if self.scene.drafts > 0 && self.full_flames.as_ref().is_some_and(|f| f.since.elapsed().as_secs_f32() > 0.4) && ui.available_width() > 460.0 {
             let n = self.scene.drafts;
-            ui.label(egui::RichText::new(format!("· drawing {n} flame{}", if n == 1 { "" } else { "s" })).color(style::ACCENT)).on_hover_text(
+            ui.label(egui::RichText::new(format!("drawing {n} flame{}", if n == 1 { "" } else { "s" })).color(style::QUANTITY)).on_hover_text(
                 "Fractal flames show as quick drafts (half the resolution, a little out of focus) while they are drawn in full: a scene just opened, a slider let go. They sharpen by themselves when that is done; a screenshot or a video waits for it. Preferences > Performance > draft flames first turns drafts off.",
             );
         }
@@ -4909,7 +4642,7 @@ impl App {
         // frame's time go. Nothing else says why things fall as through
         // syrup)
         if self.physics_pace < 0.9 && self.physics_stepped.elapsed().as_secs_f32() < 0.3 && ui.available_width() > 460.0 {
-            ui.label(egui::RichText::new(format!("· physics at {:.0}% speed", self.physics_pace * 100.0)).color(style::WARN)).on_hover_text(
+            ui.label(egui::RichText::new(format!("physics at {:.0}% speed", self.physics_pace * 100.0)).color(style::WARN)).on_hover_text(
                 "So many bodies are in motion that the physics cannot keep up with the clock: it has ten milliseconds of each frame, the simulation runs slow for the rest, and the window keeps its rate. A video rendered a frame at a time (a steady recording, Record once around) takes every step and plays at full speed.",
             );
         }
@@ -4921,7 +4654,7 @@ impl App {
             // (where the bar has room for it: in a narrow window the hover
             // text says it)
             let own = if self.self_moving() && (mw, mh) != (w, h) && ui.available_width() > 460.0 { " · the scene moves (Z holds it)" } else { "" };
-            ui.label(egui::RichText::new(format!("{:.0} fps · {size}{own}", self.view_fps)).color(style::ACCENT)).on_hover_text(
+            ui.label(egui::RichText::new(format!("{:.0} fps · {size}{own}", self.view_fps)).color(ui.visuals().text_color())).on_hover_text(
                 "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off; it is not drawn at under a third of the resolution for long, but at fewer images a second.",
             );
             return;
@@ -4936,7 +4669,7 @@ impl App {
         } else {
             ui.label(egui::RichText::new(format!("{} / {most} samples · {w} × {h}", st.samples)).color(weak))
                 .on_hover_text("The view stands still and gathers samples: edges smooth out, and a path-traced image loses its grain. It starts anew when the view or the scene changes.");
-            ui.add(egui::ProgressBar::new(st.samples as f32 / most as f32).desired_width(72.0).desired_height(6.0));
+            ui.add(egui::ProgressBar::new(st.samples as f32 / most as f32).desired_width(72.0).desired_height(4.0).fill(style::QUANTITY));
         }
     }
 
@@ -5099,6 +4832,7 @@ impl App {
     fn test_hook(&mut self, ctx: &egui::Context) {
         let Some((path, n)) = self.test_shot.clone() else { return };
         self.test_drag_step();
+        self.script_log(ctx);
         if self.frames.is_multiple_of(5) {
             eprintln!(
                 "test: frame {} at {:.1} s, samples {}, gpu share {:.2} ({:.1} ms gpu, {:.1} ms cpu), traced {}, bodies {}, ripples {}",
@@ -5221,6 +4955,7 @@ impl eframe::App for App {
             raw.events.push(egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         }
         self.inject_held(raw);
+        self.script_input(ctx, raw);
         // RAY_TEST_NUDGE (see test_hook): its key presses at frame 20
         if self.frames == 20
             && let Ok(v) = std::env::var("RAY_TEST_NUDGE")
@@ -5369,6 +5104,10 @@ impl eframe::App for App {
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
         self.frames += 1;
         self.pointer_at_work = ctx.is_using_pointer() || self.test_draft;
+        // (here, not in the browser's window: that is not drawn in game mode)
+        if let Some(t) = &self.desk.thumbs {
+            t.rest(self.file_dialog.is_none() || self.view_in_use());
+        }
         if let Some(p) = &mut self.pace {
             p.dropped = self.render.dropped();
             p.frame(self.frames);
@@ -5538,6 +5277,7 @@ impl eframe::App for App {
         } else {
             self.interface(ctx);
         }
+        self.show_toasts(ctx);
         self.lap(1);
 
         egui::CentralPanel::default().frame(egui::Frame::NONE.fill(egui::Color32::BLACK)).show(ctx, |ui| {
@@ -6040,6 +5780,7 @@ impl App {
             match self.record_done.remove(i).join() {
                 Ok(path) => {
                     let path = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(path));
+                    self.desk.toasts.video(path.clone());
                     self.last_video = Some((path, Instant::now()));
                 }
                 Err(e) => {
@@ -6108,11 +5849,18 @@ impl App {
     /// The menu, the panels and the windows (all of it but the view; none
     /// of it in game mode).
     fn interface(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("menu").show(ctx, |ui| self.menu(ui));
+        let bar = |ctx: &egui::Context| egui::Frame::side_top_panel(&ctx.style());
+        egui::TopBottomPanel::top("menu").frame(bar(ctx).inner_margin(egui::Margin::symmetric(8, 4))).show(ctx, |ui| self.menu(ui));
         if self.show_perf {
-            egui::TopBottomPanel::bottom("perf").resizable(true).default_height(150.0).min_height(90.0).show(ctx, |ui| {
-                self.perf.ui(ui);
-            });
+            if self.config.load_charts {
+                egui::TopBottomPanel::bottom("perf").resizable(true).default_height(150.0).min_height(90.0).show(ctx, |ui| {
+                    self.config.load_charts = !self.perf.ui(ui);
+                });
+            } else {
+                egui::TopBottomPanel::bottom("perf strip").exact_height(26.0).frame(bar(ctx).inner_margin(egui::Margin::symmetric(8, 0))).show(ctx, |ui| {
+                    self.config.load_charts = self.perf.strip(ui);
+                });
+            }
         }
         if self.show_scene {
             egui::SidePanel::left("scene").resizable(true).default_width(360.0).show(ctx, |ui| {
@@ -6128,6 +5876,7 @@ impl App {
             self.help_window(ctx);
         }
         self.file_window(ctx);
+        self.palette_window(ctx);
         self.previews.poll(ctx);
         self.preferences_window(ctx);
         self.library_window(ctx);
@@ -6139,7 +5888,7 @@ impl App {
             let screen = ctx.content_rect();
             let right = if self.view_rect.width() > 1.0 { self.view_rect.right() } else { screen.right() - 320.0 };
             let at = egui::pos2(right - 8.0, screen.top() + 40.0);
-            egui::Window::new("☀ Environment")
+            egui::Window::new("Environment")
                 .open(&mut open)
                 .pivot(egui::Align2::RIGHT_TOP)
                 .default_pos(at)

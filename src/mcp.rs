@@ -316,9 +316,9 @@ fn launch(scene: Option<&str>) -> Result<Value, String> {
         .or_else(|| exe.ancestors().nth(3).map(PathBuf::from).filter(|d| d.join("saves").is_dir()))
         .unwrap_or_else(|| PathBuf::from("."));
     let mut c = std::process::Command::new(&exe);
-    if let Some(s) = scene {
-        c.arg(s);
-    }
+    // (always named: with none the viewer opens on the scene browser, over
+    // the view and holding the keys)
+    c.arg(scene.unwrap_or("saves/showcase.json"));
     use std::os::unix::process::CommandExt;
     // its own process group, so it outlives this server; nothing on our stdout
     c.current_dir(&root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).process_group(0);

@@ -414,6 +414,25 @@ fn orbit(xs: &[XForm], fin: Option<&XForm>, table: &[u8], seed: u64, run: usize,
     }
 }
 
+thread_local! {
+    /// this thread draws its flames itself (`draw_here`)
+    static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From now on this thread draws the flames of the scenes it compiles
+/// itself, on the pool it is of: a thumbnail's, on its one core at the
+/// lowest priority.
+pub fn draw_here() {
+    HERE.set(true);
+}
+
+/// How many threads the renderer has, asked for once at the start (the
+/// viewer): whoever draws the first flame may be of a pool of another size.
+pub fn threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(rayon::current_num_threads)
+}
+
 /// The threads flames are drawn on: their own, not the renderer's pool.
 /// Work given to that pool from outside it (the window's thread, where a
 /// scene is compiled) waits until the pool's own is done: a flame changed
@@ -422,11 +441,14 @@ fn orbit(xs: &[XForm], fin: Option<&XForm>, table: &[u8], seed: u64, run: usize,
 /// (`build_aside`), others again for the same reason: a draft asked for
 /// meanwhile would wait for the flame in hand there.
 fn pool(aside: bool) -> Option<&'static rayon::ThreadPool> {
+    if HERE.get() {
+        return None;
+    }
     static POOLS: [std::sync::OnceLock<Option<rayon::ThreadPool>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     // (as many as the renderer has: its share of the cores, Preferences >
     // Performance)
     let name = if aside { "flame-aside" } else { "flame" };
-    POOLS[aside as usize].get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(rayon::current_num_threads()).thread_name(move |i| format!("{name}-{i}")).build().ok()).as_ref()
+    POOLS[aside as usize].get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(threads()).thread_name(move |i| format!("{name}-{i}")).build().ok()).as_ref()
 }
 
 /// `n` counters at zero, from memory that comes zeroed (writing the zeros

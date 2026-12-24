@@ -9,17 +9,43 @@ use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Pos2, Stroke
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-/// The accent: selections, the cost bars, the active tool.
-pub const ACCENT: Color32 = Color32::from_rgb(0x39, 0x87, 0xe5);
-pub const WARN: Color32 = Color32::from_rgb(0xe6, 0xa2, 0x3c);
-pub const ERROR: Color32 = Color32::from_rgb(0xe0, 0x4f, 0x4f);
+/// What is held: the selection, in the lists, the tools and the view alike
+/// (the outline round it, render/post.rs, is this amber too).
+pub const ACCENT: Color32 = Color32::from_rgb(0xff, 0xa0, 0x20);
+/// The same as a field behind text, and that text.
+pub const HELD: Color32 = Color32::from_rgb(0x5e, 0x42, 0x17);
+pub const HELD_TEXT: Color32 = Color32::from_rgb(0xff, 0xe2, 0xb4);
+/// How much of something: sliders, cost bars, progress, ray's own load.
+pub const QUANTITY: Color32 = Color32::from_rgb(0x4a, 0x93, 0xe6);
+pub const GOOD: Color32 = Color32::from_rgb(0x62, 0xb8, 0x7a);
+pub const WARN: Color32 = Color32::from_rgb(0xff, 0x8a, 0x5c);
+pub const ERROR: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
 /// The width of the name column of property rows.
 pub const LABEL_W: f32 = 118.0;
 
-/// Regular-weight UI fonts from the system, ahead of egui's light default
-/// (which stays behind them, with the emoji and symbol fallbacks): Noto Sans
-/// for the text, DejaVu Sans for the symbols it lacks (arrows, ✕, ☀...).
+/// UI fonts from the system, ahead of egui's light default (which stays
+/// behind them, with the emoji and symbol fallbacks): Noto Sans for the
+/// text, DejaVu Sans for the symbols it lacks (arrows, ✕, ☀...).
 const FONTS: &[(&str, &str)] = &[("ui", "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"), ("ui symbols", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")];
+/// Titles and the names of sections (the text's own weight where it is not
+/// there).
+const BOLD: &str = "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf";
+const STRONG: &str = "strong";
+
+/// The bold face at `size` points.
+pub fn strong(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(STRONG.into()))
+}
+
+/// The surfaces are greys with no tint at all: the picture's colours are
+/// judged beside them. From the deepest: fields to type in, panels, windows
+/// over them, controls, controls under the pointer.
+const FIELD: Color32 = Color32::from_gray(0x13);
+const PANEL: Color32 = Color32::from_gray(0x1d);
+const RAISED: Color32 = Color32::from_gray(0x27);
+const CONTROL: Color32 = Color32::from_gray(0x31);
+const LIT: Color32 = Color32::from_gray(0x3f);
+const EDGE: Color32 = Color32::from_gray(0x36);
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -31,61 +57,99 @@ pub fn apply(ctx: &egui::Context) {
             at += 1;
         }
     }
-    if at > 0 {
-        ctx.set_fonts(fonts);
+    let mut strong = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if let Ok(bytes) = std::fs::read(BOLD) {
+        fonts.font_data.insert("ui bold".into(), Arc::new(egui::FontData::from_owned(bytes)));
+        strong.insert(0, "ui bold".into());
     }
+    fonts.families.insert(FontFamily::Name(STRONG.into()), strong);
+    ctx.set_fonts(fonts);
     ctx.all_styles_mut(|s| {
         s.text_styles = [
-            (TextStyle::Small, FontId::proportional(11.0)),
+            (TextStyle::Small, FontId::proportional(11.5)),
             (TextStyle::Body, FontId::proportional(13.0)),
             (TextStyle::Button, FontId::proportional(13.0)),
-            (TextStyle::Heading, FontId::proportional(17.0)),
+            (TextStyle::Heading, self::strong(15.0)),
             (TextStyle::Monospace, FontId::monospace(12.5)),
         ]
         .into();
+        s.animation_time = 0.11;
         let sp = &mut s.spacing;
         sp.item_spacing = Vec2::new(7.0, 5.0);
-        sp.button_padding = Vec2::new(7.0, 3.0);
-        sp.interact_size.y = 21.0;
-        sp.indent = 16.0;
+        sp.button_padding = Vec2::new(8.0, 3.0);
+        sp.interact_size.y = 22.0;
+        sp.indent = 14.0;
         sp.text_edit_width = 180.0;
+        sp.slider_rail_height = 4.0;
+        sp.icon_width = 15.0;
+        sp.icon_width_inner = 9.0;
         sp.menu_margin = egui::Margin::same(6);
+        sp.window_margin = egui::Margin::same(12);
+        // (thin, and there only while a list is under the pointer)
+        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, ..egui::style::ScrollStyle::floating() };
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
-        v.panel_fill = Color32::from_rgb(0x1d, 0x1f, 0x23);
-        v.window_fill = Color32::from_rgb(0x24, 0x26, 0x2b);
-        v.extreme_bg_color = Color32::from_rgb(0x14, 0x15, 0x18);
-        v.faint_bg_color = Color32::from_rgb(0x22, 0x24, 0x29);
-        v.window_stroke = Stroke::new(1.0, Color32::from_rgb(0x3a, 0x3d, 0x44));
+        v.panel_fill = PANEL;
+        v.window_fill = RAISED;
+        v.extreme_bg_color = FIELD;
+        v.text_edit_bg_color = Some(FIELD);
+        v.faint_bg_color = Color32::from_gray(0x24);
+        v.window_stroke = Stroke::new(1.0, Color32::from_gray(0x44));
         v.window_corner_radius = CornerRadius::same(8);
         v.menu_corner_radius = CornerRadius::same(6);
-        v.selection.bg_fill = ACCENT.linear_multiply(0.55);
-        v.selection.stroke = Stroke::new(1.0, Color32::from_rgb(0xd8, 0xe8, 0xff));
-        v.hyperlink_color = ACCENT;
+        v.window_shadow = egui::Shadow { offset: [0, 8], blur: 28, spread: 0, color: Color32::from_black_alpha(120) };
+        v.popup_shadow = egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(110) };
+        v.selection.bg_fill = HELD;
+        v.selection.stroke = Stroke::new(1.0, HELD_TEXT);
+        v.hyperlink_color = QUANTITY;
         v.warn_fg_color = WARN;
         v.error_fg_color = ERROR;
+        v.weak_text_color = Some(Color32::from_gray(0x8e));
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = CornerRadius::same(4);
+            w.expansion = 0.0;
         }
-        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0x30, 0x33, 0x39));
-        v.widgets.noninteractive.fg_stroke.color = Color32::from_rgb(0xb4, 0xb8, 0xc0);
-        v.widgets.inactive.fg_stroke.color = Color32::from_rgb(0xd2, 0xd5, 0xdb);
-        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(0x2c, 0x2f, 0x35);
-        v.widgets.inactive.bg_fill = Color32::from_rgb(0x34, 0x37, 0x3e);
-        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x38, 0x3c, 0x44);
-        v.widgets.hovered.bg_fill = Color32::from_rgb(0x40, 0x44, 0x4d);
-        v.widgets.active.weak_bg_fill = ACCENT.linear_multiply(0.7);
-        v.widgets.active.bg_fill = ACCENT.linear_multiply(0.8);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, EDGE);
+        v.widgets.noninteractive.fg_stroke.color = Color32::from_gray(0xb6);
+        v.widgets.inactive.fg_stroke.color = Color32::from_gray(0xd6);
+        v.widgets.inactive.weak_bg_fill = CONTROL;
+        v.widgets.inactive.bg_fill = Color32::from_gray(0x3a);
+        v.widgets.hovered.fg_stroke.color = Color32::from_gray(0xf2);
+        v.widgets.hovered.weak_bg_fill = LIT;
+        v.widgets.hovered.bg_fill = Color32::from_gray(0x4a);
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_gray(0x5c));
+        v.widgets.active.fg_stroke.color = Color32::WHITE;
+        v.widgets.active.weak_bg_fill = Color32::from_gray(0x50);
+        v.widgets.active.bg_fill = Color32::from_gray(0x5a);
+        v.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_gray(0x78));
+        v.widgets.open.weak_bg_fill = Color32::from_gray(0x2f);
+        v.widgets.open.bg_fill = LIT;
+        v.widgets.open.bg_stroke = Stroke::new(1.0, Color32::from_gray(0x50));
         v.slider_trailing_fill = true;
+        v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.45 };
         v.striped = false;
     });
+}
+
+/// The frame of what floats over the view: the tools, a toast, the palette.
+pub fn floating(ui: &egui::Ui) -> egui::Frame {
+    floating_ctx(ui.ctx())
+}
+
+pub fn floating_ctx(ctx: &egui::Context) -> egui::Frame {
+    egui::Frame::popup(&ctx.style()).fill(Color32::from_rgba_unmultiplied(0x22, 0x22, 0x22, 0xf2)).stroke(Stroke::new(1.0, Color32::from_white_alpha(24)))
+}
+
+/// The one button of a window that does what it is for.
+pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(egui::Button::new(egui::RichText::new(text).font(strong(13.0)).color(Color32::from_gray(0x16))).fill(ACCENT))
 }
 
 /// A panel's title, with optional buttons to its right.
 pub fn title(ui: &mut egui::Ui, text: &str, right: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(text).heading().strong());
+        ui.add(egui::Label::new(egui::RichText::new(text).heading().color(ui.visuals().strong_text_color())).truncate());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
     });
     ui.add_space(2.0);
@@ -97,12 +161,30 @@ pub fn section<R>(ui: &mut egui::Ui, id: impl std::hash::Hash, text: &str, open:
     // the others closed, for tests' pictures of rows that are closed by
     // default or far down a panel)
     let open = std::env::var("RAY_TEST_SECTIONS").map_or(open, |v| v.split(',').any(|n| n.trim().eq_ignore_ascii_case(text)));
-    ui.add_space(4.0);
-    egui::CollapsingHeader::new(egui::RichText::new(text).strong().color(ui.visuals().strong_text_color()))
+    // (a hairline above each, so that a panel reads as its sections)
+    ui.add_space(5.0);
+    let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), egui::Sense::hover());
+    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
+    ui.add_space(1.0);
+    egui::CollapsingHeader::new(egui::RichText::new(format!(" {text}")).font(strong(13.0)).color(ui.visuals().strong_text_color()))
         .id_salt(id)
         .default_open(open)
-        .show(ui, body)
+        .icon(chevron)
+        .show_unindented(ui, |ui| {
+            let r = body(ui);
+            ui.add_space(3.0);
+            r
+        })
         .body_returned
+}
+
+/// A section's sign: a chevron that turns as it opens.
+fn chevron(ui: &mut egui::Ui, openness: f32, resp: &egui::Response) {
+    let c = resp.rect.center();
+    let (s, k) = (std::f32::consts::FRAC_PI_2 * (openness - 1.0)).sin_cos();
+    let turn = |x: f32, y: f32| c + Vec2::new(x * k - y * s, x * s + y * k);
+    let col = if resp.hovered() { ui.visuals().strong_text_color() } else { ui.visuals().weak_text_color() };
+    ui.painter().add(egui::Shape::line(vec![turn(-3.5, -1.8) - Vec2::new(3.0, 0.0), turn(0.0, 1.8) - Vec2::new(3.0, 0.0), turn(3.5, -1.8) - Vec2::new(3.0, 0.0)], Stroke::new(1.5, col)));
 }
 
 /// Text that explains, dimmer than the values around it.
@@ -182,6 +264,9 @@ pub fn props_wide<R>(ui: &mut egui::Ui, label_w: f32, id: impl std::hash::Hash, 
         // (room for the value box too: a row wider than the panel would widen
         // it, and the next frame's sliders with it)
         ui.spacing_mut().slider_width = (w - label_w - 104.0).clamp(60.0, 260.0);
+        // (a slider's filled part is egui's selection colour: here it says how
+        // much, `segmented` puts the other back)
+        ui.visuals_mut().selection.bg_fill = QUANTITY.gamma_multiply(0.75);
         egui::Grid::new(id).num_columns(2).min_col_width(label_w).spacing([10.0, 5.0]).show(ui, body).inner
     })
     .inner
@@ -235,6 +320,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut egui::Ui, current: T, options: &[
     let mut picked = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
+        ui.visuals_mut().selection.bg_fill = HELD;
         for &(v, name, tip) in options {
             let r = ui.add_enabled(enabled(v), egui::Button::selectable(current == v, name)).on_hover_text(tip);
             if r.clicked() && current != v {
@@ -250,39 +336,31 @@ pub fn colour(ui: &mut egui::Ui, name: &str, tip: &str, c: &mut [f32; 3]) -> boo
     row(ui, name, tip, |ui| ui.color_edit_button_rgb(c).on_hover_text(tip).changed())
 }
 
-/// A row of a list (the scene's objects): `width` wide, highlighted when
-/// selected or hovered, its text clipped to it, `kind` after it in a smaller,
-/// dimmer face; `dim` greys the text (a hidden object).
-pub fn list_row(ui: &mut egui::Ui, selected: bool, text: &str, kind: &str, width: f32, dim: bool) -> egui::Response {
-    let h = ui.spacing().interact_size.y;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(24.0), h), egui::Sense::click());
-    if ui.is_rect_visible(rect) {
-        let v = ui.visuals();
-        let fill = if selected {
-            v.selection.bg_fill
-        } else if resp.hovered() {
-            v.widgets.hovered.weak_bg_fill
-        } else {
-            Color32::TRANSPARENT
-        };
-        let p = ui.painter_at(rect);
-        p.rect_filled(rect, CornerRadius::same(4), fill);
-        let col = if dim {
-            v.weak_text_color()
-        } else if selected {
-            v.strong_text_color()
-        } else {
-            v.text_color()
-        };
-        let g = p.layout_no_wrap(text.to_string(), TextStyle::Body.resolve(ui.style()), col);
-        let x = rect.left() + 6.0;
-        let tw = g.size().x;
-        p.galley(Pos2::new(x, rect.center().y - g.size().y * 0.5), g, col);
-        if !kind.is_empty() {
-            let weak = v.weak_text_color();
-            let g = p.layout_no_wrap(kind.to_string(), TextStyle::Small.resolve(ui.style()), weak);
-            p.galley(Pos2::new(x + tw + 6.0, rect.center().y - g.size().y * 0.5), g, weak);
-        }
+/// What a list's row stands on: amber when selected, lit under the pointer.
+pub fn row_fill(ui: &egui::Ui, rect: egui::Rect, selected: bool, hovered: bool) {
+    if selected {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), HELD);
+    } else if hovered {
+        ui.painter().rect_filled(rect, CornerRadius::same(4), ui.visuals().widgets.inactive.weak_bg_fill);
     }
-    resp
+}
+
+/// A list's row: its name and what kind of thing it is, on one baseline.
+pub fn row_text(ui: &egui::Ui, rect: egui::Rect, text: &str, kind: &str, selected: bool, dim: bool) {
+    let v = ui.visuals();
+    let (col, weak) = match (selected, dim) {
+        (true, false) => (HELD_TEXT, HELD_TEXT.gamma_multiply(0.7)),
+        (_, true) => (v.weak_text_color(), v.weak_text_color().gamma_multiply(0.75)),
+        _ => (Color32::from_gray(0xdc), v.weak_text_color()),
+    };
+    let p = ui.painter_at(rect);
+    let base = |g: &egui::Galley| g.rows.first().and_then(|r| r.glyphs.first()).map_or(0.0, |c| c.pos.y);
+    let g = p.layout_no_wrap(text.to_string(), TextStyle::Body.resolve(ui.style()), col);
+    let at = Pos2::new(rect.left(), rect.center().y - g.size().y * 0.5);
+    let (tw, line) = (g.size().x, at.y + base(&g));
+    p.galley(at, g, col);
+    if !kind.is_empty() {
+        let g = p.layout_no_wrap(kind.to_string(), TextStyle::Small.resolve(ui.style()), weak);
+        p.galley(Pos2::new(rect.left() + tw + 7.0, line - base(&g)), g, weak);
+    }
 }

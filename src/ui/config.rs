@@ -60,6 +60,8 @@ pub struct Config {
     /// the axes in the view's corner (which way x, y and z point; a click
     /// on one looks from that side)
     pub show_axes: bool,
+    /// the load strip at the foot of the window opened to its charts
+    pub load_charts: bool,
     /// the outline round what is selected, in the view (View > Selection
     /// outline, U): off, the selection stays and only its outline goes
     pub show_outline: bool,
@@ -119,6 +121,7 @@ impl Default for Config {
             ui_scale: 1.0,
             auto_reload: true,
             show_axes: true,
+            load_charts: false,
             show_outline: true,
             whole_descriptions: false,
             keep_edits: true,
@@ -237,12 +240,14 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("⚙ Preferences")
+        egui::Window::new("Preferences")
             .open(&mut open)
+            .collapsible(false)
             .default_width(460.0)
             // (tall enough for every row and the button under them, where
             // the window has the room; else they scroll)
-            .default_height(860.0)
+            .default_height((ctx.content_rect().height() - 150.0).clamp(300.0, 860.0))
+            .default_pos(ctx.content_rect().center_top() + egui::vec2(-242.0, 50.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.preferences(ui));
             });
@@ -313,7 +318,7 @@ impl App {
                 style::row(ui, "quick save file", "The slot F5 saves to and F9 loads: the scene, the camera and every setting (~ is your home folder; a relative path is from where ray was started).", |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut c.quick_save).desired_width(200.0));
-                        if ui.small_button("📁").on_hover_text("Open the folder it is in").clicked() {
+                        if super::icons::tool(ui, super::icons::Icon::Folder, "Folder", false, 20.0).on_hover_text("Open the folder it is in").clicked() {
                             let p = expand(&c.quick_save);
                             let dir = p.parent().map(PathBuf::from).unwrap_or_default();
                             let _ = std::fs::create_dir_all(&dir);
@@ -374,7 +379,7 @@ fn folder(ui: &mut egui::Ui, name: &str, tip: &str, v: &mut String) {
     style::row(ui, name, tip, |ui| {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(v).desired_width(200.0)).on_hover_text(tip);
-            if ui.small_button("📁").on_hover_text("Open it").clicked() {
+            if super::icons::tool(ui, super::icons::Icon::Folder, "Folder", false, 20.0).on_hover_text("Open it").clicked() {
                 let p = expand(v);
                 let _ = std::fs::create_dir_all(&p);
                 super::open_externally(&std::fs::canonicalize(&p).unwrap_or(p));
