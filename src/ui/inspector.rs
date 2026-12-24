@@ -604,12 +604,7 @@ impl App {
         ui.separator();
         match self.sel.clone() {
             Selection::Node { top, sub } => self.node_inspector(ui, top, sub),
-            Selection::None => {
-                ui.label(
-                    egui::RichText::new("Click an object in the view or in the list to see and edit its parameters.")
-                        .color(ui.visuals().weak_text_color()),
-                );
-            }
+            Selection::None => self.nothing_selected(ui),
         }
     }
 

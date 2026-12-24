@@ -144,6 +144,25 @@ impl FileDialog {
     }
 }
 
+/// The first card: a scene begun from nothing.
+fn new_card(ui: &mut egui::Ui, size: egui::Vec2) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "New scene"));
+    let v = ui.visuals();
+    let lit = ui.ctx().animate_bool_responsive(resp.id.with("lit"), resp.hovered());
+    let img = egui::Rect::from_min_size(rect.min, egui::vec2(size.x, (size.x * 9.0 / 16.0).round()));
+    let p = ui.painter();
+    p.rect_filled(img, CornerRadius::same(4), v.widgets.inactive.weak_bg_fill.gamma_multiply(0.5 + 0.5 * lit));
+    p.rect_stroke(img, CornerRadius::same(4), Stroke::new(1.0, Color32::from_white_alpha((14.0 + 90.0 * lit) as u8)), StrokeKind::Inside);
+    let (c, arm, line) = (img.center(), 12.0, Stroke::new(2.0, v.text_color()));
+    p.hline(c.x - arm..=c.x + arm, c.y, line);
+    p.vline(c.x, c.y - arm..=c.y + arm, line);
+    let (left, y) = (rect.left() + 2.0, img.bottom() + 6.0);
+    p.text(egui::pos2(left, y), egui::Align2::LEFT_TOP, "New scene", style::strong(13.0), v.strong_text_color());
+    p.text(egui::pos2(left, y + 19.0), egui::Align2::LEFT_TOP, "An empty floor under a sky (Ctrl+N).", egui::FontId::proportional(11.5), v.weak_text_color());
+    resp
+}
+
 /// A scene as a card: its picture, name, size and what it is.
 fn card(ui: &mut egui::Ui, e: &Entry, tag: &str, thumb: &Thumb, size: egui::Vec2, on: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -212,7 +231,7 @@ impl App {
         let here = self.path.clone();
         let Some(d) = &mut self.file_dialog else { return };
         let mut open = true;
-        let (mut go, mut pick, mut cancel, mut into) = (false, None, false, None);
+        let (mut go, mut pick, mut cancel, mut into, mut new) = (false, None, false, None, false);
         let title = if d.save { "Save scene as" } else { "Open a scene" };
         let screen = ctx.content_rect();
         let size = egui::vec2((screen.width() - 120.0).clamp(420.0, 1130.0), (screen.height() - 200.0).clamp(320.0, 860.0));
@@ -302,9 +321,18 @@ impl App {
                 }
                 ui.spacing_mut().item_spacing = egui::vec2(gap, 12.0);
                 let size = egui::vec2(w, (w * 9.0 / 16.0).round() + 60.0);
-                for row in found.chunks(n) {
+                // (a new scene stands first, where nothing is searched for)
+                let blank = !d.save && d.search.trim().is_empty();
+                let cells: Vec<Option<&Entry>> = blank.then_some(None).into_iter().chain(found.iter().map(|e| Some(*e))).collect();
+                for row in cells.chunks(n) {
                     ui.horizontal(|ui| {
                         for e in row {
+                            let Some(e) = e else {
+                                let r = new_card(ui, size);
+                                super::script::mark(ctx, "New scene", r.rect);
+                                new |= r.clicked();
+                                continue;
+                            };
                             // (only what is scrolled to is asked for)
                             let shows = ui.is_rect_visible(egui::Rect::from_min_size(ui.cursor().min, size));
                             let thumb = if shows { thumbs.get(&e.path, e.written) } else { Thumb::Coming };
@@ -383,6 +411,9 @@ impl App {
         });
         if let Some(dir) = into {
             d.go(dir);
+        }
+        if new {
+            return self.new_scene();
         }
         let target = d.target();
         let (save, ask) = (d.save, d.must_ask(&here));

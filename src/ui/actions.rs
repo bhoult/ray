@@ -6,6 +6,7 @@ use eframe::egui::{self, Key, KeyboardShortcut as Ks, Modifiers};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
+    New,
     Open,
     Save,
     SaveAs,
@@ -69,6 +70,7 @@ const fn cmd_shift(k: Key) -> Ks {
 }
 
 pub const ACTIONS: &[Action] = &[
+    Action { act: Act::New, name: "New scene", keys: &[cmd(Key::N)], tip: "An empty floor under a clear sky, to build on. It is named when it is first saved. With unsaved edits it asks a second time (they are kept: File > Recover unsaved edits, when that scene is opened again)." },
     Action { act: Act::Open, name: "Open…", keys: &[cmd(Key::O)], tip: "Open another scene file (the folder of the scene open now is listed: saves/ holds every scene and the quick save)." },
     Action { act: Act::Save, name: "Save", keys: &[cmd(Key::S)], tip: "Write the scene, with your edits, back to its file, along with the camera where it is now and every render setting: the file opens as you left it." },
     Action { act: Act::SaveAs, name: "Save as…", keys: &[cmd_shift(Key::S)], tip: "Write the scene, the camera and every render setting to a new file, and go on editing that one." },
