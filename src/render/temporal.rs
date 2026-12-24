@@ -298,7 +298,8 @@ struct Row {
     /// where a pixel was, from where it is, in the history's pixels
     dx: Vec<f32>,
     dy: Vec<f32>,
-    /// 0: held to the frame; 0.5: to the wider range; 1: gathers freely; -1: begins anew
+    /// 0: held to the frame; 0.5: to the wider range; 1: gathers freely; -1: begins anew;
+    /// -2: does, and shows the frame stretched
     kind: Vec<f32>,
     /// anything in the row moved
     moved: bool,
@@ -351,7 +352,11 @@ impl Temporal {
         let backs = places
             .iter()
             .map(|(key, m, t)| {
-                let &(m0, t0) = old.get(key)?;
+                let Some(&(m0, t0)) = old.get(key) else {
+                    // (new here: a drop that has just left the fountain)
+                    any |= !old.is_empty();
+                    return (!old.is_empty()).then_some((Mat3::IDENTITY, Vec3::ZERO));
+                };
                 if m0.to_array() == m.to_array() && t0 == *t {
                     return None;
                 }
@@ -657,6 +662,19 @@ impl Maker<'_> {
                     moved = M8::from_bits(m);
                 }
             }
+            // (the rim of what moved: anew. The pixels beside it went with it,
+            // samples seldom fell on them on the way, and each of a
+            // fountain's drops took a patch of what it had passed along)
+            let mut rim = 0;
+            if !self.backs.is_empty() && !one.all() {
+                let one = one.bits();
+                for j in (0..8).filter(|j| one & (1 << j) == 0) {
+                    let at = (x + j).saturating_sub(1)..=(x + j + 1).min(sw - 1);
+                    let moves = |i: usize| usize::try_from(object(I8::splat(ids[i])).lane(0)).ok().and_then(|o| self.backs.get(o)).is_some_and(|b| b.is_some());
+                    rim |= (rows.iter().any(|&y| at.clone().any(|x| moves(y * sw + x))) as u32) << j;
+                }
+            }
+            let rim = M8::from_bits(rim as _);
             let p = V8::select(sky, ray, p);
             let z = p.dot3(prev.f);
             let front = z.gt(F8::zero());
@@ -699,10 +717,11 @@ impl Maker<'_> {
                     }
                 }
             }
-            let ok = (ok & front) | stays;
+            let ok = ((ok & front) | stays) & !rim;
             let kind = F8::select(ok, F8::select(one, F8::splat(0.5), F8::zero()), F8::splat(-1.0));
             let calm = I8::from_array(std::array::from_fn(|j| calm[x + j] as i32)).gt(I8::splat(PHASES as i32 - 1));
-            let kind = F8::select(stays & calm, F8::one(), kind);
+            let kind = F8::select(stays & calm & !rim, F8::one(), kind);
+            let kind = F8::select(rim, F8::splat(-2.0), kind);
             row.moved |= !stays.all();
             dx.store(&mut row.dx[PAD + x..]);
             dy.store(&mut row.dy[PAD + x..]);
@@ -814,7 +833,9 @@ fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w
             held = F8::select(anew, F8::splat(NEW_WEIGHT), held);
         }
         let total = held + weight;
-        let k = weight * total.recip();
+        // (the rim of what moves: as a frame alone shows it, without the
+        // nearest sample's square)
+        let k = F8::select(kind.lt(F8::splat(-1.5)), F8::zero(), weight * total.recip());
         let new = V8::lerp(old, cur, k);
         for (d, v) in [(&mut *n0, to_halves(new.x, new.y)), (&mut *n1, to_halves(new.z, total))] {
             let d = &mut d[x..x + 8];
@@ -1000,6 +1021,58 @@ mod tests {
         for (colour, obj) in [(0.2, 0), (0.8, 0), (0.2, 3), (0.8, 0)] {
             let (lo, hi) = frame(&|_, _| colour, obj);
             assert!(lo > colour - 0.01 && hi < colour + 0.01, "all {colour}, object {obj}: {lo} to {hi}");
+        }
+    }
+
+    /// What moves takes nothing along: a small ball crosses a pattern, and
+    /// about its rim the gathered picture is the frame alone, stretched.
+    #[test]
+    fn what_moves_has_no_halo() {
+        let (small, size) = ((64, 48), (240, 180));
+        let mut all = Temporal::default();
+        for k in 0..30usize {
+            let at = Vec3::new(0.05 * k as f32, 1.0, -5.0);
+            let doc = serde_json::json!({ "objects": [{ "type": "plane" }, { "type": "sphere", "radius": 0.1, "position": [at.x, at.y, at.z] }] });
+            let scene = Scene::from_value(&doc, &mut Default::default()).unwrap();
+            let ball = scene.objects.iter().position(|o| o.doc_index == 1).unwrap() as i32;
+            let mut cam = Camera::new(Vec3::new(0.0, 1.0, 0.0), 0.0, 0.0, 60.0);
+            grid(&mut cam, size, small);
+            // where it is, in the frame's pixels
+            let p = at - cam.pos;
+            let z = p.dot(cam.f);
+            let (bx, by) = ((p.dot(cam.r) / z - cam.bx) / cam.kx, (p.dot(cam.u) / z - cam.by) / cam.ky);
+            let mut src = Frame::new(small.0, small.1);
+            let pw = src.pw;
+            let off = offset(all.begin(false));
+            let hit = |x: i32, y: i32| (x as f32 + off[0] - bx).abs() <= 1.0 && (y as f32 + off[1] - by).abs() <= 1.0;
+            let colour = |x: i32, y: i32| if hit(x, y) { 0.8 } else { [0.1, 0.5][(x / 2 + y / 2) as usize % 2] };
+            for i in 0..pw * src.ph {
+                let (x, y) = ((i % pw) as i32, (i / pw) as i32);
+                src.acc.iter_mut().for_each(|p| p[i] = colour(x, y));
+                src.ids[i] = pack(I8::splat(if hit(x, y) { ball } else { 1 - ball }), F8::splat(if hit(x, y) { 5.0 } else { 9.0 })).lane(0);
+            }
+            src.inv = 1.0;
+            all.gather(&mut src, &cam, &scene, k as u64 + 1, size);
+            let out = all.frame.as_ref().unwrap();
+            let toned = |x: i32, y: i32| tone(V8::splat(Vec3::new(1.0, 1.0, 1.0) * colour(x, y))).x.to_array()[0];
+            let mut rim = 0;
+            for (x, y) in (0..size.1).flat_map(|y| (0..size.0).map(move |x| (x, y))) {
+                let (u, v) = ((x as f32 + 0.5) / 3.75 - 0.5 - off[0], (y as f32 + 0.5) / 3.75 - 0.5 - off[1]);
+                let (nx, ny) = (u.round() as i32, v.round() as i32);
+                let hits = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b))).filter(|(a, b)| hit(nx + a, ny + b)).count();
+                // (the first frame: nothing is known to move)
+                if k == 0 || hits == 0 || hits == 9 || !(2..60).contains(&nx) {
+                    continue;
+                }
+                rim += 1;
+                let (x0, y0) = (u.floor(), v.floor());
+                let row = |y: i32| toned(x0 as i32, y) * (1.0 - u + x0) + toned(x0 as i32 + 1, y) * (u - x0);
+                let want = row(y0 as i32) * (1.0 - v + y0) + row(y0 as i32 + 1) * (v - y0);
+                let c = out.acc[0][y * out.pw + x];
+                let got = tone(V8::splat(Vec3::new(1.0, 1.0, 1.0) * c)).x.to_array()[0];
+                assert!((got - want).abs() < 0.01, "frame {k}: {got}, not {want}, at {x}, {y}");
+            }
+            assert!(k == 0 || rim > 50, "frame {k}: {rim} pixels of the rim");
         }
     }
 

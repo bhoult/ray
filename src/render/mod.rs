@@ -2909,14 +2909,15 @@ mod tests {
         let (w, h) = (1024usize, 576usize);
         let (share, alone) = (env("RAY_GATHER_SHARE", 0.4), env("RAY_GATHER_LONE", 0.6));
         for name in ["showcase", "island"] {
-            for case in ["turning", "sliding", "both"] {
+            for case in ["turning", "sliding", "both", "drops", "drops turning"] {
                 let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("saves/{name}.json")).unwrap()).unwrap();
                 let s = doc.get("render").map(|r| Settings::from_json(r).unwrap()).unwrap_or_default();
                 let s = Settings { device: Device::Gpu, mode: Mode::Direct, spp: 1, bounces: s.moving_bounces(), ..s };
                 let mover = doc["objects"].as_array().unwrap().iter().position(|o| o["type"] == "sphere" && o.get("position").is_some());
                 let mut cache = TerrainCache::default();
                 let mut now = Scene::from_value(&doc, &mut cache).unwrap();
-                let start = Camera::new(now.camera.pos, now.camera.yaw + env("RAY_GATHER_YAW", 0.0), now.camera.pitch, now.camera.fov);
+                let mut start = Camera::new(now.camera.pos, now.camera.yaw + env("RAY_GATHER_YAW", 0.0), now.camera.pitch, now.camera.fov);
+                start.setup(w as u32, h as u32);
                 let mut rs: [Renderer; 3] = std::array::from_fn(|_| Renderer::new());
                 rs.iter_mut().for_each(|r| r.gpu = Some(Gpu::headless().unwrap()));
                 let mut errors: [Vec<Vec<f32>>; 2] = Default::default();
@@ -2924,15 +2925,26 @@ mod tests {
                     let mut cam = start;
                     if case == "sliding" {
                         cam.fly(Vec3::new(0.03 * f as f32, 0.0, 0.0));
-                    } else {
+                    } else if case != "drops" {
                         cam.yaw = start.yaw + 0.01 * f as f32;
+                    }
+                    if case.starts_with("drops") {
+                        // (a fountain's: small, many and fast)
+                        let mut with = doc.clone();
+                        for i in 0..24 {
+                            let ahead = start.f * 4.0 + start.r * (0.4 * (i as f32 * 2.4).sin());
+                            let y = 0.8 - (f as f32 * 0.05 + i as f32 * 0.37) % 1.6;
+                            let p = start.pos + ahead + Vec3::new(0.0, y, 0.0);
+                            with["objects"].as_array_mut().unwrap().push(serde_json::json!({ "type": "sphere", "radius": 0.035, "position": [p.x, p.y, p.z] }));
+                        }
+                        now = Scene::from_value(&with, &mut cache).unwrap();
                     }
                     if let (Some(m), "both") = (mover, case) {
                         let p = &mut doc["objects"][m]["position"][0];
                         *p = serde_json::json!(p.as_f64().unwrap() + 0.03);
                         now = Scene::from_value(&doc, &mut cache).unwrap();
                     }
-                    let id = 1 + if case == "both" { f } else { 0 };
+                    let id = 1 + if case == "both" || case.starts_with("drops") { f } else { 0 };
                     let [many, lone, still] = &mut rs;
                     let size = |k: f32| ((w as f32 * k) as usize, (h as f32 * k) as usize);
                     let (cw, ch) = size(share);
@@ -2985,7 +2997,7 @@ mod tests {
                         format!("error {error:5.2} flicker {:5.2} jumping blocks {jumps:5}", rms(&mut steps.iter().flatten().copied()))
                     })
                     .collect();
-                println!("{name:9} {case:8} gathered: {} | alone: {}", told[0], told[1]);
+                println!("{name:9} {case:13} gathered: {} | alone: {}", told[0], told[1]);
             }
         }
     }
