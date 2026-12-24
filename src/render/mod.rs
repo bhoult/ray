@@ -2897,6 +2897,99 @@ mod tests {
         }
     }
 
+    /// How a gathered view flickers: the last frames of a move, each against
+    /// the still view from there; what the error changes by from one to the
+    /// next, and how many blocks of 4 x 4 pixels jump, and beside it that of the
+    /// frames alone. RAY_GATHER_OUT: the pictures.
+    #[test]
+    #[ignore = "a measurement"]
+    fn gathered_flicker() {
+        let env = |n: &str, d: f32| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let out = std::env::var("RAY_GATHER_OUT").ok();
+        let (w, h) = (1024usize, 576usize);
+        let (share, alone) = (env("RAY_GATHER_SHARE", 0.4), env("RAY_GATHER_LONE", 0.6));
+        for name in ["showcase", "island"] {
+            for case in ["turning", "sliding", "both"] {
+                let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("saves/{name}.json")).unwrap()).unwrap();
+                let s = doc.get("render").map(|r| Settings::from_json(r).unwrap()).unwrap_or_default();
+                let s = Settings { device: Device::Gpu, mode: Mode::Direct, spp: 1, bounces: s.moving_bounces(), ..s };
+                let mover = doc["objects"].as_array().unwrap().iter().position(|o| o["type"] == "sphere" && o.get("position").is_some());
+                let mut cache = TerrainCache::default();
+                let mut now = Scene::from_value(&doc, &mut cache).unwrap();
+                let start = Camera::new(now.camera.pos, now.camera.yaw + env("RAY_GATHER_YAW", 0.0), now.camera.pitch, now.camera.fov);
+                let mut rs: [Renderer; 3] = std::array::from_fn(|_| Renderer::new());
+                rs.iter_mut().for_each(|r| r.gpu = Some(Gpu::headless().unwrap()));
+                let mut errors: [Vec<Vec<f32>>; 2] = Default::default();
+                for f in 0..24 {
+                    let mut cam = start;
+                    if case == "sliding" {
+                        cam.fly(Vec3::new(0.03 * f as f32, 0.0, 0.0));
+                    } else {
+                        cam.yaw = start.yaw + 0.01 * f as f32;
+                    }
+                    if let (Some(m), "both") = (mover, case) {
+                        let p = &mut doc["objects"][m]["position"][0];
+                        *p = serde_json::json!(p.as_f64().unwrap() + 0.03);
+                        now = Scene::from_value(&doc, &mut cache).unwrap();
+                    }
+                    let id = 1 + if case == "both" { f } else { 0 };
+                    let [many, lone, still] = &mut rs;
+                    let size = |k: f32| ((w as f32 * k) as usize, (h as f32 * k) as usize);
+                    let (cw, ch) = size(share);
+                    many.view_kind(true, cw, ch);
+                    many.gather = Some((w, h));
+                    many.render(&now, &cam, &s, cw, ch, id, &View::default(), STILL);
+                    assert!(many.of_many);
+                    if f < 19 {
+                        continue;
+                    }
+                    let (lw, lh) = size(alone);
+                    lone.view_kind(true, lw, lh);
+                    lone.render(&now, &cam, &s, lw, lh, id, &View::default(), STILL);
+                    still.render(&now, &cam, &Settings { spp: 48, ..s }, w, h, id, &View::default(), STILL);
+                    let truth = still.frame.as_ref().unwrap().rgba();
+                    let small = lone.frame.as_ref().unwrap().rgba();
+                    let mut wide = vec![255u8; w * h * 4];
+                    for (i, p) in wide.chunks_exact_mut(4).enumerate() {
+                        let at = |v: usize, n: usize, m: usize| {
+                            let u = ((v as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, m as f32 - 1.0);
+                            (u as usize, (u as usize + 1).min(m - 1), u.fract())
+                        };
+                        let ((x0, x1, fx), (y0, y1, fy)) = (at(i % w, w, lw), at(i / w, h, lh));
+                        for c in 0..3 {
+                            let g = |x: usize, y: usize| small[(y * lw + x) * 4 + c] as f32;
+                            p[c] = ((g(x0, y0) * (1.0 - fx) + g(x1, y0) * fx) * (1.0 - fy) + (g(x0, y1) * (1.0 - fx) + g(x1, y1) * fx) * fy).round() as u8;
+                        }
+                    }
+                    let shown = [many.picture().unwrap().rgba(), wide];
+                    for (e, a) in errors.iter_mut().zip(&shown) {
+                        e.push(a.chunks_exact(4).zip(truth.chunks_exact(4)).map(|(a, t)| (0..3).map(|c| a[c] as f32 - t[c] as f32).sum::<f32>() / 3.0).collect());
+                    }
+                    if let Some(dir) = &out {
+                        for (n, p) in [("many", &shown[0]), ("lone", &shown[1]), ("still", &truth)] {
+                            write_png(&std::path::Path::new(dir).join(format!("{name}-{case}-{n}-{f}.png")), w, h, p).unwrap();
+                        }
+                    }
+                }
+                let rms = |v: &mut dyn Iterator<Item = f32>| {
+                    let (n, sum) = v.fold((0, 0.0f64), |(n, s), e| (n + 1, s + (e as f64).powi(2)));
+                    (sum / n as f64).sqrt()
+                };
+                let told: Vec<String> = errors
+                    .iter()
+                    .map(|e| {
+                        let error = rms(&mut e.iter().flatten().copied());
+                        let steps: Vec<Vec<f32>> = e.windows(2).map(|p| p[0].iter().zip(&p[1]).map(|(a, b)| b - a).collect()).collect();
+                        // (blocks: a 4 x 4 whose mean jumps by more than 12 of 255)
+                        let jumps = steps.iter().map(|d| (0..h / 4 * (w / 4)).filter(|b| { let (bx, by) = (b % (w / 4) * 4, b / (w / 4) * 4); ((0..16).map(|k| d[(by + k / 4) * w + bx + k % 4]).sum::<f32>() / 16.0).abs() > 12.0 }).count()).sum::<usize>() / steps.len();
+                        format!("error {error:5.2} flicker {:5.2} jumping blocks {jumps:5}", rms(&mut steps.iter().flatten().copied()))
+                    })
+                    .collect();
+                println!("{name:9} {case:8} gathered: {} | alone: {}", told[0], told[1]);
+            }
+        }
+    }
+
     /// How near the gathered moving view (temporal.rs) is to the still view,
     /// against its frames shown alone, on saved scenes: standing still,
     /// turning, sliding sideways and with an object moving. A helper, run by

@@ -596,11 +596,14 @@ impl Maker<'_> {
             let own = load(iy, x as isize);
             // the nearest of the nine: an edge moves with what is in front
             let mut word = own;
+            // (and whether the nine are of one object)
+            let mut one = M8::all_true();
             for &y in &rows {
                 for d in -1..=1 {
                     let v = load(y, x as isize + d);
                     let near = word.shr::<16>().gt(v.shr::<16>());
                     word = I8::select(near, v, word);
+                    one &= object(v).eq(object(own));
                 }
             }
             let (obj, t) = (object(word), distance(word));
@@ -644,7 +647,15 @@ impl Maker<'_> {
             let (kx, ky) = (*lw as f32 / self.src.w as f32, *lh as f32 / self.src.h as f32);
             let far = p.length();
             let mut ok = still_there & !moved;
-            if !ok.all() {
+            // Nothing but one object about the place, now and in the last
+            // frame: the history is held to its weight alone, not to the
+            // frame's nine pixels. Where a pattern's period meets the
+            // pixels' all nine fall on one colour, another the next frame,
+            // and a far checkered floor was full of solid blocks that came
+            // and went. (While the camera stands `calm` tells what changed,
+            // and what did is held to the frame.)
+            one &= if self.still { M8::none_set() } else { !moved };
+            if !ok.all() || one.any() {
                 // (its samples lay `was_off` aside of its pixels' middles;
                 // any of the nine about the place will do: one looked up
                 // alone took what lies just inside an outline for new, and
@@ -656,13 +667,14 @@ impl Maker<'_> {
                     for ox in -1..=1 {
                         let was = I8::gather(self.seen, y + (lx + ox as f32).clamp(0.0, *lpw as f32 - 1.0).to_i8());
                         let (wo, wt) = (object(was), distance(was));
+                        one &= wo.eq(obj);
                         let near = (wt - far).abs().lt(far * 0.05);
                         ok |= wo.eq(obj) | wo.eq(object(own)) | near | (sky & wo.lt(I8::zero()));
                     }
                 }
             }
             let ok = (ok & front) | stays;
-            let kind = F8::select(ok, F8::zero(), F8::splat(-1.0));
+            let kind = F8::select(ok, F8::select(one, F8::splat(0.5), F8::zero()), F8::splat(-1.0));
             let calm = I8::from_array(std::array::from_fn(|j| calm[x + j] as i32)).gt(I8::splat(PHASES as i32 - 1));
             let kind = F8::select(stays & calm, F8::one(), kind);
             row.moved |= !stays.all();
@@ -749,11 +761,13 @@ fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w
             }
         }
         // ---- held to the frame where it may have changed
-        let free = kind.gt(F8::zero());
+        let free = kind.gt(F8::splat(0.75));
+        // (one object, now and before: Maker::ready)
+        let same = kind.gt(F8::splat(0.25)) & !free;
         let lo = V8::new(g(&row.lo[0]), g(&row.lo[1]), g(&row.lo[2]));
         let hi = V8::new(g(&row.hi[0]), g(&row.hi[1]), g(&row.hi[2]));
         let clip = V8::new(old.x.max(lo.x).min(hi.x), old.y.max(lo.y).min(hi.y), old.z.max(lo.z).min(hi.z));
-        let mut old = V8::select(free, old, clip);
+        let mut old = V8::select(free | same, old, clip);
         let mut held = held.min(F8::select(free, F8::splat(STILL_WEIGHT), F8::splat(MOVING_WEIGHT)));
         if anew.any() {
             // (the frame stretched, as a moving view is without all this)
@@ -912,6 +926,39 @@ mod tests {
         assert_eq!(gathered(60_000, 8.0), ALONE);
         // (one of 931 x 570 in 3 ms: it would have 1.5 megapixels)
         assert_eq!(gathered(530_000, 3.0), 8);
+    }
+
+    /// A view that turns over a pattern as fine as its pixels: whole frames
+    /// of one colour, then of the other. The picture keeps to the middle of
+    /// them. But where another object was a frame ago nothing of it stays.
+    #[test]
+    fn a_pattern_makes_no_blocks() {
+        let doc = serde_json::json!({ "objects": [{ "type": "plane" }] });
+        let scene = Scene::from_value(&doc, &mut Default::default()).unwrap();
+        let (small, size) = ((64, 48), (160, 120));
+        let mut all = Temporal::default();
+        let mut frame = |k: usize, colour: f32, obj: i32| {
+            let mut src = Frame::new(small.0, small.1);
+            src.acc.iter_mut().for_each(|p| p.fill(colour));
+            src.inv = 1.0;
+            src.ids.fill(pack(I8::splat(obj), F8::splat(5.0)).lane(0));
+            let mut cam = Camera::new(Vec3::new(0.0, 1.0, 0.0), 0.002 * k as f32, -0.2, 60.0);
+            grid(&mut cam, size, small);
+            all.begin(false);
+            all.gather(&mut src, &cam, &scene, 1, size);
+            let out = all.frame.as_ref().unwrap();
+            // (away from the edge that comes into view)
+            let at = |x: usize, y: usize| out.acc[0][y * out.pw + x];
+            (20..100).flat_map(|y| (20..140).map(move |x| (x, y))).fold((f32::MAX, f32::MIN), |(lo, hi), (x, y)| (lo.min(at(x, y)), hi.max(at(x, y))))
+        };
+        for k in 0..24 {
+            let (lo, hi) = frame(k, [0.2, 0.8][k % 2], 0);
+            assert!(k < 8 || lo > 0.25 && hi < 0.7, "frame {k}: {lo} to {hi}");
+        }
+        let (lo, hi) = frame(24, 0.8, 3);
+        assert!(lo > 0.79 && hi < 0.81, "another object came: {lo} to {hi}");
+        let (lo, hi) = frame(25, 0.2, 0);
+        assert!(lo > 0.19 && hi < 0.21, "and went: {lo} to {hi}");
     }
 
     /// A frame's pixels cover what the gathered picture's do, whatever its
