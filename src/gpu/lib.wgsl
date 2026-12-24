@@ -2816,9 +2816,18 @@ fn water_foam(p: vec3f, steep: f32, foot: f32) -> f32 {
     let tt = F.wave_time;
     let seed = 0x27d4eb2fu;
     let n1 = noised(p.x * 1.1 + tt * 0.10, p.z * 1.1 - tt * 0.08, seed).x;
-    // (bubbles: their mean where they are too fine to see)
-    let n2 = (noised(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).x - 0.5) * clamp(1.5 - foot * 16.0, 0.0, 1.0);
-    let n3 = (noised(p.x * 17.0, p.z * 17.0, seed).x - 0.5) * clamp(1.5 - foot * 51.0, 0.0, 1.0);
+    // (bubbles: their mean where they are too fine to see, and no noise
+    // worked out for them there: most of a sea is far off)
+    let f2 = clamp(1.5 - foot * 16.0, 0.0, 1.0);
+    let f3 = clamp(1.5 - foot * 51.0, 0.0, 1.0);
+    var n2 = 0.0;
+    var n3 = 0.0;
+    if (f2 > 0.0) {
+        n2 = (noised(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).x - 0.5) * f2;
+    }
+    if (f3 > 0.0) {
+        n3 = (noised(p.x * 17.0, p.z * 17.0, seed).x - 0.5) * f3;
+    }
     // the lines: closer together and fuller toward the shore
     let wave = 0.5 + 0.5 * sin(shore * 9.0 - tt * 0.9 + n1 * 5.0);
     let lace = n2 * 0.9 + n3 * 0.7;
@@ -2839,7 +2848,11 @@ fn terrain_material(k: u32, p: vec3f, rt: f32, n: vec3f, d: vec3f, cone: f32, al
     var fade = max(1.0 - rt * 0.01, 0.0) * 0.35;
     var nx = n.x - g1.y * fade;
     var nz = n.z - g1.z * fade;
-    let n2 = (noised(p.x * 2.9, p.z * 2.9, seed).x - 0.5) * clamp(1.5 - foot * 2.9 * 3.0, 0.0, 1.0) + 0.5;
+    let f2 = clamp(1.5 - foot * 2.9 * 3.0, 0.0, 1.0);
+    var n2 = 0.5;
+    if (f2 > 0.0) {
+        n2 = (noised(p.x * 2.9, p.z * 2.9, seed).x - 0.5) * f2 + 0.5;
+    }
     let g3 = noised(p.x * 0.06, p.z * 0.06, seed);
     let macro_n = g3.x - 0.5;
     fade = max(1.0 - rt * 0.04, 0.0) * 0.08;
@@ -3346,13 +3359,10 @@ fn new_path(o: vec3f, d: vec3f) -> Path {
 /// surface's glow. False when the path ended.
 fn advance(path: ptr<function, Path>, hit: Hit, col: ptr<function, vec3f>, disk: bool) -> bool {
     if (hit.obj < 0) {
-        var s = sky((*path).ray.d, disk);
-        if (!disk) {
-            s = s * F.ambient;
-        }
         // in a medium (under water) out to nowhere: its own deep colour
-        if ((*path).medium) {
-            s = (*path).scatter;
+        var s = (*path).scatter;
+        if (!(*path).medium) {
+            s = sky((*path).ray.d, disk) * select(F.ambient, 1.0, disk);
         }
         *col += (*path).thr * s;
         (*path).alive = false;

@@ -551,9 +551,16 @@ fn water_foam(ctx: &Ctx, p: V8, steep: F8, foot: F8, live: M8) -> F8 {
     let seed = I8::splat(0x27d4_eb2f);
     let shown = |k: f32| (F8::splat(1.5) - foot * k).clamp(0.0, 1.0);
     let (n1, _, _) = noised8(p.x * 1.1 + tt * 0.10, p.z * 1.1 - tt * 0.08, seed);
-    // (bubbles: their mean where they are too fine to see)
-    let n2 = (noised8(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).0 - 0.5) * shown(16.0);
-    let n3 = (noised8(p.x * 17.0, p.z * 17.0, seed).0 - 0.5) * shown(51.0);
+    // (bubbles: their mean where they are too fine to see, and no noise
+    // worked out for them there: most of a sea is far off)
+    let (f2, f3) = (shown(16.0), shown(51.0));
+    let (mut n2, mut n3) = (F8::zero(), F8::zero());
+    if (f2.gt(F8::zero()) & some).any() {
+        n2 = (noised8(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).0 - 0.5) * f2;
+    }
+    if (f3.gt(F8::zero()) & some).any() {
+        n3 = (noised8(p.x * 17.0, p.z * 17.0, seed).0 - 0.5) * f3;
+    }
     // the lines: closer together and fuller toward the shore
     let wave = (shore * 9.0 - tt * 0.9 + n1 * 5.0).sin() * 0.5 + 0.5;
     let lace = n2 * 0.9 + n3 * 0.7;
@@ -578,8 +585,11 @@ fn terrain_material(tr: &Terrain, p: V8, rt: F8, n: V8, d: V8, cone: f32) -> (V8
     let fade = (F8::one() - rt * 0.01).max(F8::zero()) * 0.35;
     let nx = g1x.neg_mul_add(fade, n.x);
     let nz = g1z.neg_mul_add(fade, n.z);
-    let (n2, _, _) = noised8(p.x * 2.9, p.z * 2.9, seed);
-    let n2 = (n2 - 0.5).mul_add(shown(F8::splat(2.9)), F8::splat(0.5));
+    let f2 = shown(F8::splat(2.9));
+    let mut n2 = F8::splat(0.5);
+    if f2.gt(F8::zero()).any() {
+        n2 = (noised8(p.x * 2.9, p.z * 2.9, seed).0 - 0.5).mul_add(f2, n2);
+    }
     let (macro_n, g3x, g3z) = noised8(p.x * 0.06, p.z * 0.06, seed);
     let macro_n = macro_n - 0.5;
     let fade = (F8::one() - rt * 0.04).max(F8::zero()) * 0.08;
@@ -890,13 +900,16 @@ impl Path {
     fn advance(&mut self, ctx: &Ctx, regs: &mut Regs, hit: &Hit, col: &mut V8, disk: M8, cone: f32) -> Option<Surf> {
         let miss = self.active & hit.obj.eq(I8::splat(-1));
         if miss.any() {
-            let sky = atmos::sky(ctx, self.ray.d, disk);
-            // the sky as fill light (seen after a diffuse bounce) follows the ambient level
-            let sky = V8::select(disk, sky, sky * ctx.env.ambient);
             // in a medium (under water) out to nowhere: all that the water
             // scatters this way, its own deep colour (black, it drew a hard
-            // line under the horizon looking down into a bottomless lake)
-            let sky = V8::select(self.medium, self.scatter, sky);
+            // line under the horizon looking down into a bottomless lake); a
+            // group of rays all in it works out no sky
+            let mut sky = self.scatter;
+            if miss.and_not(self.medium).any() {
+                let above = atmos::sky(ctx, self.ray.d, disk);
+                // the sky as fill light (seen after a diffuse bounce) follows the ambient level
+                sky = V8::select(self.medium, sky, V8::select(disk, above, above * ctx.env.ambient));
+            }
             *col = V8::select(miss, self.thr.hadamard(sky) + *col, *col);
             self.active = self.active.and_not(miss);
         }
