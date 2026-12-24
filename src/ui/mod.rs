@@ -5114,7 +5114,8 @@ impl eframe::App for App {
         let mut dt = (now - self.last).as_secs_f32().min(0.1);
         self.last = now;
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
-        self.frames += 1;
+        // (a test's frames stand while it waits: script.rs)
+        self.frames += self.frame_counts() as u32;
         self.pointer_at_work = ctx.is_using_pointer() || self.test_draft;
         // (here, not in the browser's window: that is not drawn in game mode)
         if let Some(t) = &self.desk.thumbs {
