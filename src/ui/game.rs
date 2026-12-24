@@ -781,11 +781,10 @@ impl Game {
                 && let Some(rise) = ledge(probe, self.feet, h, unit([-n[0], 0.0, -n[2]]))
             {
                 let done = sub(self.feet, from);
-                let foot = self.feet[1];
                 self.feet[1] += rise + 1e-3 * r;
+                self.stepped(rise + 1e-3 * r, 0.0);
                 (self.vel, self.grounded, self.over) = (vel, true, 2.0 * r);
                 blocked = self.walk(probe, [vel[0] * ds - done[0], 0.0, vel[2] * ds - done[2]]).0;
-                self.stepped(self.feet[1] - foot, 0.0);
             }
             let blocked = blocked != Blocked::Not;
             if self.climbing && (self.grounded || self.vel[1] <= 0.0) {
@@ -898,6 +897,15 @@ impl Game {
         let moved = sub(end, start);
         let moved = len([moved[0], 0.0, moved[2]]);
         let floor = ground(probe, self.feet, h);
+        let under = probe.who[0];
+        // (down a step it goes as it does up one: on its feet, no steeper
+        // than so much of its way across, as long as there is something to
+        // stand on within a step's height; off the top of a flight of stairs
+        // it sailed over half of them)
+        let onward = unit(sub(end, start));
+        let onward = unit([onward[0], 0.0, onward[2]]);
+        let down = self.grounded && self.over == 0.0 && self.vel[1] <= 0.0 && self.power == 0.0 && moved > 1e-3 * want && moved > 0.0;
+        let floor = floor || down && [1.0, 1.4].iter().any(|k| step_below(probe, add(self.feet, scale(onward, k * r)), h));
         self.over = if floor || moved < 1e-3 * want { 0.0 } else { (self.over - moved).max(0.0) };
         let stood = std::mem::replace(&mut self.grounded, self.vel[1] <= 0.0 && (floor || self.over > 0.0));
         if stood && !self.grounded {
@@ -907,8 +915,8 @@ impl Game {
             self.leave();
         }
         if self.grounded {
-            self.on = u32::try_from(probe.who[0]).ok();
-            self.carried = probe.moving(probe.who[0], self.feet).map_or([0.0; 3], |m| m.0);
+            self.on = u32::try_from(under).ok();
+            self.carried = probe.moving(under, self.feet).map_or([0.0; 3], |m| m.0);
             if !stood {
                 // (come down on something moving: from here on its speed is
                 // against that)
@@ -935,6 +943,11 @@ impl Game {
                     let head = probe.dist(&[centres(self.feet, h)[2]], 4.0 * r)[0];
                     self.stepped(-gap, (1.0 - EYE) * h - 0.02 * h + (head - r).max(0.0));
                 }
+            } else if gap > 2e-3 * r && down {
+                // (over an edge: round it as a wheel rolls, unless the way
+                // goes up again just ahead)
+                let most = 1.3 * moved;
+                self.feet[1] -= lower(probe, add(self.feet, scale(onward, 0.5 * r)), h, most).min(lower(probe, self.feet, h, most));
             }
         } else {
             self.on = None;
@@ -1024,6 +1037,32 @@ pub fn ledge(probe: &mut Probe, f: D3, h: f64, dir: D3) -> Option<f64> {
         return d[..6].iter().all(|&d| d >= 0.9 * r).then_some(rise);
     }
     None
+}
+
+/// How far straight down a body (feet `f`, `h` tall) can go before its foot
+/// is on something, at most `most` (to a thousandth of that; nothing where
+/// it is in something already).
+fn lower(probe: &mut Probe, f: D3, h: f64, most: f64) -> f64 {
+    let r = RADIUS * h;
+    if probe.dist(&[centres(f, h)[0]], 4.0 * r)[0] < 0.995 * r {
+        return 0.0;
+    }
+    let (mut free, mut part) = (0.0, most / 8.0);
+    for _ in 0..3 {
+        let down: [f64; 8] = std::array::from_fn(|i| free + part * (i + 1) as f64);
+        let d = probe.dist(&down.map(|t| centres([f[0], f[1] - t, f[2]], h)[0]), 4.0 * r);
+        let Some(i) = d.iter().position(|&d| d < 0.995 * r) else { return down[7] };
+        (free, part) = (free + part * i as f64, part / 8.0);
+    }
+    free
+}
+
+/// Whether there is something to stand on below a body at `f`, no farther
+/// down than a step.
+fn step_below(probe: &mut Probe, f: D3, h: f64) -> bool {
+    let most = 1.02 * STEP * h;
+    let t = lower(probe, f, h, most);
+    t < 0.999 * most && ground(probe, [f[0], f[1] - t, f[2]], h)
 }
 
 /// The feet of a body `h` tall whose eye is at `eye`.
@@ -1746,7 +1785,18 @@ mod tests {
         let slowest = on.iter().map(|i| w[*i].2).fold(f64::INFINITY, f64::min);
         let up = on.iter().map(|i| w[*i].1 - w[*i - 1].1).fold(f64::NEG_INFINITY, f64::max) * 60.0;
         eprintln!("down: slowest {slowest:.2} m/s, the eye rises at {up:.2} m/s at most");
+        let air = on.iter().filter(|i| !w[**i].3).count();
+        let rise: Vec<f64> = on.iter().map(|i| (w[*i].1 - w[*i - 1].1) * 60.0).collect();
+        let jerk = rise.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f64::max);
+        eprintln!("  {air} of {} frames in the air, the eye's speed changes by {jerk:.2} m/s in a frame at most", on.len());
         assert!(g.feet[1] < 0.02 && slowest > 0.8 * WALK && up < 0.35, "slowest {slowest}, up {up}, at {:?}", g.feet);
+        assert!(air == 0 && jerk < 1.4, "{air} in the air, jerk {jerk}");
+        // (off something higher than a step it falls)
+        let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 1.0, 6], "position": [0, 0.5, 0] }]));
+        let mut g = spawn(&sc, [0.0, 1.0 + 1.656, -2.0]);
+        run(&sc, &mut g, 0.0, IDLE, 0.3);
+        let w = frames(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 120, 60.0);
+        assert!((15..40).contains(&w.iter().filter(|f| !f.3).count()) && g.feet[1] < 0.02);
     }
 
     /// After a step the eye is where it belongs within half a second, to the
@@ -1984,7 +2034,7 @@ mod tests {
             let top = 0.17 * (k + 1) as f64;
             stairs.push(serde_json::json!({ "type": "box", "size": [4, top, 0.28], "position": [0, 0.5 * top, -2.14 - 0.28 * k as f64] }));
         }
-        stairs.push(serde_json::json!({ "type": "box", "size": [4, 2.04, 6], "position": [0, 1.02, -8.36] }));
+        stairs.push(serde_json::json!({ "type": "box", "size": [4, 2.04, 30], "position": [0, 1.02, -20.36] }));
         let stairs = serde_json::Value::Array(stairs);
         let step = |h: f64| serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, h, 6], "position": [0, 0.5 * h, -5] }]);
         // a ramp of 25 degrees, its foot at z -2, onto nothing

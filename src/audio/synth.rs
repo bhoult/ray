@@ -812,7 +812,8 @@ impl Synth {
             let g = bed.gain.to(ok(f.gain), ease(0.25)) * ambience;
             if f.gain > 0.0 {
                 let k = if faint { 1.0 } else { quick };
-                (bed.pan.to(side(f.pan), k), bed.wall.to(ok(f.wall), k));
+                bed.pan.to(side(f.pan), k);
+                bed.wall.to(ok(f.wall), k);
             }
             if g < 1e-4 {
                 continue;
@@ -869,7 +870,8 @@ impl Synth {
             if r.family.is_some() {
                 on.is = *r;
                 let k = if faint { 1.0 } else { quick };
-                (on.pan.to(side(r.pan), k), on.wall.to(ok(r.wall), k));
+                on.pan.to(side(r.pan), k);
+                on.wall.to(ok(r.wall), k);
             }
             if slide < 1e-4 && roll < 1e-4 {
                 continue;
