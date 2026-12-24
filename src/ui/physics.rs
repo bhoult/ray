@@ -679,6 +679,11 @@ impl Walker {
     }
 }
 
+/// An object to be woken: which, by how hard an impact, and whose it is (a
+/// group's members wake one body); and what the walker's push has left for
+/// it, where it is that push, handed on, that wakes it.
+type Woken = (u32, f32, usize, Option<(f32, Vec3)>);
+
 /// The walker against a body for a substep: how fast that is to get out of
 /// its way, and the impulse it has for it, of which so much is given.
 struct Shove {
@@ -992,10 +997,7 @@ impl World {
         for pass in 0..4 {
             touches.clear();
             let moving: Vec<u32> = self.bodies.iter().flat_map(|b| self.parts.get(&b.top).cloned().unwrap_or_else(|| b.obj.into_iter().collect())).collect();
-            // (object, impact, and whose: a group's members wake one body)
-            // (and what the walker's push has left for it, where it is that
-            // push, handed on, that wakes it)
-            let mut woken: Vec<(u32, f32, usize, Option<(f32, Vec3)>)> = Vec::new();
+            let mut woken: Vec<Woken> = Vec::new();
             for (i, b) in self.bodies.iter().enumerate() {
                 let r = b.q.to_mat();
                 let search = (b.v.length() * h * 2.0 + 0.05).max(CONTACT * 2.0);

@@ -93,11 +93,11 @@ fn leans(doc: &Value, top: usize) -> bool {
     [turned[0], turned[2]].iter().any(|a| (a / 90.0 - (a / 90.0).round()).abs() > 0.02)
 }
 
-/// A rough guess at an object's weight that errs to the light side (its box
-/// is larger than it is when it is turned), and what it takes to keep it
-/// moving: enough to tell what is out of the question.
-fn at_least(doc: &Value, o: &Object, gravity: f32) -> f32 {
-    let Some(n) = doc.get("objects").and_then(|v| v.get(o.doc_index)) else { return 0.0 };
+/// A rough guess at an object's weight (kg) that errs to the light side (its
+/// box is larger than it is when it is turned), and at what it takes to keep
+/// it moving (N): enough to tell what is out of the question.
+fn at_least(doc: &Value, o: &Object, gravity: f32) -> (f32, f32) {
+    let Some(n) = doc.get("objects").and_then(|v| v.get(o.doc_index)) else { return (0.0, 0.0) };
     let number = |key: &str| n.get(key).and_then(Value::as_f64).map(|v| v as f32);
     let s = o.aabb.size();
     let mass = number("mass").filter(|m| *m > 0.0).unwrap_or_else(|| match physics::density_of(doc, n) {
@@ -105,7 +105,8 @@ fn at_least(doc: &Value, o: &Object, gravity: f32) -> f32 {
         _ => 0.3 * physics::auto_mass(s),
     });
     let rolls = if n.get("type").and_then(Value::as_str) == Some("sphere") { 0.1 } else { 0.8 };
-    if n.get("gravity").and_then(Value::as_bool) == Some(false) { 0.0 } else { mass * number("friction").unwrap_or(0.5) * rolls * gravity.abs() }
+    let falls = n.get("gravity").and_then(Value::as_bool) != Some(false);
+    (mass, if falls { mass * number("friction").unwrap_or(0.5) * rolls * gravity.abs() } else { 0.0 })
 }
 
 /// How far a box reaches along `up` past `from`, its middle there, and how
@@ -311,7 +312,7 @@ impl Shove {
         let (ob, gravity) = (&scene.objects[o as usize], scene.gravity);
         let most = ENOUGH * w.force;
         let known = self.weighs.get(&ob.doc_index).copied();
-        if known.map_or_else(|| at_least(doc, ob, gravity), |k| k.1) > most {
+        if known.unwrap_or_else(|| at_least(doc, ob, gravity)).1 > most {
             return None;
         }
         // (low and heavy: it hops onto it, as onto anything else)
@@ -344,8 +345,9 @@ impl Shove {
     /// None when that is more than `most`.
     fn load(&mut self, scene: &Scene, doc: &Value, world: &World, top: usize, most: f32, make: Make) -> Option<(f32, Vec<Body>)> {
         let friction = doc.get("objects").and_then(|o| o.get(top)).and_then(|n| n.get("friction")).and_then(Value::as_f64).unwrap_or(0.5) as f32;
-        let (mut under, mut seen, mut sum) = (vec![top], HashSet::from([top]), 0.0);
-        let mut bodies: Vec<Body> = Vec::new();
+        let share = friction * scene.gravity.abs();
+        // (by the guess first: a pile far too heavy costs no body)
+        let (mut under, mut seen, mut on, mut sum) = (vec![top], HashSet::from([top]), Vec::new(), 0.0);
         while let Some(t) = under.pop() {
             let b = box_of(scene, t);
             for (i, o) in scene.objects.iter().enumerate() {
@@ -353,18 +355,24 @@ impl Shove {
                     continue;
                 }
                 seen.insert(o.doc_index);
-                let Some(mut body) = make(i as u32) else { continue };
-                sum += friction * body.mass * scene.gravity.abs();
+                sum += share * self.weighs.get(&o.doc_index).copied().unwrap_or_else(|| at_least(doc, o, scene.gravity)).0;
                 if sum > most {
                     return None;
                 }
-                body.obj = Some(i as u32);
-                body.shoved = true;
                 under.push(o.doc_index);
-                bodies.push(body);
+                on.push(i as u32);
             }
         }
-        Some((sum, bodies))
+        let mut bodies: Vec<Body> = Vec::new();
+        for i in on {
+            let Some(mut body) = make(i) else { continue };
+            self.weighs.insert(body.top, (body.mass, body.drag(scene.gravity)));
+            body.obj = Some(i);
+            body.shoved = true;
+            bodies.push(body);
+        }
+        let sum = share * bodies.iter().map(|b| b.mass).sum::<f32>();
+        (sum <= most).then_some((sum, bodies))
     }
 
     /// After the walker's step: where the bodies meet it in the physics'
@@ -667,7 +675,7 @@ mod tests {
         let mut p = pile(45.0);
         p.run(GO, 3.0);
         assert!(p.compiled == 0 && p.world.bodies.is_empty(), "{} scenes compiled for nothing", p.compiled);
-        assert!(p.made < 6, "{} bodies made", p.made);
+        assert!(p.made <= 5, "{} bodies made to find that out", p.made);
         p.run(IDLE, 1.0);
         assert!(p.g.resting, "it should have come to rest");
         let mut p = pile(4.0);
