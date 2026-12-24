@@ -573,6 +573,8 @@ pub struct Scene {
     pub emitters: Vec<Emitter>,
     /// per object: 1 when it has an emitter (the path tracer samples those directly)
     pub emitter_flags: Vec<i32>,
+    /// the objects that are terrain (the water's foam finds its shores by them)
+    pub terrains: Vec<u32>,
     pub objects: Vec<Object>,
     /// volume clouds (not objects: rays pass through them)
     pub volumes: Vec<volume::Volume>,
@@ -589,6 +591,9 @@ pub struct Scene {
     pub unbounded: Vec<u32>,
     /// the water plane's height and deep colour, when there is water
     pub water: Option<(f32, Vec3)>,
+    /// the material of that water, when it is the built-in one: the only one
+    /// foam forms on
+    pub water_mat: Option<u16>,
     /// m/s², down (the environment's `gravity`; Earth's by default)
     pub gravity: f32,
     /// the size and speed of its waves (multiples)
@@ -611,6 +616,8 @@ struct MatTable {
     defs: BTreeMap<String, MaterialDef>,
     list: Vec<Material>,
     by_name: BTreeMap<String, u16>,
+    /// the built-in water's place in `list`, once there is one
+    water: Option<u16>,
 }
 
 impl MaterialSource for MatTable {
@@ -954,7 +961,7 @@ impl Scene {
         let all = std::mem::replace(&mut cache.failed, true);
         cache.drafted.clear();
         let env = compile_env(def)?;
-        let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new() };
+        let mut mats = MatTable { defs: def.materials.clone(), list: Vec::new(), by_name: BTreeMap::new(), water: None };
         let default = MaterialDef::default();
         mats.push("default".into(), Material::from_def("default", &default)?);
 
@@ -1150,6 +1157,7 @@ impl Scene {
             .collect();
 
         let (emitters, emitter_flags) = find_emitters(&objects, &mats.list);
+        let terrains = (0..objects.len() as u32).filter(|&i| matches!(objects[i as usize].shape, Shape::Terrain(_))).collect();
         let c = &def.camera;
         let mut start = crate::camera::Camera::default();
         start.set_exact(c.position);
@@ -1161,6 +1169,7 @@ impl Scene {
             }
             None => (c.yaw.to_radians(), c.pitch.to_radians()),
         };
+        let water_mat = mats.water;
         let materials = mats.list;
         cache.failed = false;
         Ok(Scene {
@@ -1171,6 +1180,7 @@ impl Scene {
             lights,
             emitters,
             emitter_flags,
+            terrains,
             objects,
             volumes,
             drafts,
@@ -1178,6 +1188,7 @@ impl Scene {
             bvh,
             unbounded,
             water,
+            water_mat,
             wave_height,
             gravity: def.environment.gravity.unwrap_or(EARTH_GRAVITY).clamp(0.0, 1000.0),
             wave_speed,
@@ -1431,20 +1442,21 @@ fn time_of_day(env: &mut Env, h: f32, e: &json::EnvDef, sun_level: f32, sky_ligh
     let sunset_hor = Vec3::new(1.0, 0.42, 0.18) * (env.sky_hor.length() * 0.8);
     env.sky_hor = (env.sky_hor + (sunset_hor - env.sky_hor) * warm) * dim;
     env.sky_zen = (env.sky_zen + (Vec3::new(0.06, 0.09, 0.22) - env.sky_zen) * (1.0 - day)) * dim;
-    env.fog_col = (env.fog_col + (sunset_hor * 0.6 - env.fog_col) * warm) * dim;
+    // (no sunset in the fog either where there is no sky)
+    env.fog_col = (env.fog_col + (sunset_hor * (0.6 * sky_light) - env.fog_col) * warm) * dim;
     // the sky's light: warm while the sun is low (the glow around it lights
     // the shadows too), then the blue of night
     let amb = env.amb_col.length();
     let warm_amb = Vec3::new(0.62, 0.42, 0.30) * (amb / Vec3::new(0.62, 0.42, 0.30).length());
     env.amb_col = env.amb_col + (warm_amb - env.amb_col) * (warm * 0.7);
-    env.amb_col = (env.amb_col + (Vec3::new(0.22, 0.27, 0.42) - env.amb_col) * (1.0 - day)) * (0.05 + 0.95 * day);
+    env.amb_col = (env.amb_col + (Vec3::new(0.22, 0.27, 0.42) - env.amb_col) * (1.0 - day)) * (0.16 + 0.84 * day);
     if el > -0.5 {
         env.sun_dir = sun;
         env.sun_col = base.hadamard(through(el)) * up;
     } else {
         // the moon lights the night, coming up as the sun's glow fades
         env.sun_dir = moon;
-        env.sun_col = Vec3::new(0.30, 0.34, 0.45) * (0.45 * sun_level * (1.0 - smooth(-6.0, -0.5, el)) * smooth(-1.0, 2.0, -el));
+        env.sun_col = Vec3::new(0.30, 0.34, 0.45) * (1.5 * sun_level * (1.0 - smooth(-6.0, -0.5, el)) * smooth(-1.0, 2.0, -el));
     }
     env.moon_dir = moon;
     env.moon = smooth(-1.0, 2.0, -el) * (0.35 + 0.65 * env.night);
@@ -1587,11 +1599,16 @@ fn compile_object(
             let col = Vec3::new(0.02, 0.07, 0.09);
             let m = match &node.material {
                 Some(_) => mat,
-                None => {
-                    let i = mats.list.len() as u16;
-                    mats.list.push(Material::water(col));
-                    i
-                }
+                // (one for all of them, at the one level there is)
+                None => match mats.water {
+                    Some(i) => i,
+                    None => {
+                        let i = mats.list.len() as u16;
+                        mats.list.push(Material::water(col));
+                        mats.water = Some(i);
+                        i
+                    }
+                },
             };
             return Ok(obj(Shape::Plane { n: Vec3::Y, d: level }, Aabb::INFINITE, m, node.shadow.unwrap_or(false)));
         }

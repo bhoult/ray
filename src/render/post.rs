@@ -351,7 +351,7 @@ fn composite(s: &Settings, sums: &[&[f32]; 3], inv: f32, bloom: &Bloom, w: usize
                 let sky = I8::from_array(ids[ix..ix + 8].try_into().unwrap()).eq(I8::splat(-1));
                 if sky.any() {
                     let d = super::primary_rays(tw.cam, row, x, F8::zero(), F8::zero());
-                    let more = super::atmos::twinkle(tw.env, tw.cone, d, tw.time);
+                    let more = super::atmos::twinkle(tw.env, s.clouds, tw.cone, d, tw.time);
                     for (c, m) in col.iter_mut().zip([more.x, more.y, more.z]) {
                         *c = (*c + m.and(sky)).max(F8::zero());
                     }

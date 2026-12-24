@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const WINDOW: f64 = 60.0;
 const PERIOD: f32 = 0.25;
 
-const RAY: Color32 = Color32::from_rgb(0x39, 0x87, 0xe5);
+const RAY: Color32 = super::style::QUANTITY;
 const OTHER: Color32 = Color32::from_rgb(0xd9, 0x59, 0x26);
 const CORES: Color32 = Color32::from_rgb(0x19, 0x9e, 0x70);
 const FRAME: Color32 = Color32::from_rgb(0x90, 0x85, 0xe9);
@@ -38,6 +38,9 @@ pub struct Sample {
     /// render thread: trace + post (ms)
     pub frame_ms: f32,
 }
+
+/// A line of the strip: its colour, the value at the top, and each sample's.
+type SparkLine<'a> = (Color32, f32, &'a dyn Fn(&Sample) -> Option<f32>);
 
 #[derive(Clone, Copy, Default)]
 struct CpuTimes {
@@ -170,8 +173,83 @@ impl Perf {
         }
     }
 
-    /// The charts, side by side.
-    pub fn ui(&self, ui: &mut egui::Ui) {
+    /// The strip: the last minute of each chart in a line's height, with the
+    /// values now. True once it is asked to open to the charts.
+    pub fn strip(&self, ui: &mut egui::Ui) -> bool {
+        let mut open = false;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            open |= super::icons::tool(ui, super::icons::Icon::ChevronUp, "Charts", false, 20.0).on_hover_text("Open the charts of the last minute.").clicked();
+            // (their widths follow the window's; the cores give way first)
+            let wide = ui.available_width();
+            let spark = ((wide - 560.0) / 5.0).clamp(40.0, 240.0);
+            let pct = |v: Option<f32>| v.map_or("n/a".into(), |v| format!("{v:.0}%"));
+            let top = nice_ceiling(self.history.iter().map(|s| s.frame_ms).fold(1.0f32, f32::max));
+            open |= self.spark(ui, "CPU", &pct(Some(self.now.ray)), spark, &[(OTHER, 100.0, &|s| Some(s.other)), (RAY, 100.0, &|s| Some(s.ray))], &format!("CPU over the last minute: ray {:.0}% (blue), other processes {:.0}% (orange). Click for the charts.", self.now.ray, self.now.other));
+            open |= self.spark(ui, "GPU", &pct(self.now.ray_gpu), spark, &[(OTHER, 100.0, &|s| s.other_gpu), (RAY, 100.0, &|s| s.ray_gpu)], &format!("{} over the last minute: ray {} (blue), other processes {} (orange). Click for the charts.", self.gpu_name, pct(self.now.ray_gpu), pct(self.now.other_gpu)));
+            open |= self.spark(ui, "Render", &format!("{:.1} ms", self.now.frame_ms), spark, &[(FRAME, top, &|s| Some(s.frame_ms))], &format!("The render thread's time a frame over the last minute, 0 to {top:.0} ms. Click for the charts."));
+            if wide > 760.0 && !self.cores.is_empty() {
+                let n = self.cores.len() as f32;
+                let bw = (150.0 / n).clamp(2.0, 6.0);
+                let (r, resp) = ui.allocate_exact_size(Vec2::new(bw * n, 15.0), egui::Sense::click());
+                for (i, &c) in self.cores.iter().enumerate() {
+                    let x = r.left() + i as f32 * bw;
+                    let h = (r.height() * (c / 100.0).clamp(0.0, 1.0)).max(1.0);
+                    ui.painter().rect_filled(Rect::from_min_max(Pos2::new(x, r.bottom() - h), Pos2::new(x + bw - 1.0, r.bottom())), 0.0, CORES);
+                }
+                open |= resp.on_hover_text("The load of each CPU core now, all processes together. Click for the charts.").clicked();
+                ui.add_space(8.0);
+            }
+            if wide > 900.0
+                && let Some((u, t)) = self.now.gpu_mem
+            {
+                let mine = self.now.ray_mem.map_or(String::new(), |r| format!("{:.0} MiB of ", r * 1024.0));
+                ui.label(egui::RichText::new(format!("GPU memory {mine}{u:.1} / {t:.1} GiB")).small().color(ui.visuals().weak_text_color())).on_hover_text("Video memory in use: ray's, everything's, and what the card has.");
+            }
+        });
+        open
+    }
+
+    /// One chart of the strip: its name, the value now, and the last minute.
+    fn spark(&self, ui: &mut egui::Ui, name: &str, now: &str, w: f32, lines: &[SparkLine], tip: &str) -> bool {
+        let v = ui.visuals();
+        let (weak, text) = (v.weak_text_color(), v.text_color());
+        let font = egui::FontId::proportional(11.5);
+        let p = ui.painter();
+        let name = p.layout_no_wrap(name.to_string(), font.clone(), weak);
+        let now = p.layout_no_wrap(now.to_string(), font, text);
+        // (room for the longest value, so that nothing moves as it changes)
+        let (nw, vw) = (name.size().x + 6.0, 62.0);
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(nw + vw + w + 10.0, 18.0), egui::Sense::click());
+        let p = ui.painter_at(r.expand(1.0));
+        let y = |g: &egui::Galley| r.center().y - g.size().y * 0.5;
+        p.galley(Pos2::new(r.left(), y(&name)), name.clone(), weak);
+        p.galley(Pos2::new(r.left() + nw + vw - 8.0 - now.size().x, y(&now)), now.clone(), text);
+        let plot = Rect::from_min_size(Pos2::new(r.left() + nw + vw, r.top() + 1.0), Vec2::new(w, r.height() - 2.0));
+        p.rect_filled(plot, egui::CornerRadius::same(2), ui.visuals().extreme_bg_color);
+        for (col, top, f) in lines {
+            let pts: Vec<Pos2> = self
+                .history
+                .iter()
+                .filter_map(|s| Some(Pos2::new(plot.right() - ((self.now.t - s.t) / WINDOW) as f32 * plot.width(), plot.bottom() - 1.0 - (f(s)? / top).clamp(0.0, 1.0) * (plot.height() - 2.0))))
+                .filter(|p| p.x >= plot.left())
+                .collect();
+            if pts.len() >= 2 {
+                p.add(egui::Shape::line(pts, Stroke::new(1.2, *col)));
+            }
+        }
+        resp.on_hover_text(tip).clicked()
+    }
+
+    /// The charts, side by side. True once they are asked to fold away into
+    /// the strip.
+    pub fn ui(&self, ui: &mut egui::Ui) -> bool {
+        let at = Rect::from_min_size(ui.max_rect().right_top() - Vec2::new(20.0, 0.0), Vec2::splat(20.0));
+        self.charts(ui);
+        ui.put(at, |ui: &mut egui::Ui| super::icons::tool(ui, super::icons::Icon::Chevron, "Fold", false, 20.0)).on_hover_text("Fold the charts away into the strip.").clicked()
+    }
+
+    fn charts(&self, ui: &mut egui::Ui) {
         // all of it, exactly: the panel takes the height of what is in it
         let h = ui.available_height().max(60.0);
         let w = ui.available_width() - 30.0;
@@ -364,6 +442,8 @@ fn grid(ui: &egui::Ui, p: &egui::Painter, rect: Rect, ticks: &[f32], top: f32, u
         let y = plot.bottom() - (v / top) * plot.height();
         p.line_segment([Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)], Stroke::new(1.0, line));
         let label = if v == 0.0 { "0".to_string() } else { format!("{v:.0}{unit}") };
+        // (whole, at the chart's foot too)
+        let y = y.min(rect.bottom() - 6.0);
         p.text(Pos2::new(rect.left() + 2.0, y), egui::Align2::LEFT_CENTER, label, egui::FontId::proportional(10.0), text);
     }
 }

@@ -13,6 +13,8 @@ scene=${3:-saves/fractals.json}
 mkdir -p "$work/ray" "$work/videos"
 printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/quicksave.json", "microphone": false, "video_fps": 30, "video_quality": 18 }\n' "$work" "$work" "$work" > "$work/ray/config.json"
 # (a short socket path: a Unix socket's may be at most 108 bytes)
+# (nothing aloud: a steady recording's sound is made without the sound card)
+export RAY_NO_SOUND=1
 export XDG_CONFIG_HOME=$work GSETTINGS_BACKEND=memory RAY_SOCKET=${RAY_DEMO_SOCKET:-${XDG_RUNTIME_DIR:-/tmp}/ray-demo.sock}
 rm -f "$RAY_SOCKET"
 exec dbus-run-session -- bash -c '

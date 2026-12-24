@@ -93,7 +93,7 @@ impl App {
         let over = |app: &App, what: Wait| match what {
             Wait::Glide => app.glides.is_empty(),
             // (ended, and the encoder done with the file)
-            Wait::Recording => app.recorder.is_none() && app.record_done.is_none(),
+            Wait::Recording => app.recorder.is_none() && app.record_done.is_empty(),
             Wait::Seconds => false,
         };
         let now = Instant::now();
@@ -319,6 +319,9 @@ impl App {
             "open" => {
                 let p = a.get("path").and_then(Value::as_str).ok_or("open needs a path")?;
                 self.open(p.into())?;
+                // (a browser open over the last scene: done with, and a Save
+                // as would offer that scene's name for this one)
+                self.file_dialog = None;
                 Ok(self.status())
             }
             "" => Err("no command".into()),

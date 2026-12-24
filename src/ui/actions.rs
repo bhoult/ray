@@ -39,10 +39,12 @@ pub enum Act {
     Library,
     Modifiers,
     Headlight,
+    Sound,
     Game,
     Record,
     RecordAround,
     Preferences,
+    Palette,
 }
 
 pub struct Action {
@@ -182,6 +184,8 @@ pub const ACTIONS: &[Action] = &[
     Action { act: Act::Library, name: "Material library", keys: &[key(Key::M)], tip: "Every material on a sphere: click one to give it to the selection; right-click to rename, describe or delete it." },
     Action { act: Act::Modifiers, name: "Modifiers", keys: &[key(Key::K)], tip: "Twist, bend, ripples, bumps, bricks...: each on a sample block; click one to apply it to the selection." },
     Action { act: Act::Headlight, name: "Headlight", keys: &[key(Key::L)], tip: "A light at the camera, on or off: it lights whatever you look at (inside objects, a fractal's crevices). Its strength is in Render > Lighting." },
+    Action { act: Act::Sound, name: "Sound", keys: &[key(Key::N)], tip: "Hear the scene, or not: blows, splashes, steps, the wind and the waves. How loud is in Preferences > Sound." },
+    Action { act: Act::Palette, name: "Find a command…", keys: &[cmd(Key::K)], tip: "Type a few letters of any command, render mode, look or shape to add; Enter runs the one that is lit, the arrows choose another." },
     Action { act: Act::Help, name: "Help", keys: &[key(Key::F1)], tip: "Every shape, parameter, material setting and control." },
     Action {
         act: Act::Preferences,

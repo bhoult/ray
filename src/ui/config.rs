@@ -20,13 +20,20 @@ pub struct Config {
     pub video_quality: u32,
     /// steady recordings: of the view, every frame drawn whole, the scene
     /// 1/fps on from the one before however long it takes (smooth video of a
-    /// slow scene, recorded slower than it plays; no sound), with this many
+    /// slow scene, recorded slower than it plays; no microphone), with this many
     /// samples a pixel (0: until the frame converges)
     pub video_steady: bool,
     pub video_steady_samples: u32,
     /// steady recordings' frame size, pixels, whatever the window's ([0, 0]:
     /// the view's, at full resolution)
     pub video_size: [u32; 2],
+    /// steady recordings get the scene's sound (ui/sound.rs)
+    pub video_sound: bool,
+    /// what the scene sounds like is played (ui/sound.rs), how loud (0..1),
+    /// and how loud the place is in it (wind, waves, the night, fires)
+    pub sound: bool,
+    pub volume: f32,
+    pub ambience: f32,
     /// where screenshots (P, F12) go: a ray folder in the desktop's Pictures
     /// folder by default
     pub screenshots: String,
@@ -53,6 +60,8 @@ pub struct Config {
     /// the axes in the view's corner (which way x, y and z point; a click
     /// on one looks from that side)
     pub show_axes: bool,
+    /// the load strip at the foot of the window opened to its charts
+    pub load_charts: bool,
     /// the outline round what is selected, in the view (View > Selection
     /// outline, U): off, the selection stays and only its outline goes
     pub show_outline: bool,
@@ -97,6 +106,10 @@ impl Default for Config {
             video_steady: false,
             video_steady_samples: 16,
             video_size: [1920, 1080],
+            video_sound: true,
+            sound: true,
+            volume: 0.5,
+            ambience: 0.5,
             screenshots: format!("{}/ray", desktop_dir("PICTURES", "Pictures")),
             screenshot_interface: false,
             screenshot_samples: 256,
@@ -108,6 +121,7 @@ impl Default for Config {
             ui_scale: 1.0,
             auto_reload: true,
             show_axes: true,
+            load_charts: false,
             show_outline: true,
             whole_descriptions: false,
             keep_edits: true,
@@ -226,12 +240,14 @@ impl App {
             return;
         }
         let mut open = true;
-        egui::Window::new("⚙ Preferences")
+        egui::Window::new("Preferences")
             .open(&mut open)
+            .collapsible(false)
             .default_width(460.0)
             // (tall enough for every row and the button under them, where
             // the window has the room; else they scroll)
-            .default_height(860.0)
+            .default_height((ctx.content_rect().height() - 150.0).clamp(300.0, 860.0))
+            .default_pos(ctx.content_rect().center_top() + egui::vec2(-242.0, 50.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.preferences(ui));
             });
@@ -254,7 +270,7 @@ impl App {
                 style::check(ui, "microphone", "Recordings take in the system's default microphone (Settings > Sound > Input), for narrating.", &mut c.microphone);
                 style::slider(ui, "frame rate", "Frames a second in the video. The window's own frame rate is what it is: slower frames are shown for longer.", &mut c.video_fps, 15..=60, false);
                 style::slider(ui, "quality", "The encoder's quality: lower is sharper and the file bigger (21 is very good; 28 is smaller and softer).", &mut c.video_quality, 15..=35, false);
-                style::check(ui, "steady", "A recording of the view (not the window: no panels, crosshair or pointer) in which every frame is drawn whole and shows the scene one frame later than the one before, however long it takes to draw: a slow scene plays smoothly, recorded slower than it plays (the window runs slow meanwhile). No sound.", &mut c.video_steady);
+                style::check(ui, "steady", "A recording of the view (not the window: no panels, crosshair or pointer) in which every frame is drawn whole and shows the scene one frame later than the one before, however long it takes to draw: a slow scene plays smoothly, recorded slower than it plays (the window runs slow meanwhile). No microphone.", &mut c.video_steady);
                 if c.video_steady {
                     let sizes: [(&str, [u32; 2]); 5] = [("the view's", [0, 0]), ("1280 x 720", [1280, 720]), ("1920 x 1080", [1920, 1080]), ("2560 x 1440", [2560, 1440]), ("3840 x 2160", [3840, 2160])];
                     let shown = sizes.iter().find(|(_, v)| *v == c.video_size).map_or_else(|| format!("{} x {}", c.video_size[0], c.video_size[1]), |(n, _)| n.to_string());
@@ -267,6 +283,20 @@ impl App {
                     });
                     style::slider(ui, "samples a frame", "Steady recordings: the samples a pixel each frame waits for (more is smoother and slower to record; 16 smooths the edges; path tracing wants hundreds; 0: until the frame converges at the render settings' max samples).", &mut c.video_steady_samples, 0..=1024, true);
                 }
+            });
+        });
+        style::section(ui, "prefs sound", "Sound", true, |ui| {
+            style::props_wide(ui, PREFS_LABEL_W, "prefs sound", |ui| {
+                style::check(ui, "sound", "Hear the scene: things striking, sliding and splashing by what they are made of, how big they are and how hard they hit; the walker's steps; the wind, the waves, the night. All of it is worked out as it plays. N switches it on and off.", &mut c.sound);
+                let mut pct = c.volume * 100.0;
+                if style::slider_if(ui, c.sound, "volume (%)", "How loud everything is.", &mut pct, 0.0..=100.0, false) {
+                    c.volume = (pct / 100.0).clamp(0.0, 1.0);
+                }
+                let mut pct = c.ambience * 100.0;
+                if style::slider_if(ui, c.sound || c.video_sound, "ambience (%)", "How loud the place itself is: wind, waves, crickets at night where something grows, fires. It falls silent while the scene is held still (Z) and while you are in another window.", &mut pct, 0.0..=100.0, false) {
+                    c.ambience = (pct / 100.0).clamp(0.0, 1.0);
+                }
+                style::check(ui, "sound in videos", "Steady recordings (and those made over MCP, and turntables) get the scene's sound, in time with the picture however slowly it was drawn. A recording of the window has the microphone's instead.", &mut c.video_sound);
             });
         });
         style::section(ui, "prefs files", "Files", true, |ui| {
@@ -288,7 +318,7 @@ impl App {
                 style::row(ui, "quick save file", "The slot F5 saves to and F9 loads: the scene, the camera and every setting (~ is your home folder; a relative path is from where ray was started).", |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut c.quick_save).desired_width(200.0));
-                        if ui.small_button("📁").on_hover_text("Open the folder it is in").clicked() {
+                        if super::icons::tool(ui, super::icons::Icon::Folder, "Folder", false, 20.0).on_hover_text("Open the folder it is in").clicked() {
                             let p = expand(&c.quick_save);
                             let dir = p.parent().map(PathBuf::from).unwrap_or_default();
                             let _ = std::fs::create_dir_all(&dir);
@@ -349,7 +379,7 @@ fn folder(ui: &mut egui::Ui, name: &str, tip: &str, v: &mut String) {
     style::row(ui, name, tip, |ui| {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(v).desired_width(200.0)).on_hover_text(tip);
-            if ui.small_button("📁").on_hover_text("Open it").clicked() {
+            if super::icons::tool(ui, super::icons::Icon::Folder, "Folder", false, 20.0).on_hover_text("Open it").clicked() {
                 let p = expand(v);
                 let _ = std::fs::create_dir_all(&p);
                 super::open_externally(&std::fs::canonicalize(&p).unwrap_or(p));

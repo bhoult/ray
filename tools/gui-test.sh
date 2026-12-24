@@ -8,6 +8,11 @@
 #   HELP=1 | controls | materials, PREFS=1, OPEN=1, LIBRARY=1, MODIFIERS=1
 #                     open that window
 #   MENU=file | edit | view  that menu open
+#   PALETTE=text      the command palette open with that typed
+#   INPUT=frame:what;...  keys (Ctrl+K, ArrowDown), text (=words) and clicks
+#                     (@name, @@name twice) at those frames, and what they led
+#                     to in the log (src/ui/script.rs)
+#   LOOK=n            look n of the Render panel put on (0: the scene's own)
 #   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
 #                     object that can move, as Drop all)
 #   DRAG=tool,axis,dx,dy[,keys]  a handle drag (keys: 1 Shift, 2 Ctrl, 3 both);  CHARGE=1  a throw charging
@@ -48,10 +53,12 @@
 # config.json if it has one), MONITOR=WxH the screen (1600x900),
 # TIMEOUT=s how long the viewer may run (90). RAY_BIN=path runs another
 # build of the viewer (to compare two).
+# A scene of - names none, as the desktop's launcher starts it.
 #   tools/gui-test.sh [scene.json] [out.png] [frames]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scene=${1:-saves/showcase.json}
+[ "$scene" = - ] && scene=
 out=${2:-shots/gui.png}
 frames=${3:-40}
 mkdir -p "$(dirname "$out")"
@@ -67,6 +74,8 @@ else
   trap 'rm -rf "$XDG_CONFIG_HOME"' EXIT
 fi
 mkdir -p "$XDG_CONFIG_HOME/ray"
+# (the scene browser's pictures too, not in the user's ~/.cache)
+export RAY_THUMBS=${RAY_THUMBS:-$XDG_CONFIG_HOME/thumbs}
 # (a kept folder's own preferences stay, to test one: screenshot_interface...)
 [ -f "$XDG_CONFIG_HOME/ray/config.json" ] || printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/quicksave.json" }\n' "$XDG_CONFIG_HOME" "$XDG_CONFIG_HOME" "$XDG_CONFIG_HOME" > "$XDG_CONFIG_HOME/ray/config.json"
 # a display of its own, so that several tests can run at once; and no
@@ -78,7 +87,7 @@ dbus-run-session -- bash -c '
   shell=$!
   for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$3" ] && break; sleep 0.1; done
   status=0
-  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" "$0" 2>&1 | grep -E "^test|^pass:|panicked|^ray:|error" || status=$?
+  WAYLAND_DISPLAY="$3" RAY_TEST_SHOT="$1" RAY_TEST_FRAMES="$2" timeout ${RAY_TEST_TIMEOUT:-90} "${RAY_BIN:-./target/release/ray}" ${0:+"$0"} 2>&1 | grep -E "^test|^pass:|panicked|^ray:|error" || status=$?
   kill "$shell" 2>/dev/null || true
   wait "$shell" 2>/dev/null || true
   exit 0

@@ -13,6 +13,7 @@
 // be true of a NaN as well.
 #![allow(clippy::needless_range_loop, clippy::neg_cmp_op_on_partial_ord)]
 
+mod audio;
 mod camera;
 mod formulas;
 mod gpu;
@@ -39,7 +40,9 @@ const HELP: &str = "\
 ray: real-time ray tracing of mesh-free scenes
 
 usage:
-  ray [SCENE.json]                    open the viewer (default: saves/showcase.json)
+  ray [SCENE.json]                    open the viewer (no scene: on a browser of them)
+  ray [SCENE.json] --no-sound         the viewer, silent (N or Preferences > Sound
+                                      switch the sound off for good)
   ray mcp                             an MCP server (stdin / stdout) that drives the
                                       running viewer: see the README (MCP)
   ray SCENE.json --out FILE.png [options]
@@ -62,6 +65,7 @@ headless options:
   --device D          gpu+cpu sharing (both, the default), gpu or cpu
   --time T            the water's clock (its waves as at T seconds) and the stars' twinkle (RAY_TEST_RIPPLES=
                       x,z,age,height;... adds ripples)
+  --sound FILE.wav    with --drop: what the fall sounds like from the camera
   --drop N[,H]        drop object N from H metres (default 2) above where it is, let
                       the physics settle it, then render (tests the drag-and-drop physics)
 
@@ -105,6 +109,8 @@ fn shader_cache() {
 }
 
 struct Args {
+    /// the scene was named on the command line
+    named: bool,
     scene: PathBuf,
     out: Option<PathBuf>,
     size: (usize, usize),
@@ -117,6 +123,7 @@ struct Args {
     set: Option<serde_json::Value>,
     bench: bool,
     drop: Option<(usize, f32)>,
+    sound: Option<PathBuf>,
     time: f32,
     device: Option<settings::Device>,
 }
@@ -125,12 +132,13 @@ struct Args {
 /// headless render (anything but the scene, --out and --help): with one
 /// and no --out, nothing is rendered and no viewer is opened either.
 fn headless_option(args: impl Iterator<Item = String>) -> Option<String> {
-    args.into_iter().find(|a| a.starts_with('-') && !matches!(a.as_str(), "-o" | "--out" | "-h" | "--help"))
+    args.into_iter().find(|a| a.starts_with('-') && !matches!(a.as_str(), "-o" | "--out" | "-h" | "--help" | "--no-sound"))
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         scene: PathBuf::from("saves/showcase.json"),
+        named: false,
         out: None,
         size: (1280, 720),
         frames: 1,
@@ -142,6 +150,7 @@ fn parse_args() -> Result<Args, String> {
         set: None,
         bench: false,
         drop: None,
+        sound: None,
         time: 0.0,
         device: None,
     };
@@ -198,13 +207,18 @@ fn parse_args() -> Result<Args, String> {
                 })
             }
             "--time" => a.time = value(&mut it, "--time")?.parse().map_err(|_| "bad --time")?,
+            "--no-sound" => audio::forbid(),
+            "--sound" => a.sound = Some(PathBuf::from(value(&mut it, "--sound")?)),
             "--drop" => {
                 let v = value(&mut it, "--drop")?;
                 let (n, h) = v.split_once(',').unwrap_or((&v, "2"));
                 a.drop = Some((n.parse().map_err(|_| "bad --drop")?, h.parse().map_err(|_| "bad --drop height")?));
             }
             s if s.starts_with('-') => return Err(format!("unknown option {s} (see --help)")),
-            s => a.scene = PathBuf::from(s),
+            s => {
+                a.scene = PathBuf::from(s);
+                a.named = true;
+            }
         }
     }
     Ok(a)
@@ -273,7 +287,7 @@ pub fn start_camera(scene: &Scene) -> Camera {
 
 /// Drops object `n` from `h` metres above its place and simulates until
 /// everything rests (what it hits moves too); returns the scene as it ends up.
-fn drop_test(path: &std::path::Path, n: usize, h: f32) -> Result<Scene, String> {
+fn drop_test(path: &std::path::Path, n: usize, h: f32, sound: Option<&std::path::Path>) -> Result<Scene, String> {
     use ui::physics::World;
     let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
     let mut doc = ui::doc::Doc::new(serde_json::from_str(&text).map_err(|e| e.to_string())?);
@@ -311,6 +325,18 @@ fn drop_test(path: &std::path::Path, n: usize, h: f32) -> Result<Scene, String> 
     let mut frames = 0;
     let mut woke = std::collections::BTreeSet::new();
     let mut scene = Scene::from_value(&doc.v, &mut cache)?;
+    // --sound: a soundtrack of it, heard from the scene's camera
+    let mut track = match sound {
+        Some(p) => Some(ui::sound::Track::new(p, (1.0 / frame_dt).round() as u32).map_err(|e| format!("{}: {e}", p.display()))?),
+        None => None,
+    };
+    let mut score = ui::sound::Score::default();
+    let ears = {
+        let mut c = start_camera(&scene);
+        c.setup(1280, 720);
+        ui::sound::Ears { at: c.pos, right: c.r, near: 1.0 }
+    };
+    world.heard = track.is_some().then(Default::default);
     while !world.bodies.is_empty() && (frames as f32) * frame_dt < 60.0 {
         for b in &mut world.bodies {
             b.obj = scene.objects.iter().position(|o| o.doc_index == b.top).map(|i| i as u32);
@@ -329,6 +355,12 @@ fn drop_test(path: &std::path::Path, n: usize, h: f32) -> Result<Scene, String> 
             world.wave_time = world.time * scene.wave_speed;
         }
         world.step(&scene, &s, frame_dt, &mut wake);
+        if let (Some(t), Some(heard)) = (&mut track, &world.heard) {
+            let mut out = Vec::new();
+            let rubs = score.physics(&scene, heard, world.time as f64, frame_dt, &ears, &mut out);
+            out.push(audio::synth::Cmd::Beds(audio::synth::Beds { volume: 0.55, rubs, ..Default::default() }));
+            t.frame(&out).map_err(|e| e.to_string())?;
+        }
         ripples += world.ripples.len().saturating_sub(before);
         if let Some(t) = std::env::var("RAY_DROP_TRACE").ok().and_then(|v| v.parse::<usize>().ok())
             && frames % 6 == 0
@@ -356,6 +388,14 @@ fn drop_test(path: &std::path::Path, n: usize, h: f32) -> Result<Scene, String> 
         world.bodies.retain(|b| !b.asleep());
         scene = Scene::from_value(&doc.v, &mut cache)?;
         frames += 1;
+    }
+    if let Some(mut t) = track {
+        // (the last of it rings out)
+        let rest = audio::synth::Cmd::Beds(audio::synth::Beds { volume: 0.55, ..Default::default() });
+        for _ in 0..(1.5 / frame_dt) as usize {
+            t.frame(&[rest]).map_err(|e| e.to_string())?;
+        }
+        println!("drop: its sound is in {}", t.finish().map_err(|e| e.to_string())?.display());
     }
     println!(
         "drop: {frames} frames simulated in {:.0} ms wall; objects set moving by the impact: {:?}; ripples made: {ripples}",
@@ -392,7 +432,8 @@ fn run_args() -> Result<(), String> {
         if let Some(option) = headless_option(std::env::args().skip(1)) {
             return Err(format!("{option} is an option of the headless render and needs --out FILE.png with it (without --out, ray opens the viewer: ray SCENE.json)"));
         }
-        return ui::run(args.scene);
+        // (no scene named: the first one, with the browser of them all over it)
+        return ui::run(args.scene, !args.named);
     }
     #[cfg(feature = "profile")]
     let mut heap = prof::heap();
@@ -402,7 +443,9 @@ fn run_args() -> Result<(), String> {
     #[cfg(feature = "profile")]
     println!("heap after loading: {}", prof::heap_since(&mut heap));
     if let Some((n, h)) = args.drop {
-        scene = drop_test(&args.scene, n, h)?;
+        scene = drop_test(&args.scene, n, h, args.sound.as_deref())?;
+    } else if args.sound.is_some() {
+        return Err("--sound is the sound of a --drop".into());
     }
     let mut s = initial_settings(&scene, args.set.as_ref())?;
     if let Some(m) = args.mode {

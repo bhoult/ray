@@ -262,7 +262,7 @@ impl Default for Settings {
             motion_fps: MotionRate::Display,
             motion_direct: true,
             motion_bounces: 4,
-            motion_gather: true,
+            motion_gather: false,
             animate_water: false,
             exposure: 1.0,
             bloom: true,

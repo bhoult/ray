@@ -35,6 +35,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Q / E, arrows", "Turn left / right; ↑ / ↓ look up / down. While carrying, the arrows move and tip what you carry instead."),
     ("Shift, Alt", "Fly 4x faster, 4x slower."),
     ("[ and ]", "Fly speed down / up."),
+    ("Ctrl+K", "Find a command: type a few letters of any command, render mode, look or shape to add; the arrows choose, Enter runs it."),
     ("1 - 7", "Render modes: direct, path traced, normals, albedo, depth, search steps, object cost."),
     ("game mode: mouse, W A S D, Shift", "Look, walk, run (hold Shift, or tap it while moving: you run on until you stop). You hop onto ledges up to a third of your height."),
     ("game mode: Space", "Jump: a metre on Earth, higher where gravity is weaker (Environment > World). With W, A, S or D held, a leap that way."),
@@ -43,8 +44,8 @@ const CONTROLS: &[(&str, &str)] = &[
     ("game mode: middle button", "A new floor: whatever the crosshair is on (a wall, a ceiling, the far side of a fractal's tunnel) becomes the ground. Your down turns smoothly to face it as you fall to the point you aimed at; walls, ceilings and slopes are floors to walk on from then on. The keys (or the rocket) take over mid-fall; aim at the old ground to go back."),
     ("game mode: R / F", "Grow / shrink with your feet where they are (Shift: faster). You grow only where you fit; shrink to walk into a fractal's tunnels."),
     ("game mode: in water", "On the bottom you walk on, however deep (slower, the deeper). With nothing under you, you float chest deep, eyes out, riding the waves: W A S D swim, Space kicks up, and Space looking down dives. Under water you swim where you look (Space swims up), neither sinking nor rising, until your head is out again. Swim into rock or a ledge to scramble out onto it (up to a little over your height)."),
-    ("game mode: L, P or F12, F5 / F9, F10, F1", "Headlight, screenshot, quick save / load, record and these keys again work with the interface gone; other commands do nothing until you are back (Tab or Esc)."),
-    ("Esc", "Close the help, the file window, Preferences, the Environment window or the material / modifier library; otherwise clear the selection. In game mode: back to editing."),
+    ("game mode: L, N, P or F12, F5 / F9, F10, F1", "The keys show at the foot of the view for a few seconds; F1 shows them again. Headlight, sound, screenshot, quick save / load, record and these keys again work with the interface gone; other commands do nothing until you are back (Tab or Esc)."),
+    ("Esc", "Close the command palette, the help, the scene browser, Preferences, the Environment window or the material / modifier library; otherwise clear the selection. In game mode: back to editing."),
 ];
 
 /// Opens the help on `tab` (the window shows when `App::help` is set).

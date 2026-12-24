@@ -21,6 +21,8 @@ png = "0.18"
 libloading = "0.8"
 # blocking on wgpu futures (adapter, device, error scopes)
 pollster = "0.4"
+# the sound card (the sound itself is worked out: src/audio)
+cpal = "0.17"
 # --features profile: RAY_PROFILE=out.svg samples where the time goes (no perf
 # privileges needed) and counts allocations
 pprof = { version = "0.15", features = ["flamegraph"], optional = true }

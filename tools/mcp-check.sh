@@ -32,6 +32,8 @@ cp saves/flames.json "$tmp/flames.json"
 printf '{ "objects": [{ "type": "plane", "name": "ground" }, { "type": "box", "name": "crate", "size": [0.5, 0.5, 0.5], "position": [1, 2, 0] }, { "type": "sphere", "name": "ball", "radius": 0.3, "position": [-1, 0.3, 0] }] }\n' > "$tmp/iso.json"
 printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
+# (its viewers play nothing aloud)
+export RAY_NO_SOUND=1
 export XDG_CONFIG_HOME=$tmp GSETTINGS_BACKEND=memory RAY_SOCKET=$tmp/viewer.sock TMPDIR_CHECK=$tmp
 python3 - "$tmp" <<'PY'
 import json, sys
@@ -269,24 +271,24 @@ dbus-run-session -- bash -c '
   gnome-shell --headless --wayland --no-x11 --wayland-display "$1" --virtual-monitor 1600x900 >/dev/null 2>&1 &
   shell=$!
   for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$1" ] && break; sleep 0.1; done
-  WAYLAND_DISPLAY="$1" ./target/release/ray "$2/first.json" > "$2/viewer.log" 2>&1 &
+  WAYLAND_DISPLAY="$1" "${RAY_BIN:-./target/release/ray}" "$2/first.json" > "$2/viewer.log" 2>&1 &
   app=$!
   for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
-  timeout 300 ./target/release/ray mcp < "$2/requests.jsonl" > "$2/answers.jsonl" 2> "$2/mcp.err" || true
+  timeout 300 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests.jsonl" > "$2/answers.jsonl" 2> "$2/mcp.err" || true
   # (the second recording whole: two videos, no log left)
   for _ in $(seq 120); do [ "$(ls "$2"/videos/*.mp4 2>/dev/null | wc -l)" -ge 2 ] && ! ls "$2"/videos/*.log >/dev/null 2>&1 && break; sleep 0.5; done
-  timeout 60 ./target/release/ray mcp < "$2/requests2.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  timeout 60 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests2.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
   # (the screenshots just taken, oldest first, opened by the third)
   s1=$(ls -tr "$2"/shots/*.png 2>/dev/null | sed -n 1p); s2=$(ls -tr "$2"/shots/*.png 2>/dev/null | sed -n 2p)
   sed -e "s#@SHOT1@#$s1#" -e "s#@SHOT2@#$s2#" "$2/requests3.jsonl" > "$2/requests3b.jsonl"
-  timeout 60 ./target/release/ray mcp < "$2/requests3b.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  timeout 60 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests3b.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   # the second viewer: the pointer at work on something all the time
   rm -f "$RAY_SOCKET"
-  RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" ./target/release/ray "$2/flame.json" > "$2/viewer2.log" 2>&1 &
+  RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" "${RAY_BIN:-./target/release/ray}" "$2/flame.json" > "$2/viewer2.log" 2>&1 &
   app=$!
   for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
-  timeout 170 ./target/release/ray mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  timeout 170 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   kill $shell 2>/dev/null; wait $shell 2>/dev/null || true
 ' _ "$display" "$tmp" >/dev/null 2>&1 || true

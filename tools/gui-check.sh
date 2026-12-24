@@ -3,7 +3,8 @@
 # Shell, preferences in a folder of their own, nothing in the user's home
 # folders) and checked by what it writes and logs:
 #   screenshots of the view, and of the whole window when the preference says
-#   so; a recording; the Open, Preferences and Help windows; the object list's
+#   so; a recording; the Open, Preferences and Help windows, the command
+#   palette, a look; the scene browser's pictures; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
 #   sending a crate off; the scene held still gathering samples; the wheel's
 #   eased step; a saved view gone back to, and the views flown through; orbit;
@@ -12,7 +13,8 @@
 #   focused on a point; unsaved edits kept as the window closes and recovered;
 #   a flame's seed dragged with the pointer (a draft, then the flame in full);
 #   a scene opened in a large view (its first frame coarse); a moving view's
-#   bounces.
+#   bounces; the scene browser, the command palette and the looks worked by
+#   keys, typing and clicks, saving over no file that was not asked about.
 # Exit 1 when a check fails.
 #   tools/gui-check.sh
 set -uo pipefail
@@ -60,11 +62,31 @@ f=$(ls "$tmp"/rec/videos/*.mp4 2>/dev/null | head -1)
 if [ -n "$f" ] && [ "$(stat -c %s "$f")" -gt 5000 ] && ! ls "$tmp"/rec/videos/*.log > /dev/null 2>&1; then pass "a recording ($(stat -c %s "$f") bytes)"; else fail "a recording: ${f:-none}"; fi
 
 # windows: Open, Preferences, the help; the tree opened on a part
-for w in "open RAY_TEST_OPEN=1" "prefs RAY_TEST_PREFS=1" "help RAY_TEST_HELP=controls" "tree RAY_TEST_SELECT=6/1" "filter RAY_TEST_FILTER=glass"; do
+for w in "open RAY_TEST_OPEN=1" "prefs RAY_TEST_PREFS=1" "help RAY_TEST_HELP=controls" "tree RAY_TEST_SELECT=6/1" "filter RAY_TEST_FILTER=glass" "palette RAY_TEST_PALETTE=save" "look RAY_TEST_LOOK=5"; do
   set -- $w
   prefs "$tmp/$1"
   if run "window-$1" saves/showcase.json 12 RAY_TEST_CONFIG="$tmp/$1" "$2" && [ -s "$tmp/window-$1.png" ]; then pass "the $1 window"; else fail "the $1 window"; fi
 done
+
+# the Open window draws its scenes' pictures, keeps them in the cache, and
+# writes nothing beside the scenes
+mkdir -p "$tmp/scenes"
+printf '{ "objects": [{ "type": "sphere", "position": [0, 1, 0] }] }\n' > "$tmp/scenes/one.json"
+printf '{ "objects": [{ "type": "box", "position": [0, 1, 0] }] }\n' > "$tmp/scenes/two.json"
+prefs "$tmp/thumbs"
+run thumbs "$tmp/scenes/one.json" 400 RAY_TEST_CONFIG="$tmp/thumbs" RAY_TEST_OPEN=1 RAY_TEST_TIMEOUT=120
+n=$(ls "$tmp"/thumbs/thumbs/*.png 2>/dev/null | wc -l)
+if [ "$n" = 2 ] && [ "$(ls "$tmp/scenes" | wc -l)" = 2 ]; then pass "the Open window draws the scenes' pictures ($n kept)"; else fail "the Open window's pictures: $n kept, $(ls "$tmp/scenes" | wc -l) files beside the scenes"; fi
+
+# a look changes the picture (Noir: no colour in the view), the scene's own is what it was
+noir=$(python3 -c "
+from PIL import Image
+im = Image.open('$tmp/window-look.png').convert('RGB')
+w, h = im.size
+v = im.crop((int(w*.35), int(h*.35), int(w*.65), int(h*.6)))
+b = v.tobytes()
+print(sum(max(b[i:i+3])-min(b[i:i+3]) > 24 for i in range(0, len(b), 3)) * 100 // (v.width * v.height))")
+if [ "${noir:-99}" -le 3 ]; then pass "the Noir look takes the colour out ($noir% coloured)"; else fail "the Noir look: ${noir:-?}% of the view still coloured"; fi
 
 # game mode in deep water: it floats with three quarters of it under
 printf '{ "camera": { "position": [0, 1.0, 0], "look_at": [0, 1.0, -5] }, "objects": [{ "type": "water", "waves": 0.2 }] }\n' > "$tmp/sea.json"
@@ -580,6 +602,56 @@ if grep -q "dropped on the window: the scene is .*saves/glass.json" "$tmp/dropfi
 said=$(env -i PATH="$PATH" HOME="$HOME" timeout 20 "${RAY_BIN:-./target/release/ray}" saves/cornell.json --drop 1 2>&1)
 code=$?
 if [ $code = 1 ] && echo "$said" | grep -q -- "--drop is an option of the headless render and needs --out"; then pass "a headless option without --out is refused, and opens no viewer"; else fail "ray scene.json --drop 1 without --out: exit $code, said: $(echo "$said" | tail -1 | cut -c1-160)"; fi
+
+# the interface worked by keys, typing and clicks (RAY_TEST_INPUT):
+# input NAME SCENE FRAMES STEPS, then said NAME STEP WHAT: after that step
+# things stood so
+input() { run "in-$1" "$2" "$3" RAY_TEST_INPUT="$4" ${5:+RAY_TEST_CONFIG="$5"}; }
+said() { if grep -F "test: after $2:" "$tmp/in-$1.log" | tail -1 | grep -qE "$3"; then pass "$4"; else fail "$4: $(grep -F "test: after $2:" "$tmp/in-$1.log" | tail -1 | cut -c1-260)"; fi; }
+input start - 80 "20:ArrowRight;40:Escape"
+said start ArrowRight "scene showcase.json.*browser in saves" "with no scene named the scene browser opens"
+said start Escape "browser closed" "Esc closes it over the first scene"
+input search saves/cornell.json 180 "20:Ctrl+O;35:Enter;50:=zzzz;70:Enter;85:Ctrl+A;95:=chess;115:Enter"
+if [ "$(grep -F "test: after Enter:" "$tmp/in-search.log" | head -2 | grep -c "scene cornell.json.*browser in saves")" = 2 ]; then pass "Enter in a search not typed, or that finds nothing, opens nothing"; else fail "Enter in an empty search: $(grep -F 'after Enter' "$tmp/in-search.log" | head -2 | cut -c1-200)"; fi
+said search Enter "scene glass.json.*browser closed" "words typed in the browser find a scene, and Enter opens it"
+input arrows saves/cornell.json 120 "20:Ctrl+O;40:ArrowDown;60:@bonsai.json;80:@@clouds.json"
+said arrows ArrowDown "scene cornell.json.*browser in saves on '[^']*.json'" "the browser takes the arrow keys"
+if grep -F "after ArrowDown" "$tmp/in-arrows.log" | grep -q "on 'cornell.json'"; then fail "the arrow down picked no other scene"; else pass "the arrow down picks another scene"; fi
+said arrows @bonsai.json "scene cornell.json.*on 'bonsai.json'" "a click picks a scene"
+said arrows @@clouds.json "scene clouds.json.*browser closed" "a double click opens it"
+input esc saves/cornell.json 130 "20:Ctrl+O;40:@bonsai.json;60:Ctrl+K;80:Escape;100:Escape"
+said esc Ctrl+K "browser in saves.*palette ''" "the palette opens over the browser"
+if grep -F "after Escape" "$tmp/in-esc.log" | head -1 | grep -q "browser in saves.*palette closed"; then pass "Esc in the palette leaves the browser open"; else fail "Esc in the palette over the browser: $(grep -F 'after Escape' "$tmp/in-esc.log" | head -1 | cut -c1-220)"; fi
+said esc Escape "browser closed" "the next Esc closes the browser"
+# saving over another file: only the one asked about, and never by a search
+mkdir -p "$tmp/over"
+for f in mine other third; do printf '{ "description": "%s", "objects": [{ "type": "sphere" }] }\n' $f > "$tmp/over/$f.json"; done
+(cd "$tmp/over" && md5sum ./*.json) > "$tmp/over.md5"
+input over "$tmp/over/mine.json" 220 "20:Ctrl+Shift+S;40:Ctrl+A;50:=other.json;65:Enter;85:@search;100:=third;120:Enter;140:@name;155:Ctrl+A;165:=third.json;185:@go;205:Escape"
+said over Ctrl+Shift+S "browser in over on 'mine.json'" "Ctrl+Shift+S opens Save as on the scene's own name"
+said over =third "on 'other.json' for 'third', asks about other.json" "a search in Save as leaves the name to replace alone"
+said over @go "scene mine.json.*on 'third.json'.*asks about third.json" "another name is asked about anew"
+if (cd "$tmp/over" && md5sum --quiet -c "$tmp/over.md5") >/dev/null 2>&1; then pass "nothing was written over in passing"; else fail "Save as wrote over a file not agreed to: $(cd "$tmp/over" && md5sum -c "$tmp/over.md5" 2>&1 | grep -v OK | head -3)"; fi
+input fresh "$tmp/over/mine.json" 180 "20:Ctrl+Shift+S;40:Ctrl+A;50:=new;70:@search;85:=other;105:Enter;125:@go"
+said fresh Enter "scene mine.json.*browser in over on 'new' for 'other'" "Enter in the search of Save as saves nothing"
+said fresh @go "scene new.json.*browser closed" "Save writes the name typed"
+if (cd "$tmp/over" && md5sum --quiet -c "$tmp/over.md5" && [ -f new.json ]) >/dev/null 2>&1; then pass "and that file alone"; else fail "Save as after a search: $(ls "$tmp/over" | tr '\n' ' ')"; fi
+input palette saves/cornell.json 200 "20:Ctrl+K;35:=add torus;50:Escape;65:Ctrl+K;80:=add box;95:Enter;115:Ctrl+K;130:=normals;145:@Render mode: Normals;165:Ctrl+K;180:ArrowDown"
+said palette "=add torus" "9 objects.*palette 'add torus' at 0" "typing goes to the palette"
+said palette Escape "9 objects.*palette closed" "Esc closes it and does nothing"
+said palette Enter "10 objects.*palette closed" "Enter does the entry that is lit"
+said palette "@Render mode: Normals" "mode Normals.*palette closed" "a click does the entry clicked"
+said palette ArrowDown "palette '' at 1" "the arrows go through the entries"
+# a look saved into the file, and the way back from it in another run
+prefs "$tmp/looks"
+printf '{ "objects": [{ "type": "sphere" }, { "type": "plane", "offset": -1 }], "render": { "exposure": 1.3, "warmth": 0.1 } }\n' > "$tmp/looked.json"
+input looks "$tmp/looked.json" 130 "20:@Vivid;40:@Scene's own;60:@Golden;80:Ctrl+S;100:@Noir" "$tmp/looks"
+said looks @Vivid "look Vivid" "a click puts a look on"
+said looks "@Scene's own" "look Scene's own" "and the first takes it off"
+said looks @Noir "look Noir.*unsaved false" "a look over one that was saved"
+input again "$tmp/looked.json" 110 "20:Ctrl+K;40:Escape;50:@Scene's own;70:Ctrl+S" "$tmp/looks"
+said again Escape "look Golden" "a look saved is known when the scene is opened again"
+if python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; sys.exit(abs(r["exposure"]-1.3)>1e-3 or abs(r["warmth"]-.1)>1e-3)' "$tmp/looked.json"; then pass "and the scene's own picture comes back under it"; else fail "the scene's own after a saved look: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; print(r["exposure"], r["warmth"])' "$tmp/looked.json")"; fi
 
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"

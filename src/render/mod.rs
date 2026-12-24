@@ -771,7 +771,7 @@ pub(crate) fn gpu_spec(scene: &Scene, s: &Settings) -> gpu::Spec {
         | (s.lights as u32) << 3
         | (s.light_shadows as u32) << 4
         | (s.fog as u32) << 5
-        | (s.clouds as u32) << 6
+        | ((s.clouds && scene.env.clouds > 0.0) as u32) << 6
         | (scene.water.is_some() as u32) << 7
         | ((scene.env.sky == crate::scene::Sky::Stars) as u32) << 8
         | ((scene.env.sky == crate::scene::Sky::Off) as u32) << 9
@@ -828,7 +828,7 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     w.extend([fine.x.to_bits(), fine.y.to_bits(), fine.z.to_bits(), if ctx.phase > 0 { ctx.phase | near_share(ctx.near / ctx.cone) << 16 } else { 0 }]);
     // (the haze as the render settings make it)
     w.extend([e.haze_col.x.to_bits(), e.haze_col.y.to_bits(), e.haze_col.z.to_bits(), (e.haze * s.haze_strength.max(0.0)).to_bits()]);
-    w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), 0]);
+    w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), ctx.scene.water_mat.map_or(u32::MAX, u32::from)]);
     // each fractal object's detail this frame (lib.wgsl obj_lod), and its
     // anchor table: the header (whether it has one now) and the table
     // (`patch`: a pass's later slices find them in the buffer already)
@@ -3158,6 +3158,18 @@ mod tests {
             ]), Vec3::new(0.0, 1.8, 4.5), -0.25),
             ("terrain", serde_json::json!([{ "type": "terrain", "size": 120, "resolution": 128, "height": 12, "base": 2 }, { "type": "water", "level": 3, "waves": 0.3 }]),
                 Vec3::new(0.0, 14.0, 40.0), -0.3),
+            // (a shore wide enough that much of the view is foam, at a level
+            // f32 does not hold)
+            ("foam", serde_json::json!([{ "type": "terrain", "size": 60, "resolution": 64, "height": 1.5, "base": 2.6 }, { "type": "water", "level": 3.1, "waves": 2.4 }]),
+                Vec3::new(0.0, 6.0, 12.0), -0.5),
+            // (no water: things that wear its texture, one of them opaque. Not
+            // a closed one that is clear: the waves' slope is not its own, and
+            // its rays start on the wrong side of it, on either device)
+            ("water texture", serde_json::json!([{ "type": "terrain", "size": 60, "resolution": 64, "height": 1, "base": 0.5 },
+                { "type": "box", "size": [3, 1, 3], "position": [-1.8, 1.6, 0], "material": { "color": [0.6, 0.2, 0.2], "texture": "water" } },
+                { "type": "plane", "offset": 0.9, "material": { "color": [0.9, 0.9, 0.9], "transmission": 1, "ior": 1.33, "texture": "water" } }
+            ]), Vec3::new(0.0, 3.4, 5.0), -0.35),
+            ("night", serde_json::json!([floor.clone(), { "type": "sphere", "radius": 0.6, "position": [0, 0.6, 0] }]), Vec3::new(0.0, 1.2, 4.0), 0.5),
             ("under water", serde_json::json!([{ "type": "water", "waves": 0.3 }, { "type": "box", "size": [2, 2, 2], "position": [0, -3, -6] }]),
                 Vec3::new(0.0, -1.0, 0.0), -0.2),
             ("fractal", serde_json::json!([floor.clone(), { "type": "menger", "iterations": 4, "scale": 1.2, "position": [0, 1.2, 0] }]),
@@ -3195,6 +3207,8 @@ mod tests {
             }
             let env = if name == "haze" {
                 serde_json::json!({ "preset": "golden", "sun_azimuth": -20, "sun_elevation": 20, "haze_density": 0.6, "haze_top": 5, "haze_color": [1, 0.9, 0.8] })
+            } else if name == "night" {
+                serde_json::json!({ "preset": "golden", "time_of_day": 23, "clouds": 0.3 })
             } else {
                 serde_json::json!({ "preset": "golden" })
             };
@@ -3215,6 +3229,69 @@ mod tests {
             let visible = (0..px).filter(|&i| (0..3).any(|c| (a[i * 4 + c] as i32 - b[i * 4 + c] as i32).abs() > 25)).count();
             assert!(visible * 100 <= px, "{name}: {visible} of {px} pixels differ visibly between CPU and GPU");
         }
+    }
+
+    /// With no sky and the sun's and the ambient level at 0, only glowing
+    /// things light anything: without one the picture is exactly black, by
+    /// day and by night, over foam, haze and metal, on both devices.
+    #[test]
+    fn no_light_is_black() {
+        let mut gpu = Renderer::new();
+        match Gpu::headless() {
+            Ok(g) => gpu.gpu = Some(g),
+            Err(e) => eprintln!("no GPU ({e}): only the CPU is looked at"),
+        }
+        let mut cpu = Renderer::new();
+        let mut id = 0;
+        for hour in [12, 18, 23] {
+            let sc = scene(serde_json::json!({
+                "environment": { "preset": "golden", "sky": "off", "sun_level": 0, "ambient_level": 0, "time_of_day": hour, "clouds": 0.5, "haze_density": 0.05 },
+                "objects": [{ "type": "terrain", "size": 60, "resolution": 64, "height": 1.5, "base": 2.6 }, { "type": "water", "level": 3.1, "waves": 2.4 },
+                    { "type": "sphere", "position": [0, 4, 0], "material": { "metallic": 1, "roughness": 0.4 } }]
+            }));
+            assert!(sc.problems.is_empty(), "{:?}", sc.problems);
+            let cam = Camera::new(Vec3::new(0.0, 6.0, 12.0), 0.0, -0.3, 55.0);
+            for mode in [Mode::Direct, Mode::PathTrace] {
+                for (r, device) in [(&mut cpu, Device::Cpu), (&mut gpu, Device::Gpu)] {
+                    if device == Device::Gpu && r.gpu.is_none() {
+                        continue;
+                    }
+                    id += 1;
+                    let s = Settings { device, mode, ..Settings::default() };
+                    // (with the stars' twinkle, which the post pass adds)
+                    for _ in 0..4 {
+                        r.render(&sc, &cam, &s, 96, 54, id, &View { twinkle: Some(3.0), ..View::default() }, &Waves::default());
+                    }
+                    if device == Device::Gpu {
+                        assert!(r.stats.gpu_share > 0.99, "the GPU drew {:.0}% of the rows (its shader did not build?)", r.stats.gpu_share * 100.0);
+                    }
+                    let lit = r.frame.as_ref().unwrap().rgba().chunks(4).filter(|p| p[..3] != [0, 0, 0]).count();
+                    assert_eq!(lit, 0, "{hour} h, {mode:?} on {device:?}: {lit} pixels are not black");
+                }
+            }
+        }
+    }
+
+    /// Stars behind the day sky's clouds do not twinkle: an overcast night's
+    /// picture does not change with the twinkle's clock where nothing shows
+    /// through, and a clear one's does.
+    #[test]
+    fn clouds_hide_the_twinkle() {
+        let sum = |clouds: f32, on: bool| {
+            let sc = scene(serde_json::json!({ "environment": { "preset": "golden", "time_of_day": 0, "clouds": clouds }, "objects": [] }));
+            let mut most = 0.0f32;
+            for i in 0..4000 {
+                let (a, b) = (i as f32 * 2.399963, 0.3 + 0.69 * (i as f32 / 4000.0));
+                let r = (1.0 - b * b).sqrt();
+                let d = V8::splat(Vec3::new(r * a.cos(), b, r * a.sin()));
+                most += atmos::twinkle(&sc.env, on, 0.002, d, 1.0).abs().max_comp().lane(0);
+            }
+            most
+        };
+        let clear = sum(1.0, false);
+        assert!(clear > 0.0, "no star twinkles");
+        assert_eq!(clear, sum(0.0, true), "without clouds the setting changes nothing");
+        assert!(sum(1.0, true) < clear * 0.5, "stars twinkle through an overcast sky: {} of {clear}", sum(1.0, true));
     }
 
     /// The viewer's kernels: the general one draws at once, whatever the
@@ -3244,7 +3321,9 @@ mod tests {
             let t0 = Instant::now();
             for frame in 0.. {
                 r.render(&sc, &cam, &s, 96, 54, 1, &View::default(), &still);
-                if r.gpu.as_ref().unwrap().special_ready() {
+                // (and the general one, built beside it, which may be the later
+                // of the two: the next mode is drawn by it)
+                if r.gpu.as_ref().unwrap().special_ready() && r.gpu.as_ref().unwrap().building() == 0 {
                     break;
                 }
                 // (the first mode waits for a kernel; then a new one is drawn
