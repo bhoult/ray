@@ -561,33 +561,45 @@ fn terrain_material(tr: &Terrain, p: V8, rt: F8, n: V8, d: V8, cone: f32) -> (V8
     // ten times that: far off, even bands 20 pixels apart read as scanlines)
     let foot = rt * cone / n.dot(d).abs().max(F8::splat(0.1));
     let shown = |f: F8| (F8::splat(1.5) - foot * f * 3.0).clamp(0.0, 1.0);
-    let (n1, g1x, g1z) = noised8(p.x * 0.7, p.z * 0.7, seed);
+    // (a layer that is gone is not looked up)
+    let layer = |f: f32, x: F8, z: F8| {
+        let k = shown(F8::splat(f));
+        if !k.gt(F8::zero()).any() {
+            return (F8::zero(), F8::zero(), F8::zero());
+        }
+        let (v, gx, gz) = noised8(x, z, seed);
+        ((v - 0.5) * k, gx * k, gz * k)
+    };
+    let (n1, g1x, g1z) = layer(0.7, p.x * 0.7, p.z * 0.7);
+    let n1 = n1 + 0.5;
+    // hummocks some metres across: what is left to see of the ground at a
+    // distance
+    let (tuft, tx, tz) = layer(0.18, p.x * 0.17 + p.z * 0.06 + 11.3, p.z * 0.17 - p.x * 0.06 + 4.7);
     let fade = (F8::one() - rt * 0.01).max(F8::zero()) * 0.35;
     let nx = g1x.neg_mul_add(fade, n.x);
     let nz = g1z.neg_mul_add(fade, n.z);
-    let (n2, _, _) = noised8(p.x * 2.9, p.z * 2.9, seed);
-    let n2 = (n2 - 0.5).mul_add(shown(F8::splat(2.9)), F8::splat(0.5));
+    let n2 = layer(2.9, p.x * 2.9, p.z * 2.9).0 + 0.5;
     let (macro_n, g3x, g3z) = noised8(p.x * 0.06, p.z * 0.06, seed);
     let macro_n = macro_n - 0.5;
     let fade = (F8::one() - rt * 0.04).max(F8::zero()) * 0.08;
-    let nx = g3x.neg_mul_add(fade, nx);
-    let nz = g3z.neg_mul_add(fade, nz);
+    let nx = g3x.neg_mul_add(fade, nx) - tx * 0.16;
+    let nz = g3z.neg_mul_add(fade, nz) - tz * 0.16;
     let n = V8::new(nx, n.y, nz).normalize();
 
     // (1.3 radians a metre of height: across the slope, as steep as it is)
     let strata = (p.y * 1.3 + n1 * 3.0).sin() * shown((F8::one() - n.y * n.y).max(F8::zero()).sqrt() * (10.0 * 1.3 / std::f32::consts::TAU));
     let bright = (strata * 0.12 + 0.9) + n2 * 0.3;
-    let bright = macro_n.mul_add(F8::splat(0.5), bright);
+    let bright = macro_n.mul_add(F8::splat(0.5), bright) + tuft * 0.35;
     let rock = V8::splat(tr.rock) * bright;
     let warm = macro_n * 0.6;
     let mut col = V8::new(warm.mul_add(rock.x, rock.x), rock.y, warm.neg_mul_add(rock.z, rock.z));
     let flat = smooth(n.y, 0.78, 8.0);
     let high = smooth(n1 * 10.0 + p.y, tr.grass_top, 0.1);
-    let patch = smooth(n1 * 0.3 + macro_n, -0.15, 6.0);
+    let patch = smooth(n1 * 0.3 + macro_n + tuft * 0.35, -0.15, 6.0);
     let grass_w = flat * (F8::one() - high) * patch;
     // drier here and there, and darker in clumps
-    let dry = (macro_n * 1.5 + n1 * 0.6 - 0.1).clamp(0.0, 1.0);
-    let grass = V8::splat(tr.grass).hadamard(V8::lerp(V8::one(), V8::splat(Vec3::new(1.08, 0.88, 0.62)), dry)) * ((n2 * 0.6 + 0.62) * (n1 * 0.3 + 0.87));
+    let dry = (macro_n * 1.5 + tuft * 1.2 + n1 * 0.6 - 0.1).clamp(0.0, 1.0);
+    let grass = V8::splat(tr.grass).hadamard(V8::lerp(V8::one(), V8::splat(Vec3::new(1.08, 0.88, 0.62)), dry)) * ((n2 * 0.6 + 0.62) * (n1 * 0.3 + 0.87) * (tuft * 0.7 + 1.0));
     col = V8::lerp(col, grass, grass_w);
     let snow_w = smooth(n1 * 8.0 + p.y, tr.snow_line, 0.15) * smooth(n.y, 0.6, 5.0);
     col = V8::lerp(col, V8::splat(tr.snow), snow_w);
