@@ -96,6 +96,22 @@ const DIVE_LOOK: f64 = -0.25;
 const PLUNGE: f64 = 0.15;
 const SCRAMBLE: f64 = 1.5;
 const CLIMB_OUT: f64 = 1.25;
+/// On the ground it gets to the speed the keys ask at this rate (1/s), and by
+/// at least this much (m/s²): it is there, or standing, at a definite moment
+/// (toward it ever slower, it crept on for half a second after the keys were
+/// let go).
+const GRIP: f64 = 12.0;
+const GRIP_LEAST: f64 = 10.0;
+/// Space counts this long before it lands, and this long after it has walked
+/// off an edge (seconds): pressed as one means it, a frame or two early or
+/// late, the jump comes.
+const JUMP_EARLY: f64 = 0.12;
+const JUMP_LATE: f64 = 0.1;
+/// How fast the eye comes after the feet when they have gone up or down a
+/// step (1/s: it is there within half a second), and how far below its place
+/// it may be, of the height.
+const EYE_EASE: f64 = 16.0;
+const EYE_BEHIND: f64 = 0.4;
 /// The highest ledge it steps up onto, of its height.
 const STEP: f64 = 0.35;
 /// R / F: times bigger or smaller a second (with Shift).
@@ -163,6 +179,21 @@ pub struct Game {
     /// (its frame, m/s; `vel` is against it while it stands)
     pub on: Option<u32>,
     pub carried: D3,
+    /// seconds left in which a jump asked for in the air still comes, and in
+    /// which one still can after walking off an edge (at this height)
+    early: f64,
+    late: f64,
+    edge: f64,
+    /// it stepped up onto a ledge and is not yet over it: it stands, for so
+    /// much further across
+    over: f64,
+    /// how far its eye is above its place on the body (below: negative), and
+    /// how fast that changes: over steps and edges it comes along smoothly;
+    /// how much of the last step went up ledges at once, and how fast the
+    /// rest of it went up (m/s)
+    ease: [f64; 2],
+    lifted: f64,
+    rising: f64,
     /// what stood in its way in the last step: the compiled object, and the
     /// way out of it (its frame)
     pub against: Vec<(u32, D3)>,
@@ -317,7 +348,7 @@ impl Game {
     pub fn stand(probe: &mut Probe, feet: D3, height: f64) -> Game {
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let grounded = ground(probe, feet, height);
-        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], against: Vec::new() }
+        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], early: 0.0, late: 0.0, edge: 0.0, over: 0.0, ease: [0.0; 2], lifted: 0.0, rising: 0.0, against: Vec::new() }
     }
 
     /// The world changed under it (the scene: an edit, something moving;
@@ -372,9 +403,43 @@ impl Game {
         Game { frame, ..Game::stand(probe, local, height) }
     }
 
-    /// The eye, in the world.
+    /// The eye, in the world: what the view is from.
     pub fn eye(&self) -> D3 {
+        self.world([self.feet[0], self.feet[1] + EYE * self.height + self.ease[0], self.feet[2]])
+    }
+
+    /// Where the eye belongs on the body (the view may still be on its way
+    /// there, after a step).
+    fn head(&self) -> D3 {
         self.world([self.feet[0], self.feet[1] + EYE * self.height, self.feet[2]])
+    }
+
+    /// The feet went `up` a step at once (down: negative): the eye is where
+    /// it was, and comes after them. (Below its place it is inside the body,
+    /// so never in anything; above it, only as far as there is `room`.)
+    fn stepped(&mut self, up: f64, room: f64) {
+        self.ease[0] = (self.ease[0] - up).clamp(-EYE_BEHIND * self.height, room.max(0.0));
+        self.lifted += up;
+    }
+
+    /// The eye, `dt` seconds further on its way after the feet: as a spring
+    /// that does not swing over, the same however long the frames are.
+    fn settle(&mut self, dt: f64) {
+        let [e, v] = self.ease;
+        if e == 0.0 && v == 0.0 {
+            return;
+        }
+        let (w, c) = (EYE_EASE, v + EYE_EASE * e);
+        let k = (-w * dt).exp();
+        self.ease = [(e + c * dt) * k, (v - w * c * dt) * k];
+        // (never out at the top of its head)
+        let most = (1.0 - EYE - 0.02) * self.height;
+        if self.ease[0] > most {
+            self.ease = [most, self.ease[1].min(0.0)];
+        }
+        if self.ease[0].abs() < 2e-4 * self.height && self.ease[1].abs() < 4e-3 * self.height {
+            self.ease = [0.0; 2];
+        }
     }
 
     /// The feet, in the world.
@@ -403,6 +468,7 @@ impl Game {
         // (the side it was aimed from: a sheet's or a plane's normal seen
         // from behind, or a fractal's thin wall's, can face away, and then
         // it fell away from the point instead of onto it)
+        (self.ease, self.early, self.late, self.over) = ([0.0; 2], 0.0, 0.0, 0.0);
         let eye = self.eye();
         if dot(n, sub(eye, point)) < 0.0 {
             n = scale(n, -1.0);
@@ -453,7 +519,7 @@ impl Game {
             let t = tn.t.min(tn.land);
             (add(add(tn.start, scale(tn.vel, t)), scale(tn.fall, 0.5 * t * t)), add(tn.vel, scale(tn.fall, t)))
         } else {
-            (self.eye(), self.world(self.vel))
+            (self.head(), self.world(self.vel))
         };
         if tn.t >= tn.land {
             tn.flying = false;
@@ -485,7 +551,7 @@ impl Game {
             let m = orthonormal(frame);
             let upright = (m[1][1] - 1.0).abs() < 1e-9;
             let to = if upright { IDENTITY } else { m };
-            let (eye, vel) = (self.eye(), self.world(self.vel));
+            let (eye, vel) = (self.head(), self.world(self.vel));
             self.frame = (!upright).then_some(to);
             probe.frame = self.frame;
             self.feet = sub(unturn(to, eye), [0.0, EYE * h, 0.0]);
@@ -531,11 +597,23 @@ impl Game {
             self.lift = gravity.max(0.0) / (THRUST * G * self.lean.cos());
             return;
         }
+        let (from, stood) = (self.feet, self.grounded);
+        self.lifted = 0.0;
         self.advance(probe, look, input, dt, gravity, water);
+        // (walking, the eye's rise does not change all at once: over the
+        // edge of a step, or where a slope begins, its feet's does. On a
+        // slope it soon goes as they do, no way behind)
+        let walked = stood && self.grounded && self.turn.is_none() && (self.vel[0] != 0.0 || self.vel[2] != 0.0) && dt > 0.0;
+        let rising = if walked { (self.feet[1] - from[1] - self.lifted) / dt } else { 0.0 };
+        if stood && self.grounded {
+            self.ease[1] += self.rising - rising;
+        }
+        self.rising = rising;
+        self.settle(dt);
         // (keeping still: nothing asked, no floor turning, the rocket run
         // down, and the eye near where the count began)
         let eye = self.eye();
-        let quiet = !asked && self.turn.is_none() && self.power == 0.0;
+        let quiet = !asked && self.turn.is_none() && self.power == 0.0 && self.ease == [0.0; 2];
         match self.still {
             Some((at, t)) if quiet && len(sub(eye, at)) < REST_BALL * self.height => {
                 self.still = Some((at, t + dt));
@@ -595,7 +673,14 @@ impl Game {
                 self.vel[1] = self.vel[1].max(KICK * s);
             }
         }
-        if input.jump && self.grounded {
+        let dry = !self.diving && !self.climbing && self.wet <= 0.2;
+        if input.jump && dry {
+            self.early = JUMP_EARLY;
+        }
+        // (off an edge just now, it jumps as from it; one jump for one press,
+        // and none from the air after a jump)
+        if self.early > 0.0 && (self.grounded || (dry && self.late > 0.0)) || input.jump && self.grounded {
+            (self.early, self.late, self.over) = (0.0, 0.0, 0.0);
             self.vel[1] = JUMP * s;
             // with a direction held, a leap that way: at least the speed the
             // keys walk (run) at, and a push more
@@ -609,6 +694,8 @@ impl Game {
             }
             self.leave();
         }
+        self.early = if dry { (self.early - dt).max(0.0) } else { 0.0 };
+        self.late = if dry && self.power == 0.0 { (self.late - dt).max(0.0) } else { 0.0 };
         self.against.clear();
         // in steps of at most half a sphere's radius: a wall or a floor
         // thinner than that is never passed through
@@ -629,10 +716,11 @@ impl Game {
             }
             let swimming = !self.grounded && !self.diving && (wet > 0.3 || self.climbing);
             if self.grounded {
-                // across: toward what the keys ask, quickly
-                let k = 1.0 - (-12.0 * ds).exp();
-                self.vel[0] += (target[0] - self.vel[0]) * k;
-                self.vel[2] += (target[2] - self.vel[2]) * k;
+                // across: toward what the keys ask, quickly, and all the way
+                let to = [target[0] - self.vel[0], 0.0, target[2] - self.vel[2]];
+                let far = len(to);
+                let by = (far * (1.0 - (-GRIP * ds).exp())).max(GRIP_LEAST * s * ds);
+                self.vel = if by >= far { [target[0], self.vel[1], target[2]] } else { add(self.vel, scale(to, by / far)) };
             } else if self.diving {
                 // under water: toward what the keys ask along the look, as
                 // fast as one swims; still when they ask nothing
@@ -682,16 +770,22 @@ impl Game {
             }
             self.vel[1] = self.vel[1].max(-FALL * s);
             self.jetting = self.power > 0.0;
-            let was = self.grounded;
-            let blocked = self.walk(probe, scale(self.vel, ds));
-            // walked into a ledge no higher than STEP: a hop just onto it, at
-            // walking speed, so it clears the edge
+            let (was, vel, from) = (self.grounded, self.vel, self.feet);
+            let (mut blocked, wall) = self.walk(probe, scale(self.vel, ds));
+            // walked into a ledge no higher than STEP: up onto it at once and
+            // on as fast as before, the eye coming after (it hopped, stopping
+            // before each; and a flight of stairs it did not get up at all).
             // (not onto what is giving way: that it shoves along)
-            if was && blocked == Blocked::Fast && len(wish) > 0.1
-                && let Some(rise) = ledge(probe, self.feet, h, unit(wish))
+            if was && let Some(n) = wall
+                && dot(n, wish) < -0.2 * len(wish)
+                && let Some(rise) = ledge(probe, self.feet, h, unit([-n[0], 0.0, -n[2]]))
             {
-                self.vel = [target[0], (2.0 * g * (rise + 0.15 * r)).sqrt(), target[2]];
-                self.leave();
+                let done = sub(self.feet, from);
+                let foot = self.feet[1];
+                self.feet[1] += rise + 1e-3 * r;
+                (self.vel, self.grounded, self.over) = (vel, true, 2.0 * r);
+                blocked = self.walk(probe, [vel[0] * ds - done[0], 0.0, vel[2] * ds - done[2]]).0;
+                self.stepped(self.feet[1] - foot, 0.0);
             }
             let blocked = blocked != Blocked::Not;
             if self.climbing && (self.grounded || self.vel[1] <= 0.0) {
@@ -734,15 +828,16 @@ impl Game {
     /// Off what it stands on: what that carried it along at is its own now
     /// (as much as it can run at twice over: it is not flung off).
     fn leave(&mut self) {
-        self.grounded = false;
+        (self.grounded, self.over) = (false, 0.0);
         let (v, most) = (len(self.carried), 2.0 * RUN * self.height / HUMAN);
         self.vel = add(self.vel, scale(self.carried, if v > most { most / v } else { 1.0 }));
         self.carried = [0.0; 3];
     }
 
     /// Moves the body by `delta`, sliding along what it meets; whether
-    /// something stopped most of its move across.
-    fn walk(&mut self, probe: &mut Probe, delta: D3) -> Blocked {
+    /// something stopped most of its move across, and the way out of what
+    /// stands fast in its way, if anything does.
+    fn walk(&mut self, probe: &mut Probe, delta: D3) -> (Blocked, Option<D3>) {
         let h = self.height;
         let r = RADIUS * h;
         let start = self.feet;
@@ -750,9 +845,10 @@ impl Game {
         let end = resolve(probe, add(start, delta), h, &mut met);
         let across = [delta[0], 0.0, delta[2]];
         let want = len(across);
+        let fell = self.vel[1];
         let blocked = want > 1e-3 * r && dot(sub(end, start), across) / want < 0.5 * want;
         self.feet = end;
-        let mut way = Blocked::Not;
+        let (mut way, mut wall) = (Blocked::Not, None::<D3>);
         // nothing of the velocity goes on into what it pushed against: a
         // floor stops the fall, a ceiling the rise, a wall the walk into it
         // (across only: where a floor meets a wall the normal leans, and the
@@ -762,6 +858,9 @@ impl Game {
             if n[1] <= 0.7 && let Ok(o) = u32::try_from(who) {
                 if blocked && way != Blocked::Fast {
                     way = if moves.is_some_and(|m| m.1) { Blocked::Yields } else { Blocked::Fast };
+                }
+                if !moves.is_some_and(|m| m.1) && wall.is_none_or(|w| dot(n, across) < dot(w, across)) {
+                    wall = Some(n);
                 }
                 if !self.against.iter().any(|(a, m)| *a == o && dot(*m, n) > 0.99) && self.against.len() < 16 {
                     self.against.push((o, n));
@@ -794,8 +893,17 @@ impl Game {
         }
         // (rising off it, as a jump starts, it is not standing: the ground's
         // grip took a leap's push away)
-        let stood = std::mem::replace(&mut self.grounded, self.vel[1] <= 0.0 && ground(probe, self.feet, h));
+        // (stepped up onto a ledge, it stands on that though its middle is
+        // not yet over it, for as long as it goes on)
+        let moved = sub(end, start);
+        let moved = len([moved[0], 0.0, moved[2]]);
+        let floor = ground(probe, self.feet, h);
+        self.over = if floor || moved < 1e-3 * want { 0.0 } else { (self.over - moved).max(0.0) };
+        let stood = std::mem::replace(&mut self.grounded, self.vel[1] <= 0.0 && (floor || self.over > 0.0));
         if stood && !self.grounded {
+            if self.vel[1] <= 0.0 {
+                (self.late, self.edge) = (JUMP_LATE, self.feet[1]);
+            }
             self.leave();
         }
         if self.grounded {
@@ -805,21 +913,34 @@ impl Game {
                 // (come down on something moving: from here on its speed is
                 // against that)
                 self.vel = sub(self.vel, self.carried);
+                // (down a step: the eye does not stop with the feet, all at
+                // once, but comes to its place; landing from a jump or a
+                // fall is felt)
+                if fell < 0.0 && self.edge - self.feet[1] < STEP * h && self.edge > self.feet[1] {
+                    self.ease[1] += fell.max(-3.0 * h);
+                }
             }
+            self.edge = f64::NEG_INFINITY;
             self.vel[1] = 0.0;
             // down to the ground it stands on (walking down a slope or off a
             // low step, without gravity it would float off it): the gap
             // under its lowest point, where a wall beside is a radius away
             let c = centres(self.feet, h)[0];
             let gap = probe.dist(&[[c[0], c[1] - r, c[2]]], 4.0 * r)[0];
-            if gap > 2e-3 * r && gap < 0.5 * r {
+            // (not down past an edge beside it, which it would overlap then)
+            if gap > 2e-3 * r && gap < 0.5 * r && probe.dist(&[[c[0], c[1] - gap, c[2]]], 4.0 * r)[0] > 0.98 * r {
                 self.feet[1] -= gap - 1e-3 * r;
+                // (more than any slope it walks down: a step)
+                if gap > 1.3 * moved + 0.05 * r {
+                    let head = probe.dist(&[centres(self.feet, h)[2]], 4.0 * r)[0];
+                    self.stepped(-gap, (1.0 - EYE) * h - 0.02 * h + (head - r).max(0.0));
+                }
             }
         } else {
             self.on = None;
         }
         // (blocked by nothing that says what it is: fast)
-        if blocked && way == Blocked::Not { Blocked::Fast } else { way }
+        (if blocked && way == Blocked::Not { Blocked::Fast } else { way }, wall)
     }
 
     /// R / F: grows or shrinks the body with its feet where they are; it
@@ -848,6 +969,7 @@ impl Game {
     /// walls, its gravity shrunk with it).
     fn set_height(&mut self, h: f64) {
         self.vel = scale(self.vel, h / self.height);
+        self.ease = self.ease.map(|e| e * h / self.height);
         self.height = h;
     }
 }
@@ -869,41 +991,37 @@ fn wish(yaw: f32, input: &Input) -> D3 {
     if l > 1.0 { scale(w, 1.0 / l) } else { w }
 }
 
-/// How high a ledge is just past the front of a body (feet `f`, `h` tall,
-/// walking along `dir`), when it is one to hop onto: higher than a crumb,
-/// no higher than STEP, with the space above it open and room for the body
-/// on it. Traced down from STEP above the feet, half a radius past the
-/// body's front.
+/// How far up a body (feet `f`, `h` tall) has to go to stand on what is in
+/// its way along `dir` (level), when that is one to step onto: more than a
+/// crumb, no higher than STEP, with room for it on the way and there. It
+/// need not come to stand all over it: on a stair it stands on an edge, its
+/// front already over the next. (Asked for room a body's breadth in, it got
+/// up no stairs at all.)
 pub fn ledge(probe: &mut Probe, f: D3, h: f64, dir: D3) -> Option<f64> {
     let r = RADIUS * h;
-    let top = STEP * h + 0.1 * r;
-    let p = add(add(f, scale(dir, 1.5 * r)), [0.0, top, 0.0]);
-    let mut t = 0.0;
-    for _ in 0..64 {
-        let d = probe.dist(&[[p[0], p[1] - t, p[2]]], 4.0 * r)[0];
-        if t == 0.0 && d < 0.5 * r {
-            // a wall up there: not a ledge
-            return None;
+    let at = |a: f64, up: f64| add(add(f, scale(dir, a)), [0.0, up, 0.0]);
+    for k in 1..=5 {
+        let a = 0.25 * k as f64 * r;
+        // (the lowest it is free at there, felt for in eighths, three times:
+        // to a thousandth of its height)
+        let (mut rise, mut from, mut part) = (0.0, 0.0, (STEP * h - 0.15 * r) / 8.0);
+        for _ in 0..3 {
+            let up: [f64; 8] = std::array::from_fn(|i| from + part * (i + 1) as f64);
+            let d = probe.dist(&up.map(|u| centres(at(a, u), h)[0]), 4.0 * r);
+            // (none: a wall)
+            let i = d.iter().position(|&d| d >= 0.995 * r)?;
+            (rise, from, part) = (up[i], up[i] - part, part / 8.0);
         }
-        if d < 1e-3 * r {
-            let rise = top - t;
-            if !(rise > 0.05 * r && rise <= STEP * h) {
-                return None;
-            }
-            // and the body fits up there, where it is and on the ledge (else
-            // a branch overhead stops the hop halfway, again and again)
-            let up = [0.0, rise + 0.15 * r, 0.0];
-            for at in [add(f, up), add(add(f, scale(dir, 1.5 * r)), up)] {
-                if probe.dist(&centres(at, h), 4.0 * r)[..3].iter().any(|&d| d < 0.9 * r) {
-                    return None;
-                }
-            }
-            return Some(rise);
+        let on = at(a, rise);
+        // (it can stand there: on a level place or an edge, not a slope too
+        // steep to walk up)
+        let c = centres(on, h);
+        if rise < 0.05 * r || !ground(probe, on, h) || probe.normal(c[0], 0.05 * r, 4.0 * r)[1] <= 0.7 {
+            continue;
         }
-        t += d;
-        if t > top {
-            return None;
-        }
+        let way = centres(at(0.0, rise), h);
+        let d = probe.dist(&[c[0], c[1], c[2], way[0], way[1], way[2]], 4.0 * r);
+        return d[..6].iter().all(|&d| d >= 0.9 * r).then_some(rise);
     }
     None
 }
@@ -1540,6 +1658,199 @@ mod tests {
         }
         assert!((g.feet[1] - 0.4).abs() < 0.02, "should be up the 40 cm step: {:?}", g.feet);
         assert!(g.feet[2] > -6.0 + RADIUS * g.height - 0.05, "climbed the 1.5 m wall: {:?}", g.feet);
+    }
+
+    /// Frames of a walk: feet, eye height and speed across, at each.
+    fn frames(sc: &Scene, g: &mut Game, yaw: f32, input: Input, n: usize, hz: f64) -> Vec<(D3, f64, f64, bool)> {
+        let s = Settings::default();
+        (0..n)
+            .map(|_| {
+                let from = g.feet;
+                let cam = camera(g.eye(), yaw);
+                crate::render::view_query(sc, &cam, &s, |ctx, regs| g.step(&mut Probe::new(ctx, regs), (yaw, 0.0), &input, 1.0 / hz, G, None));
+                (g.feet, g.eye()[1], (g.feet[0] - from[0]).hypot(g.feet[2] - from[2]) * hz, g.grounded)
+            })
+            .collect()
+    }
+
+    /// `n` steps of 17 cm, 28 cm deep, up from z -2 to a landing.
+    fn stairs(n: usize) -> Scene {
+        let mut all = vec![serde_json::json!({ "type": "plane" })];
+        for k in 0..n {
+            let top = 0.17 * (k + 1) as f64;
+            all.push(serde_json::json!({ "type": "box", "size": [4, top, 0.28], "position": [0, 0.5 * top, -2.14 - 0.28 * k as f64] }));
+        }
+        let top = 0.17 * n as f64;
+        all.push(serde_json::json!({ "type": "box", "size": [4, top, 6], "position": [0, 0.5 * top, -5.0 - 0.28 * n as f64] }));
+        scene(serde_json::Value::Array(all))
+    }
+
+    /// Up a flight of stairs it walks as fast as on the flat, on its feet,
+    /// and its eye goes up in one smooth climb: no frame of it stops at a
+    /// step, and the eye never jerks. At any frame rate.
+    #[test]
+    fn stairs_are_climbed_smoothly() {
+        let sc = stairs(12);
+        for (run_, hz) in [(false, 60.0), (true, 60.0), (false, 144.0), (false, 25.0)] {
+            let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+            let go = Input { forward: 1.0, run: run_, ..IDLE };
+            let speed = if run_ { RUN } else { WALK };
+            let t = 5.4 / speed + 1.0;
+            let w = frames(&sc, &mut g, 0.0, go, (t * hz) as usize, hz);
+            // (while it is on the stairs)
+            let on: Vec<usize> = (0..w.len()).filter(|i| w[*i].0[2] < -1.8 && w[*i].0[2] > -5.3).collect();
+            let slowest = on.iter().map(|i| w[*i].2).fold(f64::INFINITY, f64::min);
+            let air = on.iter().filter(|i| !w[**i].3).count();
+            let rise: Vec<f64> = w.windows(2).map(|p| (p[1].1 - p[0].1) * hz).collect();
+            let jerk = rise.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f64::max);
+            eprintln!("run {run_}, {hz} Hz: slowest {slowest:.2} m/s, {air} of {} frames in the air, the eye's speed changes by {jerk:.2} m/s in a frame at most", on.len());
+            assert!((g.feet[1] - 2.04).abs() < 0.02 && g.eye()[1] - g.feet[1] > 0.9 * EYE * 1.8, "should be at the top: {:?}", g.feet);
+            assert!(slowest > 0.8 * speed && air == 0, "slowest {slowest}, {air} in the air");
+            assert!(jerk < if run_ { 2.5 } else { 1.4 } * (60.0f64 / hz).max(1.0), "the eye jerks by {jerk} m/s");
+            assert!(rise.iter().all(|v| *v > -0.05), "the eye goes down on the way up");
+        }
+    }
+
+    /// Aslant too, and beside a wall; not up a slope too steep to stand on,
+    /// nor onto a shelf there is no room on.
+    #[test]
+    fn it_steps_up_only_where_it_can_stand() {
+        let sc = stairs(12);
+        for yaw in [0.6f32, -0.9] {
+            let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+            run(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 0.6);
+            run(&sc, &mut g, yaw, Input { forward: 1.0, ..IDLE }, 1.0);
+            assert!(g.feet[1] > 0.4, "at {yaw} to them it should climb: {:?}", g.feet);
+        }
+        let up = |objects: serde_json::Value| {
+            let sc = scene(objects);
+            let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+            run(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 3.0);
+            g.feet
+        };
+        let steep = |angle: f64| up(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [8, 6, 12], "position": [0, -1.0, -8.0], "rotation": [angle, 0, 0] }]));
+        assert!(steep(62.0)[1] < 0.3, "up a slope of 62 degrees: {:?}", steep(62.0));
+        let shelf = |over: f64| up(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 0.4, 6], "position": [0, 0.2, -5] }, { "type": "box", "size": [6, 1, 6], "position": [0, 0.4 + over + 0.5, -5] }]));
+        assert!(shelf(1.5)[1] < 0.02 && shelf(2.0)[1] > 0.38, "{:?} {:?}", shelf(1.5), shelf(2.0));
+    }
+
+    /// Down them too: it keeps its speed, and the eye goes down without
+    /// stopping at every step.
+    #[test]
+    fn stairs_are_walked_down_smoothly() {
+        let sc = stairs(12);
+        let mut g = spawn(&sc, [0.0, 2.04 + 1.656, -6.5]);
+        run(&sc, &mut g, std::f32::consts::PI, IDLE, 0.5);
+        let w = frames(&sc, &mut g, std::f32::consts::PI, Input { forward: 1.0, ..IDLE }, 180, 60.0);
+        let on: Vec<usize> = (1..w.len()).filter(|i| w[*i].0[2] > -5.0 && w[*i].0[2] < -2.4).collect();
+        let slowest = on.iter().map(|i| w[*i].2).fold(f64::INFINITY, f64::min);
+        let up = on.iter().map(|i| w[*i].1 - w[*i - 1].1).fold(f64::NEG_INFINITY, f64::max) * 60.0;
+        eprintln!("down: slowest {slowest:.2} m/s, the eye rises at {up:.2} m/s at most");
+        assert!(g.feet[1] < 0.02 && slowest > 0.8 * WALK && up < 0.35, "slowest {slowest}, up {up}, at {:?}", g.feet);
+    }
+
+    /// After a step the eye is where it belongs within half a second, to the
+    /// last bit, and is never outside the body or in what it stands under;
+    /// on a slope and on the flat it is there all the time.
+    #[test]
+    fn the_eye_comes_after_a_step() {
+        for s in [1.0, 0.7] {
+            let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [10, 0.5 * s, 8], "position": [0, 0.25 * s, -6] }]));
+            let mut g = spawn(&sc, [0.0, 1.656 * s, 0.0]);
+            let tall = g.height;
+            let w = frames(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 150, 60.0);
+            let up = w.iter().position(|f| f.0[1] > 0.3 * s).expect("stepped up");
+            let off = |f: &(D3, f64, f64, bool)| f.1 - f.0[1] - EYE * tall;
+            assert!(off(&w[up]) < -0.25 * s && w[up - 1].1 <= w[up].1 && w[up].1 - w[up - 1].1 < 0.1 * s, "the eye jumped: {} then {}", w[up - 1].1, w[up].1);
+            assert!(w.iter().all(|f| off(f) > -EYE_BEHIND * tall - 1e-9 && off(f) < 0.06 * tall + 1e-9));
+            // (it is over the edge within a sixth of a second)
+            assert!(w[up + 48..].iter().all(|f| off(f).abs() < 1e-12), "still {} off after 0.8 s", off(&w[up + 48]));
+        }
+        let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 4, 20], "position": [0, 1.9, -11.4], "rotation": [25, 0, 0] }]));
+        let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+        let w = frames(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 180, 60.0);
+        let foot = w.iter().position(|f| f.0[1] > 0.02).expect("at the slope");
+        for f in w[..foot - 1].iter().chain(&w[foot + 36..]) {
+            assert!((f.1 - f.0[1] - EYE * 1.8).abs() < 1e-3, "on a slope the eye lags: {f:?}");
+        }
+        assert!(g.feet[1] > 1.0, "up the slope: {:?}", g.feet);
+    }
+
+    /// Keys down, it is at its speed within a quarter of a second; let go,
+    /// it stands still as soon, exactly, at any frame rate and height.
+    #[test]
+    fn it_starts_and_stops_at_a_definite_moment() {
+        let sc = scene(serde_json::json!([{ "type": "plane" }]));
+        for tall in [1.8, 0.05, 20.0] {
+            for hz in [30.0, 60.0, 144.0] {
+                let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+                g = crate::render::view_query(&sc, &camera(g.eye(), 0.0), &Settings::default(), |c, r| Game::stand(&mut Probe::new(c, r), [0.0; 3], tall));
+                let s = tall / HUMAN;
+                frames(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, (0.25 * hz) as usize, hz);
+                assert!((g.vel[2] + WALK * s).abs() < 1e-9 * s, "{tall} m, {hz} Hz: {} m/s after 0.25 s", g.vel[2] / s);
+                let from = g.feet[2];
+                frames(&sc, &mut g, 0.0, IDLE, (0.25 * hz) as usize, hz);
+                assert_eq!(g.vel[2], 0.0, "{tall} m, {hz} Hz: still moving");
+                assert!((from - g.feet[2]) / s < 0.25, "slid {} m", (from - g.feet[2]) / s);
+            }
+        }
+    }
+
+    /// Space a moment before landing jumps on landing, a moment after
+    /// walking off an edge jumps as from it; not long before or after, and
+    /// not twice for one press, nor again in the air.
+    #[test]
+    fn a_jump_comes_when_it_was_meant() {
+        let flat = scene(serde_json::json!([{ "type": "plane" }]));
+        let jump = Input { jump: true, ..IDLE };
+        let tick = 1.0 / 60.0;
+        // (how many frames a jump takes)
+        let mut g = spawn(&flat, [0.0, 1.656, 0.0]);
+        run(&flat, &mut g, 0.0, IDLE, 0.2);
+        run(&flat, &mut g, 0.0, jump, tick);
+        let mut long = 1;
+        while !g.grounded {
+            run(&flat, &mut g, 0.0, IDLE, tick);
+            long += 1;
+        }
+        let again = |early: usize| {
+            let mut g = spawn(&flat, [0.0, 1.656, 0.0]);
+            run(&flat, &mut g, 0.0, IDLE, 0.2);
+            let (mut jumps, mut was) = (0, true);
+            for f in 0..long + 150 {
+                run(&flat, &mut g, 0.0, if f == 0 || f == long - early { jump } else { IDLE }, tick);
+                jumps += (was && !g.grounded) as usize;
+                was = g.grounded;
+            }
+            jumps
+        };
+        assert_eq!([1, 3, 6].map(again), [2; 3], "pressed just before landing");
+        assert_eq!([12, 25].map(again), [1; 2], "pressed long before landing");
+        let ledge = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 3, 6], "position": [0, 1.5, 0] }]));
+        let off = |late: usize, first: bool| {
+            let mut g = spawn(&ledge, [0.0, 3.0 + 1.656, -2.0]);
+            let go = Input { forward: 1.0, ..IDLE };
+            run(&ledge, &mut g, 0.0, IDLE, 0.2);
+            if first {
+                // (off the edge by jumping: there is no second one in the air)
+                run(&ledge, &mut g, 0.0, Input { jump: true, ..go }, tick);
+            }
+            while g.grounded {
+                run(&ledge, &mut g, 0.0, go, tick);
+            }
+            run(&ledge, &mut g, 0.0, go, (late - 1) as f64 * tick);
+            let from = g.feet[1];
+            run(&ledge, &mut g, 0.0, Input { jump: true, ..go }, tick);
+            let mut top = g.feet[1];
+            for _ in 0..40 {
+                run(&ledge, &mut g, 0.0, go, tick);
+                top = top.max(g.feet[1]);
+            }
+            top - from
+        };
+        assert!([1, 3, 5].iter().all(|l| off(*l, false) > 0.7), "just after the edge: {:?}", [1, 3, 5].map(|l| off(l, false)));
+        assert!(off(12, false) < 0.01, "long after it: {}", off(12, false));
+        assert!(off(40, true) < 0.01, "after a jump: {}", off(40, true));
     }
 
     /// Small steps of the camera add up below what f32 holds at six metres.
