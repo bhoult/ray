@@ -199,6 +199,9 @@ pub struct Room {
     alone: u32,
     /// milliseconds a pixel of the post pass, for a frame alone
     post: f32,
+    /// gathered frames of the count under way, and those of them over their beat
+    seen: u32,
+    late: u32,
 }
 
 /// Milliseconds a frame for gathering and post; and how far over is too far.
@@ -211,13 +214,19 @@ const WORTH: f32 = 1.7;
 const BEGIN: f32 = 2.2;
 /// So many frames alone once it was not: the frame rate finds their size.
 const ALONE: u32 = 120;
+/// Of so many gathered frames, so many that take longer than the time from
+/// one picture to the next are too many: each is a picture missed. (Frames
+/// alone: 1 to 3 in a hundred. The average says nothing of them: gathering a
+/// megapixel on six busy threads it was in time, and one in ten was not.)
+const COUNT: u32 = 60;
+const MISSED: u32 = 3;
 /// Fewer pixels than this are not worth gathering.
 const LEAST_PIXELS: f32 = 250_000.0;
 
 impl Room {
     pub fn new(threads: usize) -> Room {
         let whole = if threads >= 4 { (threads as f32 * 100_000.0).min(MOST_PIXELS) } else { 0.0 };
-        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600, trace: 0.0, pass: 0.0, worse: 0, alone: 0, post: 1.05e-5 / threads.max(1) as f32 }
+        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600, trace: 0.0, pass: 0.0, worse: 0, alone: 0, post: 1.05e-5 / threads.max(1) as f32, seen: 0, late: 0 }
     }
 
     /// The size to gather a view of `view` pixels at. None: not at all.
@@ -229,9 +238,22 @@ impl Room {
     /// A moving frame of `traced` pixels took `ms` to trace and `post` more,
     /// gathered into `pixels` (0: it was not). Gathering takes time a frame
     /// alone would have for more pixels of its own, and the frames get
-    /// smaller for it: where one alone would show as much, it is.
-    pub fn drawn(&mut self, traced: usize, ms: f32, pixels: usize, post: f32) {
+    /// smaller for it: where one alone would show as much, it is. `beat`: the
+    /// milliseconds from one picture to the next (None: no rate is held);
+    /// where too many frames take longer, half the pixels are gathered, or
+    /// none, until `frame` tries more again.
+    pub fn drawn(&mut self, traced: usize, ms: f32, pixels: usize, post: f32, beat: Option<f32>) {
         self.frame(pixels, post);
+        if pixels > 0 && let Some(beat) = beat {
+            self.seen += 1;
+            self.late += (ms + post > beat) as u32;
+            if self.late >= MISSED {
+                let fit = pixels as f32 * 0.5;
+                self.less(if fit >= LEAST_PIXELS { fit } else { 0.0 });
+            } else if self.seen >= COUNT {
+                (self.seen, self.late) = (0, 0);
+            }
+        }
         self.alone = self.alone.saturating_sub(1);
         if pixels == 0 || traced == 0 {
             (self.worse, self.trace) = (0, 0.0);
@@ -250,6 +272,15 @@ impl Room {
         }
     }
 
+    /// Fewer pixels are gathered; longer until more are tried, if they were
+    /// fewer already.
+    fn less(&mut self, pixels: f32) {
+        if self.pixels < self.whole {
+            self.wait = (self.wait * 2).min(20_000);
+        }
+        (self.pixels, self.timed, self.since, self.seen, self.late) = (pixels, 0, 0, 0, 0);
+    }
+
     /// A moving frame was drawn: `ms` it took to gather `pixels` and make the
     /// picture (`pixels` 0: it was not gathered). In time, nothing changes;
     /// over it for a while, as many fewer pixels as it is over, or none; and
@@ -264,10 +295,7 @@ impl Room {
             self.cost = if self.timed == 1 { cost } else { self.cost + (cost.min(self.cost * 3.0) - self.cost) * 0.1 };
             if self.timed >= 20 && self.cost * pixels as f32 > SPEND * OVER * 1.0e6 {
                 let fit = (SPEND * 1.0e6 / self.cost).min(pixels as f32 * 0.7);
-                if self.pixels < self.whole {
-                    self.wait = (self.wait * 2).min(20_000);
-                }
-                (self.pixels, self.timed, self.since) = (if fit >= LEAST_PIXELS { fit } else { 0.0 }, 0, 0);
+                self.less(if fit >= LEAST_PIXELS { fit } else { 0.0 });
                 return;
             }
         }
@@ -970,7 +998,7 @@ mod tests {
             let view = (3134, 1918);
             (0..ALONE).filter(|_| {
                 let n = room.of(view).map_or(0, |(w, h)| w * h);
-                room.drawn(traced, ms, n, n as f32 * 3.0e-6);
+                room.drawn(traced, ms, n, n as f32 * 3.0e-6, None);
                 n > 0
             }).count() as u32
         };
@@ -978,6 +1006,25 @@ mod tests {
         assert_eq!(gathered(60_000, 8.0), ALONE);
         // (one of 931 x 570 in 3 ms: it would have 1.5 megapixels)
         assert_eq!(gathered(530_000, 3.0), 8);
+    }
+
+    /// Frames in time on average, with one in ten over its beat: fewer pixels
+    /// are gathered, and none where that does not help. One in sixty: as it was.
+    #[test]
+    fn gathering_misses_no_pictures() {
+        let view = (1214, 838);
+        let run = |every: usize, helps: bool| {
+            let mut room = Room::new(22);
+            for i in 1..=300 {
+                let n = room.of(view).map_or(0, |(w, h)| w * h);
+                let slow = i % every == 0 && (n > 600_000 || !helps);
+                room.drawn(127_000, if slow { 15.0 } else { 8.0 }, n, n as f32 * 3.5e-6, Some(16.7));
+            }
+            room.of(view).map_or(0, |(w, h)| w * h)
+        };
+        assert_eq!(run(60, false), view.0 * view.1);
+        assert!((450_000..=550_000).contains(&run(10, true)), "{}", run(10, true));
+        assert_eq!(run(6, false), 0);
     }
 
     /// A view that turns over a pattern as fine as its pixels: blocks of a

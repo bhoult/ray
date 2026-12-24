@@ -40,6 +40,9 @@ pub struct Job {
     /// a view in motion: the size its frames are gathered into a picture of
     /// (render/temporal.rs; None: each is shown as it is)
     pub gather: Option<(usize, usize)>,
+    /// milliseconds from one picture to the next, where a frame rate is held
+    /// (it does not make another job: `same`)
+    pub beat: Option<f32>,
     /// only the finished image is of use (a steady recording's frame, a
     /// screenshot rendered whole): the passes before it go to the window
     /// SHOW_EVERY apart at most
@@ -321,7 +324,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let frame = renderer.picture().unwrap();
         let traced = renderer.stats.traced;
         if job.live && traced && job.gather.is_some() {
-            room.drawn(job.w * job.h, renderer.stats.trace_ms, if renderer.of_many() { frame.w * frame.h } else { 0 }, renderer.stats.post_ms);
+            room.drawn(job.w * job.h, renderer.stats.trace_ms, if renderer.of_many() { frame.w * frame.h } else { 0 }, renderer.stats.post_ms, job.beat);
         }
         if log {
             let st = renderer.stats;
