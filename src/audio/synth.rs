@@ -48,8 +48,8 @@ pub struct Place {
 }
 
 /// What a wall between lets through: under how many Hz, and how much of that.
-const WALL_HZ: f32 = 450.0;
-const WALL_GAIN: f32 = 0.45;
+const WALL_HZ: f32 = 700.0;
+const WALL_GAIN: f32 = 0.6;
 
 /// The share a sample of a smoothing filter for a sound `wall` behind a wall
 /// (1: it lets all of it through), and the loudness left.

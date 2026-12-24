@@ -797,6 +797,8 @@ pub struct Rubbing {
 /// A body `size` metres across goes through the water's surface at `v` m/s.
 #[derive(Clone, Copy, Debug)]
 pub struct Splash {
+    /// whose it is (its place among the document's objects)
+    pub a: usize,
     pub at: Vec3,
     pub v: f32,
     pub size: f32,
@@ -974,7 +976,7 @@ impl World {
                 let dry = b.wet <= 0.0;
                 if let Some(amp) = b.float(&w, h, self.time) {
                     if let Some(heard) = &mut self.heard {
-                        let x = Splash { at: Vec3::new(b.x.x, level, b.x.z), v: b.v.length(), size: b.radius * 2.0, enters: dry, t: heard.t };
+                        let x = Splash { a: b.top, at: Vec3::new(b.x.x, level, b.x.z), v: b.v.length(), size: b.radius * 2.0, enters: dry, t: heard.t };
                         hear(&mut heard.splashes, x, |s| s.v * s.size);
                     }
                     made.push(Ripple { x: b.x.x, z: b.x.z, t0: self.time, amp });

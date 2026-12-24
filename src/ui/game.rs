@@ -937,9 +937,11 @@ impl Game {
             let gap = probe.dist(&[[c[0], c[1] - r, c[2]]], 4.0 * r)[0];
             // (not down past an edge beside it, which it would overlap then)
             if gap > 2e-3 * r && gap < 0.5 * r && probe.dist(&[[c[0], c[1] - gap, c[2]]], 4.0 * r)[0] > 0.98 * r {
-                self.feet[1] -= gap - 1e-3 * r;
-                // (more than any slope it walks down: a step)
-                if gap > 1.3 * moved + 0.05 * r {
+                // (more than any slope it walks down: a step, the last of
+                // which it goes down as it did the rest)
+                let step = gap > 1.3 * moved + 0.05 * r;
+                self.feet[1] -= if step && down { 1.3 * moved } else { gap - 1e-3 * r };
+                if step && !down {
                     let head = probe.dist(&[centres(self.feet, h)[2]], 4.0 * r)[0];
                     self.stepped(-gap, (1.0 - EYE) * h - 0.02 * h + (head - r).max(0.0));
                 }
@@ -1746,7 +1748,9 @@ mod tests {
             assert!((g.feet[1] - 2.04).abs() < 0.02 && g.eye()[1] - g.feet[1] > 0.9 * EYE * 1.8, "should be at the top: {:?}", g.feet);
             assert!(slowest > 0.8 * speed && air == 0, "slowest {slowest}, {air} in the air");
             assert!(jerk < if run_ { 2.5 } else { 1.4 } * (60.0f64 / hz).max(1.0), "the eye jerks by {jerk} m/s");
-            assert!(rise.iter().all(|v| *v > -0.05), "the eye goes down on the way up");
+            // (over the top it comes to its place from a little above)
+            let least = rise.iter().copied().fold(f64::INFINITY, f64::min);
+            assert!(least > -0.2, "the eye goes down at {least:.2} m/s on the way up");
         }
     }
 
@@ -1791,6 +1795,15 @@ mod tests {
         eprintln!("  {air} of {} frames in the air, the eye's speed changes by {jerk:.2} m/s in a frame at most", on.len());
         assert!(g.feet[1] < 0.02 && slowest > 0.8 * WALK && up < 0.35, "slowest {slowest}, up {up}, at {:?}", g.feet);
         assert!(air == 0 && jerk < 1.4, "{air} in the air, jerk {jerk}");
+        // (off a ledge as high as it steps, too)
+        let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 0.5, 6], "position": [0, 0.25, 0] }]));
+        let mut g = spawn(&sc, [0.0, 0.5 + 1.656, -2.0]);
+        run(&sc, &mut g, 0.0, IDLE, 0.3);
+        let w = frames(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 90, 60.0);
+        let rise: Vec<f64> = w.windows(2).map(|p| (p[1].1 - p[0].1) * 60.0).collect();
+        let jerk = rise.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f64::max);
+        eprintln!("  down a 50 cm ledge: the eye's speed changes by {jerk:.2} m/s in a frame at most");
+        assert!(g.feet[1] < 0.02 && w.iter().all(|f| f.3) && jerk < 2.0, "at {:?}, jerk {jerk}", g.feet);
         // (off something higher than a step it falls)
         let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 1.0, 6], "position": [0, 0.5, 0] }]));
         let mut g = spawn(&sc, [0.0, 1.0 + 1.656, -2.0]);

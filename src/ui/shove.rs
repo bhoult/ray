@@ -684,10 +684,11 @@ mod tests {
         assert!(p.at(1).z < -1.6, "the pile should have moved: {:?}", p.at(1));
         assert!(p.world.bodies.is_empty(), "{} still moving", p.world.bodies.len());
         for k in 1..=5 {
-            let at = p.at(k);
-            // (each on the floor or on another)
-            let held = at.y < 0.25 || (1..=5).any(|j| j != k && (at.y - p.at(j).y - 0.4).abs() < 0.05 && (at.x - p.at(j).x).hypot(at.z - p.at(j).z) < 0.8) || leans(&p.doc, k);
-            assert!(held, "crate {k} hangs at {at:?}");
+            // (each on the floor or on another, whichever side it lies on)
+            let b = box_of(&p.scene, k);
+            let on = |o: Aabb| (b.min.y - o.max.y).abs() < 0.05 && b.min.x < o.max.x && o.min.x < b.max.x && b.min.z < o.max.z && o.min.z < b.max.z;
+            let held = b.min.y < 0.05 || (1..=5).any(|j| j != k && on(box_of(&p.scene, j))) || leans(&p.doc, k);
+            assert!(held, "crate {k} hangs: {b:?}");
         }
     }
 

@@ -218,7 +218,8 @@ impl Score {
                 break;
             }
             self.wet_lately += 1.0;
-            place.wall = wall(s.at, &[]);
+            // (what splashes does not hide its own splash)
+            place.wall = wall(s.at, &[s.a]);
             // (what is in the water already only stirs it)
             let k = if s.enters { 1.0 } else { 0.3 };
             out.push(Cmd::Play(Sound::Splash { size: s.size, speed: s.v }, Place { gain: place.gain * k, ..place }, s.t));
@@ -718,6 +719,12 @@ mod tests {
         // (past its edge, at x 3: hidden, half, not)
         let edge: Vec<f32> = [5.0, 5.25, 5.5, 6.2].iter().map(|x| wall(Vec3::new(*x, 0.5, -5.0), &[])).collect();
         assert!(edge[0] > 0.95 && edge[3] < 0.05 && edge.windows(2).all(|w| w[1] <= w[0]), "{edge:?}");
+        // (a stone does not hide its own splash, whatever is behind it)
+        let mut out = Vec::new();
+        let near = Heard { splashes: vec![super::super::physics::Splash { a: 2, at: Vec3::new(0.0, 0.1, -5.3), v: 4.0, size: 0.5, enters: true, t: 0.0 }], ..Default::default() };
+        let beside = Ears { at: Vec3::new(0.0, 0.4, -3.0), ..EARS };
+        Score::default().physics(&s, &near, 0.0, 0.016, &beside, &mut out);
+        assert!(out.len() == 1 && matches!(out[0], Cmd::Play(_, p, _) if p.wall == 0.0), "{out:?}");
         // and it is what the blow is played with
         let mut out = Vec::new();
         let far = Heard { blows: vec![Blow { a: 2, b: Other::Fixed(0), at: Vec3::new(0.0, 0.0, -5.0), v: 5.0, m: 20.0, t: 0.0 }], ..Default::default() };
@@ -751,7 +758,7 @@ mod tests {
     #[test]
     fn splashes_are_heard() {
         let s = scene();
-        let splash = |v, enters| Heard { splashes: vec![Splash { at: Vec3::ZERO, v, size: 0.5, enters, t: 0.0 }], ..Default::default() };
+        let splash = |v, enters| Heard { splashes: vec![Splash { a: 1, at: Vec3::ZERO, v, size: 0.5, enters, t: 0.0 }], ..Default::default() };
         let n = |h: Heard| {
             let mut out = Vec::new();
             Score::default().physics(&s, &h, 0.0, 0.016, &EARS, &mut out);
@@ -761,7 +768,7 @@ mod tests {
         // (a heap of things thrown in: only so many a second)
         let (mut score, mut out) = (Score::default(), Vec::new());
         for f in 0..60 {
-            let h = Heard { splashes: vec![Splash { at: Vec3::ZERO, v: 4.0, size: 0.5, enters: true, t: 0.0 }; 9], ..Default::default() };
+            let h = Heard { splashes: vec![Splash { a: 1, at: Vec3::ZERO, v: 4.0, size: 0.5, enters: true, t: 0.0 }; 9], ..Default::default() };
             score.physics(&s, &h, f as f64 / 60.0, 1.0 / 60.0, &EARS, &mut out);
         }
         assert!(out.len() <= SPLASHES_A_SECOND as usize + 2 * SPLASHES_A_FRAME, "{}", out.len());
