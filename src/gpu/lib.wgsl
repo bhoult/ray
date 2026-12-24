@@ -2511,16 +2511,6 @@ fn water_foam(p: vec3f, steep: f32, foot: f32) -> f32 {
     return max(max(edge, lines * 0.75), crest * clamp(n1 + lace, 0.0, 1.0));
 }
 
-/// One layer of the terrain's noise: its value (about 0) and gradient; gone,
-/// and not looked up, where a cycle (`f` a metre) is under two pixels.
-fn terrain_layer(f: f32, x: f32, z: f32, foot: f32, seed: u32) -> vec3f {
-    let k = clamp(1.5 - foot * f * 3.0, 0.0, 1.0);
-    if (k <= 0.0) {
-        return vec3f(0.0);
-    }
-    return (noised(x, z, seed) - vec3f(0.5, 0.0, 0.0)) * k;
-}
-
 /// fraktal256's terrain material: (albedo, detail normal). The strata and
 /// the finest colour noise fade as they shrink below a few pixels
 /// (shade.rs terrain_material).
@@ -2528,34 +2518,31 @@ fn terrain_material(k: u32, p: vec3f, rt: f32, n: vec3f, d: vec3f, cone: f32, al
     let b = ter_base(k);
     let seed = 0x27d4eb2fu;
     let foot = rt * cone / max(abs(dot(n, d)), 0.1);
-    let g1 = terrain_layer(0.7, p.x * 0.7, p.z * 0.7, foot, seed);
-    let n1 = g1.x + 0.5;
-    // hummocks some metres across: what is left to see of the ground at a
-    // distance
-    let tuft = terrain_layer(0.18, p.x * 0.17 + p.z * 0.06 + 11.3, p.z * 0.17 - p.x * 0.06 + 4.7, foot, seed);
+    let g1 = noised(p.x * 0.7, p.z * 0.7, seed);
+    let n1 = g1.x;
     var fade = max(1.0 - rt * 0.01, 0.0) * 0.35;
     var nx = n.x - g1.y * fade;
     var nz = n.z - g1.z * fade;
-    let n2 = terrain_layer(2.9, p.x * 2.9, p.z * 2.9, foot, seed).x + 0.5;
+    let n2 = (noised(p.x * 2.9, p.z * 2.9, seed).x - 0.5) * clamp(1.5 - foot * 2.9 * 3.0, 0.0, 1.0) + 0.5;
     let g3 = noised(p.x * 0.06, p.z * 0.06, seed);
     let macro_n = g3.x - 0.5;
     fade = max(1.0 - rt * 0.04, 0.0) * 0.08;
-    nx = nx - g3.y * fade - tuft.y * 0.16;
-    nz = nz - g3.z * fade - tuft.z * 0.16;
+    nx = nx - g3.y * fade;
+    nz = nz - g3.z * fade;
     let nn = normalize(vec3f(nx, n.y, nz));
     let strata = sin(p.y * 1.3 + n1 * 3.0) * clamp(1.5 - foot * sqrt(max(1.0 - n.y * n.y, 0.0)) * (10.0 * 1.3 / 6.2831853) * 3.0, 0.0, 1.0);
     var bright = (strata * 0.12 + 0.9) + n2 * 0.3;
-    bright = macro_n * 0.5 + bright + tuft.x * 0.35;
+    bright = macro_n * 0.5 + bright;
     let rock = v3(b + 16u) * bright;
     let warm = macro_n * 0.6;
     var col = vec3f(warm * rock.x + rock.x, rock.y, rock.z - warm * rock.z);
     let flat_w = smoothk(nn.y, 0.78, 8.0);
     let high = smoothk(n1 * 10.0 + p.y, S[b + 11u], 0.1);
-    let patch_w = smoothk(n1 * 0.3 + macro_n + tuft.x * 0.35, -0.15, 6.0);
+    let patch_w = smoothk(n1 * 0.3 + macro_n, -0.15, 6.0);
     let grass_w = flat_w * (1.0 - high) * patch_w;
     // drier here and there, and darker in clumps
-    let dry = clamp(macro_n * 1.5 + tuft.x * 1.2 + n1 * 0.6 - 0.1, 0.0, 1.0);
-    let grass = v3(b + 20u) * mix(vec3f(1.0), vec3f(1.08, 0.88, 0.62), dry) * ((n2 * 0.6 + 0.62) * (n1 * 0.3 + 0.87) * (tuft.x * 0.7 + 1.0));
+    let dry = clamp(macro_n * 1.5 + n1 * 0.6 - 0.1, 0.0, 1.0);
+    let grass = v3(b + 20u) * mix(vec3f(1.0), vec3f(1.08, 0.88, 0.62), dry) * ((n2 * 0.6 + 0.62) * (n1 * 0.3 + 0.87));
     col = mix(col, grass, grass_w);
     let snow_w = smoothk(n1 * 8.0 + p.y, S[b + 12u], 0.15) * smoothk(nn.y, 0.6, 5.0);
     col = mix(col, v3(b + 24u), snow_w);
