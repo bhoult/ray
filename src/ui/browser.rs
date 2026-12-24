@@ -324,7 +324,9 @@ impl App {
                             if r.clicked() {
                                 choose = Some(e.name.clone());
                             }
-                            if r.double_clicked() {
+                            // (a double click soon after a click on another card
+                            // is a triple one to egui)
+                            if r.double_clicked() || r.triple_clicked() {
                                 pick = Some(e.path.clone());
                             }
                             r.on_hover_ui(|ui| {
