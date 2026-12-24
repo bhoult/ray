@@ -187,6 +187,31 @@ Measured and ruled out, so that it need not be tried again:
 
 `gathered_quality` (`cargo test --release gathered_quality -- --ignored --nocapture`) measures the error against the still view and writes the pictures side by side.
 
+## 8. Patterns filtered, and work whose result was thrown away (done; no gain shown for the second)
+
+Patterns are filtered by the pixel's footprint (README, Materials), and two pieces of work are left out where nothing came of them: the whole sky (clouds, stars, Milky Way) for a ray that leaves through the water, which takes the water's own colour, and the finer noises of the foam and of the ground far off, where they fade to a weight of 0. Leaving those out changes no byte of the picture on the processor (eight views, two from under water).
+
+Measured on a machine whose GPU other programs held near 100%, so absolute times mean little: 1280 x 720, 12 frames a run, the programs in a random order each round, ratios taken within a round, and the first program run twice a round to show what is noise. The median, and in brackets the interval 95% of resampled medians fall in:
+
+| all of it, against the build before (42 to 45 rounds) | the same build again | with the filter and without the thrown-away work | 02bb052, before the new sky, clouds, foam and water |
+| --- | --- | --- | --- |
+| showcase | -2.6% [-5.5, +1.0] | -2.7% [-5.5, +2.5] | -7.5% [-11.3, -3.3] |
+| night | -2.7% [-9.2, +4.2] | -8.2% [-12.1, -3.4] | -11.6% [-16.7, -8.4] |
+| night-city | 0.0% [-5.2, +3.2] | -2.4% [-7.4, -0.1] | -5.9% [-8.7, +0.9] |
+| island | -2.6% [-10.7, +6.2] | -3.5% [-8.5, +4.8] | -3.3% [-7.0, -0.7] |
+| clouds | -4.4% [-13.0, -1.4] | -10.0% [-17.1, -7.3] | -15.4% [-21.0, -10.1] |
+
+The same build against itself is off by up to 4.4%. So this shows that the new build is not slower by more than about 5% anywhere, and probably quicker in night and clouds; not that it is level with 02bb052. Why those two would gain was not looked into. In night the filter may be it (its ground is noise, colour and bumps, and the filter works out no octaves a pixel cannot show); the thrown-away work alone gave night nothing, and clouds was not timed that way:
+
+| the thrown-away work alone (27 or 28 rounds) | the same build again | without it |
+| --- | --- | --- |
+| water | -1.4% [-12.1, +6.6] | +3.7% [-4.9, +9.3] |
+| water, from below | -8.4% [-18.7, +12.0] | -2.2% [-12.7, +5.4] |
+| island | -6.3% [-12.0, +2.6] | -6.9% [-11.9, -3.7] |
+| night | -2.9% [-9.3, +6.1] | +2.3% [-3.6, +5.6] |
+
+On the processor (the user time of whole runs of three frames at 640 x 360, seven pairs) all of it together costs from 4.8% less to 3.6% more: vehicles -4.8%, playground -3.2%, showcase 0.0%, island and landscape +0.9%, materials +1.2%, night-city +1.5%, physics +3.6%. The thrown-away work's part in that is within 1% either way. It is kept for being less work for the same picture, not for a measured gain. What the new sky, clouds, foam and water cost is still to be won back, and wants a GPU that nothing else is using to measure it by.
+
 ## The ray-tracing hardware and CUDA
 
 Neither is planned. What each would give, and the route that doesn't need CUDA:
