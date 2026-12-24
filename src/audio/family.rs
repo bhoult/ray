@@ -68,7 +68,7 @@ impl Family {
             (Family::Glass, &["glass", "crystal", "ruby", "emerald", "sapphire", "diamond", "goblet", "bottle", "ice", "pane", "amber"]),
             (Family::Ceramic, &["ceramic", "porcelain", "glaze", "clay", "terracotta", "tile", "china"]),
             (Family::Metal, &["metal", "iron", "steel", "chrome", "brass", "bronze", "gold", "silver", "copper", "alumin", "tin", "lead", "mirror", "kettle"]),
-            (Family::Wood, &["wood", "plank", "timber", "oak", "walnut", "pine", "crate", "domino", "board", "floorboard", "log", "bark", "trunk", "post", "wicker", "deck", "bamboo"]),
+            (Family::Wood, &["wood", "wooden", "plank", "timber", "oak", "walnut", "pine", "crate", "domino", "board", "floorboard", "log", "bark", "trunk", "post", "wicker", "deck", "bamboo"]),
             (Family::Plastic, &["plastic", "vinyl", "nylon", "paint", "candy"]),
             (Family::Soft, &["grass", "sand", "soil", "earth", "mud", "forest floor", "moss", "snow", "leaf", "leave", "leaves", "needle", "canvas", "cloth", "linen", "wool", "rope", "lichen", "wax", "rug", "carpet"]),
             (Family::Stone, &["stone", "marble", "granite", "rock", "concrete", "brick", "cobble", "asphalt", "pavement", "slate", "plaster", "basin", "lava", "bone"]),
@@ -120,6 +120,7 @@ mod tests {
             ("red plastic", Family::Plastic),
             ("glazed ceramic", Family::Ceramic),
             ("rocks", Family::Stone),
+            ("wooden table", Family::Wood),
         ] {
             assert_eq!(Family::by_name(name), Some(f), "{name}");
         }

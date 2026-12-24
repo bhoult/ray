@@ -17,6 +17,13 @@ pub const VOICES: usize = 48;
 const PARTIALS: usize = 7;
 /// Samples between two updates of what changes slowly.
 const BLOCK: usize = 32;
+/// The rate the numbers here were chosen at: what goes by the sample or by
+/// the block is worked out from it for the device's own (`per_sample`,
+/// `Voice::place`, `Synth::grain`), so a sound is the same at any.
+const TUNED: f32 = 48_000.0;
+/// Quieter than this is nothing (sums that small only slow the processor
+/// down: denormals).
+const NOTHING: f32 = 1e-12;
 /// A voice quieter than this has ended.
 const SILENCE: f32 = 2e-5;
 /// A voice whose place is taken fades out over this long (seconds), beside
@@ -170,6 +177,17 @@ impl Partial {
     }
 }
 
+/// A smoothing filter's share a sample, given what it is at `TUNED`.
+fn per_sample(share: f32, rate: f32) -> f32 {
+    1.0 - (1.0 - share).powf(TUNED / rate)
+}
+
+/// `v`, or nothing where it is next to that.
+#[inline(always)]
+fn audible(v: f32) -> f32 {
+    if v.abs() < NOTHING { 0.0 } else { v }
+}
+
 /// What a level is multiplied by a sample to fall 60 dB in `t60` seconds.
 fn keep(t60: f32, rate: f32) -> f32 {
     (-6.9078 / (t60.max(1e-3) * rate)).exp()
@@ -233,6 +251,11 @@ impl Voice {
         let g = p.gain.clamp(0.0, 1.5) * std::f32::consts::SQRT_2;
         (self.left, self.right) = (g * a.cos(), g * a.sin());
         self.wait = (delay.clamp(0.0, 2.0) * rate) as u32;
+        // (its glides are by the block, and a block is shorter the higher the
+        // rate: at 192 kHz the gravity gun's thump had fallen to a tenth of
+        // its pitch in a tenth of a second, too low to be heard)
+        self.chirp = self.chirp.powf(TUNED / rate);
+        self.sweep = self.sweep.powf(TUNED / rate);
         self.on = true;
         self
     }
@@ -257,7 +280,13 @@ struct Ease(f32);
 
 impl Ease {
     fn to(&mut self, target: f32, k: f32) -> f32 {
-        self.0 += (target - self.0) * k;
+        let was = self.0;
+        self.0 += (target - was) * k;
+        // (there, not for ever a little short of it: near 1 the last of the
+        // way is too small a step to change it)
+        if self.0 == was || (target - self.0).abs() < 1e-7 {
+            self.0 = target;
+        }
         self.0
     }
 }
@@ -277,26 +306,27 @@ struct Room {
     lines: [Vec<f32>; 4],
     at: [usize; 4],
     dull: [f32; 4],
+    /// how much of the way to a wave its walls let through a sample
+    soft: f32,
 }
 
 impl Room {
     fn new(rate: f32) -> Room {
-        Room { lines: [0.0297, 0.0371, 0.0411, 0.0533].map(|s| vec![0.0; (s * rate) as usize]), at: [0; 4], dull: [0.0; 4] }
+        Room { lines: [0.0297, 0.0371, 0.0411, 0.0533].map(|s| vec![0.0; (s * rate) as usize]), at: [0; 4], dull: [0.0; 4], soft: per_sample(0.45, rate) }
     }
 
     #[inline(always)]
     fn run(&mut self, l: f32, r: f32, feed: f32) -> (f32, f32) {
         for i in 0..4 {
             let out = self.lines[i][self.at[i]];
-            self.dull[i] += (out - self.dull[i]) * 0.45;
+            self.dull[i] = audible(self.dull[i] + (out - self.dull[i]) * self.soft);
         }
         let x = self.dull;
         let half = (x[0] + x[1] + x[2] + x[3]) * 0.5;
         let input = [l, r, r, l];
         for i in 0..4 {
             let v = input[i] + (x[i] - half) * feed;
-            // (a level this low only slows the sums down: denormals)
-            self.lines[i][self.at[i]] = if v.abs() < 1e-12 { 0.0 } else { v };
+            self.lines[i][self.at[i]] = audible(v);
             self.at[i] += 1;
             if self.at[i] == self.lines[i].len() {
                 self.at[i] = 0;
@@ -312,6 +342,10 @@ const UNTOLD: f64 = 0.5;
 
 pub struct Synth {
     rate: f32,
+    /// how loud the noise is made: white noise is spread over half the rate,
+    /// so what a filter lets through of it is fainter the higher that is
+    /// (3 dB for twice the rate, against the tones)
+    grain: f32,
     voices: [Voice; VOICES],
     /// voices whose place was taken, fading
     leaving: [Voice; GIVING_WAY],
@@ -355,6 +389,7 @@ impl Synth {
         let cricket = |hz, every, pan: f32| Cricket { hz, phase: 0.0, t: 0.0, every, left: 1.0 - pan, right: pan };
         Synth {
             rate,
+            grain: (rate / TUNED).sqrt(),
             voices: [QUIET; VOICES],
             leaving: [QUIET; GIVING_WAY],
             rng: Rng(0x9E37_79B9),
@@ -572,7 +607,8 @@ impl Synth {
         let rocket = self.rocket.to(ok(w.rocket), quick);
         let charge = self.charge.to(ok(w.charge), quick);
         let wet = self.room_wet.to(ok(w.room), slow);
-        let open = self.open.to(if w.under { 0.045 } else { 1.0 }, ease(0.08));
+        let open = self.open.to(if w.under { per_sample(0.045, rate) } else { 1.0 }, ease(0.08));
+        let grain = self.grain;
         let mut mix = [[0.0f32; 2]; BLOCK];
         let mix = &mut mix[..n];
 
@@ -593,7 +629,7 @@ impl Synth {
                     if v.rise >= 1.0 {
                         v.noise *= v.noise_keep;
                     }
-                    x += v.filter.run(self.rng.white()).1 * v.noise * v.rise * 1.6;
+                    x += v.filter.run(self.rng.white() * grain).1 * v.noise * v.rise * 1.6;
                 }
                 x *= v.fade;
                 v.fade = (v.fade - v.fade_by).max(0.0);
@@ -632,7 +668,7 @@ impl Synth {
             let (low, whistle) = (wind * (0.40 + 1.28 * g[0]), wind * wind * 0.40 * g[1] * g[0]);
             for m in mix.iter_mut() {
                 for side in 0..2 {
-                    let x = self.rng.white();
+                    let x = self.rng.white() * grain;
                     m[side] += self.wind_filter[side].run(x).0 * low + self.wind_filter[2 + side].run(x).1 * whistle;
                 }
             }
@@ -656,7 +692,7 @@ impl Synth {
             }
             for m in mix.iter_mut() {
                 for side in 0..2 {
-                    let x = self.rng.white();
+                    let x = self.rng.white() * grain;
                     m[side] += self.sea_filter[side].run(x).0 * sea * 1.05 * body[side] + self.sea_filter[2 + side].run(x).1 * sea * 0.22 * hiss[side];
                 }
             }
@@ -693,7 +729,7 @@ impl Synth {
             // the draught, and the wood's cracks: now and then, in flurries
             self.fire_filter[i].tune(210.0 + 160.0 * self.gust[1], 0.5, rate);
             for m in mix.iter_mut() {
-                let x = self.fire_filter[i].run(self.rng.white()).0 * 0.5;
+                let x = self.fire_filter[i].run(self.rng.white() * grain).0 * 0.5;
                 m[0] += x * l;
                 m[1] += x * r;
             }
@@ -707,7 +743,7 @@ impl Synth {
             self.rocket_filter[0].tune(90.0 + 380.0 * rocket, 0.8, rate);
             self.rocket_filter[1].tune(500.0 + 1500.0 * rocket, 0.6, rate);
             for m in mix.iter_mut() {
-                let x = self.rng.white();
+                let x = self.rng.white() * grain;
                 let y = self.rocket_filter[0].run(x).0 * 0.75 * rocket.sqrt() + self.rocket_filter[1].run(x).1 * 0.18 * rocket;
                 m[0] += y;
                 m[1] += y;
@@ -744,7 +780,7 @@ impl Synth {
             rf.tune((160.0 * size.powf(-0.4)).clamp(60.0, 700.0) * (0.7 + 0.6 * roll), 0.9, rate);
             let pan = if r.pan.is_finite() { r.pan.clamp(-1.0, 1.0) } else { 0.0 };
             for m in mix.iter_mut() {
-                let x = self.rng.white();
+                let x = self.rng.white() * grain;
                 let y = sf.run(x).1 * slide * 0.28 + rf.run(x).0 * roll * 0.5;
                 m[0] += y * (1.0 - 0.6 * pan);
                 m[1] += y * (1.0 + 0.6 * pan);
@@ -756,8 +792,8 @@ impl Synth {
             let mut x = *m;
             if open < 0.995 {
                 for side in 0..2 {
-                    self.ear[side] += (x[side] - self.ear[side]) * open;
-                    self.ear[2 + side] += (self.ear[side] - self.ear[2 + side]) * open;
+                    self.ear[side] = audible(self.ear[side] + (x[side] - self.ear[side]) * open);
+                    self.ear[2 + side] = audible(self.ear[2 + side] + (self.ear[side] - self.ear[2 + side]) * open);
                 }
                 x = [self.ear[2], self.ear[3]];
             }
@@ -765,7 +801,7 @@ impl Synth {
             let volume = volume0 + (volume1 - volume0) * (i + 1) as f32 / n as f32;
             x = [(x[0] + l) * volume, (x[1] + r) * volume];
             let peak = x[0].abs().max(x[1].abs());
-            self.limit = if peak > self.limit { peak } else { self.limit + (peak - self.limit) * (6.0 / rate) };
+            self.limit = audible(if peak > self.limit { peak } else { self.limit + (peak - self.limit) * (6.0 / rate) });
             let gain = if self.limit > 0.8 { 0.8 / self.limit } else { 1.0 };
             for side in 0..2 {
                 let y = x[side] * gain;
@@ -925,6 +961,102 @@ mod tests {
             brightness(&run(&mut s, 3.0))
         };
         assert!(sea(true) < 0.6 * sea(false), "{} {}", sea(true), sea(false));
+    }
+
+    /// `x` (left and right in turn, `rate` samples a second) in windows of 50
+    /// ms: how loud each is, and how bright (its mean frequency, about, Hz),
+    /// of what is under 5 kHz alone (every rate here has that).
+    fn heard_as(x: &[f32], rate: u32) -> Vec<(f32, f32)> {
+        let (mut lows, mut out) = ([Filter::default(); 2], Vec::new());
+        for f in &mut lows {
+            f.tune(5000.0, 0.7, rate as f32);
+        }
+        for w in x.chunks_exact(rate as usize / 20 * 2) {
+            let l: Vec<f32> = w.iter().step_by(2).map(|v| lows.iter_mut().fold(*v, |v, f| f.run(v).0)).collect();
+            let d: Vec<f32> = l.windows(2).map(|w| w[1] - w[0]).collect();
+            out.push((rms(&l), rms(&d) / rms(&l).max(1e-9) * rate as f32 / TAU));
+        }
+        out
+    }
+
+    /// A sound is the same on a device of any rate, as loud and as high all
+    /// along: at 192 kHz the gravity gun's thump fell out of hearing in a
+    /// tenth of a second, and wind, splashes and steps were 6 dB fainter
+    /// against what rings.
+    #[test]
+    fn the_same_at_any_rate() {
+        let play = |rate: u32, beds: Beds, sound: Option<Sound>, secs: f32| {
+            let mut s = Synth::new(rate);
+            let mut x = vec![0.0; ((1.0 + secs) * 20.0).round() as usize * (rate as usize / 20) * 2];
+            for (k, part) in x.chunks_mut(rate as usize / 20 * 2).enumerate() {
+                // (told again and again, as the window does)
+                s.command(Cmd::Beds(Beds { volume: 0.5, ambience: 1.0, ..beds }));
+                if let Some(snd) = sound.filter(|_| k == 20) {
+                    s.command(Cmd::Play(snd, NEAR, 0.0));
+                }
+                s.render(part);
+            }
+            heard_as(&x, rate).split_off(20)
+        };
+        let still = Beds::default();
+        // (what a sound is, over how long, and how far any 50 ms of it may be
+        // off in dB, 0: only the whole; noise is never twice the same)
+        let sounds = [
+            ("shot", still, Some(Sound::Shot { charge: 1.0 }), 0.25, 1.6),
+            ("whoosh", still, Some(Sound::Whoosh { force: 1.0 }), 0.2, 5.0),
+            ("stroke", still, Some(Sound::Stroke { force: 1.0 }), 0.4, 5.0),
+            ("rocket", Beds { rocket: 1.0, ..still }, None, 3.0, 0.0),
+            ("under water", Beds { sea: 1.0, under: true, ..still }, None, 6.0, 0.0),
+            ("sea", Beds { sea: 1.0, ..still }, None, 6.0, 0.0),
+            ("slide", Beds { rubs: [Rub { family: Some(Family::Wood), slide: 1.0, roll: 0.5, size: 0.5, pan: 0.0 }; RUBS], ..still }, None, 2.0, 0.0),
+        ];
+        for (name, beds, sound, secs, each) in sounds {
+            let want = play(TUNED as u32, beds, sound, secs);
+            for rate in [16_000, 44_100, 96_000, 192_000] {
+                let got = play(rate, beds, sound, secs);
+                let db = |a: f32, b: f32| 20.0 * (a / b.max(1e-9)).max(1e-9).log10();
+                let all = |v: &[(f32, f32)]| ((v.iter().map(|w| w.0 * w.0).sum::<f32>() / v.len() as f32).sqrt(), v.iter().map(|w| w.0 * w.1).sum::<f32>() / v.iter().map(|w| w.0).sum::<f32>());
+                let ((l0, p0), (l1, p1)) = (all(&want), all(&got));
+                // (at 16 kHz the spray and the hiss above 6 kHz are cut off)
+                let least = if rate < 40_000 { 1.6 } else { 1.2 };
+                assert!(db(l1, l0).abs() < least, "{name} at {rate} Hz: {:.1} dB off", db(l1, l0));
+                assert!((p1 / p0 - 1.0).abs() < 0.15, "{name} at {rate} Hz: at {p1:.0} Hz, not {p0:.0}");
+                if each > 0.0 {
+                    for (k, (a, b)) in want.iter().zip(&got).enumerate() {
+                        assert!(db(b.0, a.0).abs() < each, "{name} at {rate} Hz: {:.1} dB off after {} ms", db(b.0, a.0), k * 50);
+                    }
+                }
+            }
+        }
+        // (the shot's thump by its pitch, a tenth of a second in: noiseless)
+        let pitch = |rate: u32| {
+            let mut v = QUIET;
+            v.mode(210.0, 0.5, 0.5, rate as f32);
+            v.chirp = 0.996;
+            let mut s = Synth::new(rate);
+            s.add(v.place(NEAR, rate as f32, 0.0));
+            s.render(&mut vec![0.0; rate as usize / 10 * 2]);
+            s.voices[0].partials[0].hz
+        };
+        for rate in [16_000, 44_100, 96_000, 192_000] {
+            assert!((pitch(rate) / pitch(48_000) - 1.0).abs() < 0.02, "at {rate} Hz the thump is at {} Hz, not {}", pitch(rate), pitch(48_000));
+        }
+    }
+
+    /// Once a room has gone quiet nothing is left in it but nothing: sums
+    /// too small to be heard were worked out for good, ten times as slowly.
+    #[test]
+    fn a_quiet_room_is_empty() {
+        let mut s = loud();
+        s.command(Cmd::Beds(Beds { volume: 1.0, ambience: 1.0, room: 1.0, under: true, ..Default::default() }));
+        run(&mut s, 0.5);
+        s.command(Cmd::Play(Sound::Shot { charge: 1.0 }, NEAR, 0.0));
+        s.command(Cmd::Play(Sound::Splash { size: 1.0, speed: 9.0 }, NEAR, 0.0));
+        run(&mut s, 30.0);
+        let small = |v: f32| v != 0.0 && v.abs() < 1e-20;
+        assert!(!s.room.dull.iter().chain(&s.ear).chain([&s.limit]).chain(s.room.lines.iter().flatten()).any(|v| small(*v)), "{:?} {:?} {}", s.room.dull, s.ear, s.limit);
+        assert!(s.room.dull.iter().chain(&s.ear).all(|v| *v == 0.0), "{:?} {:?}", s.room.dull, s.ear);
+        assert_eq!((s.volume.0, s.ambience.0, s.room_wet.0), (1.0, 1.0, 1.0));
     }
 
     /// A gun charged sounds the same an hour into the program as at its

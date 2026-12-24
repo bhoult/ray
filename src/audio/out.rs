@@ -21,6 +21,9 @@ const SELDOM: Duration = Duration::from_secs(60);
 /// Switched off, the sound fades this long before the device is let go.
 const FADE: Duration = Duration::from_millis(200);
 const RING: usize = 512;
+/// The samples a second asked for (the synthesizer sounds the same at any,
+/// and costs as much more as there are more of them).
+const RATE: u32 = 48_000;
 
 /// Commands from the window's thread to the sound callback: one writes, one
 /// reads.
@@ -159,14 +162,8 @@ fn keep_playing(told: &Receiver<bool>, ring: &Arc<Ring>) {
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if !on {
-            stream = None;
-        } else if stream.as_ref().is_some_and(|(_, lost)| lost.load(Ordering::Relaxed)) {
-            // (letting go of a stream waits for its thread, which may hang in
-            // a driver whose device is gone: on a thread nobody waits for)
-            let gone = stream.take();
-            let _ = std::thread::Builder::new().name("sound-gone".into()).spawn(move || drop(gone));
-            std::thread::sleep(FADE);
+        if !on || stream.as_ref().is_some_and(|(_, lost)| lost.load(Ordering::Relaxed)) {
+            let_go(stream.take());
         }
         if on && stream.is_none() {
             let Some(reader) = Reader::take(ring, &taken) else { continue };
@@ -187,19 +184,42 @@ fn keep_playing(told: &Receiver<bool>, ring: &Arc<Ring>) {
     }
 }
 
-/// The device's own choice of rate, channels and samples, or where those are
-/// samples of a kind not written here, the likest that are.
+/// Lets a stream go. That waits for its thread, which may hang in a driver
+/// whose device is gone (`lost`): then on a thread nobody waits for, whether
+/// sound is still wanted or was switched off before the loss was noticed
+/// (this thread hung with it, and there was no sound again until the next
+/// start).
+fn let_go<S: Send + 'static>(stream: Option<(S, Arc<AtomicBool>)>) {
+    let Some((stream, lost)) = stream else { return };
+    if lost.load(Ordering::Relaxed) {
+        let _ = std::thread::Builder::new().name("sound-gone".into()).spawn(move || drop(stream));
+        std::thread::sleep(FADE);
+    }
+}
+
+/// The device's own choice of rate, channels and samples, at `RATE` where it
+/// takes that (cpal's choice on ALSA is 44.1 kHz, else the highest there is,
+/// 192 kHz and four times the work, whatever the rest of the desktop plays
+/// at); or where those are samples of a kind not written here, the likest
+/// that are.
 fn config_of(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig, String> {
-    use cpal::SampleFormat::{F32, I16, I32, U8, U16};
     let own = device.default_output_config().map_err(|e| e.to_string())?;
+    let all = device.supported_output_configs().map(Iterator::collect::<Vec<_>>);
+    likest(own, all.map_err(|e| e.to_string()))
+}
+
+fn likest(own: cpal::SupportedStreamConfig, all: Result<Vec<cpal::SupportedStreamConfigRange>, String>) -> Result<cpal::SupportedStreamConfig, String> {
+    use cpal::SampleFormat::{F32, I16, I32, U8, U16};
     let known = [F32, I32, I16, U16, U8];
     if known.contains(&own.sample_format()) {
-        return Ok(own);
+        let same = |c: &cpal::SupportedStreamConfigRange| c.channels() == own.channels() && c.sample_format() == own.sample_format();
+        let at_rate = all.ok().and_then(|all| all.into_iter().filter(same).find_map(|c| c.try_with_sample_rate(RATE)));
+        return Ok(at_rate.unwrap_or(own));
     }
-    let all: Vec<_> = device.supported_output_configs().map_err(|e| e.to_string())?.filter(|c| known.contains(&c.sample_format())).collect();
+    let all: Vec<_> = all?.into_iter().filter(|c| known.contains(&c.sample_format())).collect();
     let nearest = all.into_iter().min_by_key(|c| (c.channels().abs_diff(own.channels()), known.iter().position(|k| *k == c.sample_format())));
     let c = nearest.ok_or_else(|| format!("the device wants {} samples", own.sample_format()))?;
-    let rate = own.sample_rate().clamp(c.min_sample_rate(), c.max_sample_rate());
+    let rate = RATE.clamp(c.min_sample_rate(), c.max_sample_rate());
     Ok(c.with_sample_rate(rate))
 }
 
@@ -300,6 +320,52 @@ mod tests {
             }
         }
         reader.join().unwrap();
+    }
+
+    /// The device is asked for 48 kHz where it takes that, else for what it
+    /// chose itself; and for samples of a kind that is written here.
+    #[test]
+    fn asks_for_the_usual_rate() {
+        use cpal::{SampleFormat, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
+        let range = |channels, min, max, f| SupportedStreamConfigRange::new(channels, min, max, SupportedBufferSize::Unknown, f);
+        let own = |rate, f| SupportedStreamConfig::new(2, rate, SupportedBufferSize::Unknown, f);
+        let of = |own, all: &[SupportedStreamConfigRange]| {
+            let c = likest(own, Ok(all.to_vec())).unwrap();
+            (c.sample_rate(), c.channels(), c.sample_format())
+        };
+        let wide = [range(6, 8000, 384_000, SampleFormat::F32), range(2, 8000, 384_000, SampleFormat::F32)];
+        assert_eq!(of(own(44_100, SampleFormat::F32), &wide), (48_000, 2, SampleFormat::F32));
+        let fine = [range(2, 96_000, 192_000, SampleFormat::I32)];
+        assert_eq!(of(own(192_000, SampleFormat::I32), &fine), (192_000, 2, SampleFormat::I32));
+        assert_eq!(of(own(44_100, SampleFormat::F32), &[range(2, 44_100, 44_100, SampleFormat::F32)]), (44_100, 2, SampleFormat::F32));
+        assert_eq!(of(own(44_100, SampleFormat::F64), &[range(2, 8000, 96_000, SampleFormat::I16), range(1, 8000, 96_000, SampleFormat::F32)]), (48_000, 2, SampleFormat::I16));
+        assert!(likest(own(44_100, SampleFormat::F32), Err("it does not say".into())).is_ok_and(|c| c.sample_rate() == 44_100));
+    }
+
+    /// A stream whose device is gone is let go without waiting for it, on
+    /// or off; one whose device is there is gone when that is done.
+    #[test]
+    fn a_lost_device_is_not_waited_for() {
+        struct Hangs(std::sync::mpsc::Receiver<()>, Arc<AtomicBool>);
+        impl Drop for Hangs {
+            fn drop(&mut self) {
+                let _ = self.0.recv_timeout(Duration::from_secs(20));
+                self.1.store(true, Ordering::Release);
+            }
+        }
+        let stream = |lost: bool| {
+            let (end, ended) = (channel(), Arc::new(AtomicBool::new(false)));
+            ((Hangs(end.1, ended.clone()), Arc::new(AtomicBool::new(lost))), end.0, ended)
+        };
+        let (gone, end, ended) = stream(true);
+        let t = std::time::Instant::now();
+        let_go(Some(gone));
+        assert!(t.elapsed() < Duration::from_secs(5) && !ended.load(Ordering::Acquire), "it was waited for");
+        end.send(()).unwrap();
+        let (there, end, ended) = stream(false);
+        end.send(()).unwrap();
+        let_go(Some(there));
+        assert!(ended.load(Ordering::Acquire));
     }
 
     /// There is one reading end at a time.
