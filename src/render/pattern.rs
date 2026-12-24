@@ -673,18 +673,42 @@ pub fn mat_apply_t(m: &Mat3, v: V8) -> V8 {
     )
 }
 
+/// How wide the slopes of `kind` are, at sharpness 1: half a line, or the edge
+/// of a cell. (None for those whose slopes are as wide as the pattern: they
+/// pale with it.)
+fn steep(kind: i32) -> Option<f32> {
+    match kind {
+        tex::CHECKER | tex::CRACKS => Some(0.02),
+        tex::GRID | tex::WINDOWS => Some(0.03),
+        tex::BRICKS | tex::HEXAGONS | tex::CELLS => Some(0.045),
+        _ => None,
+    }
+}
+
 /// The gradient of the pattern as a pixel sees it (`seen`), in pattern units
 /// (central differences), for bump: none where the pixel is too wide for it.
+/// A thin line's slopes stay those of its points and go as the pixel outgrows
+/// them, which is soon: it is flat then but for a sliver. (Leaning as a whole
+/// by the sliver's share, polished bricks caught the sun a row at a time,
+/// brighter than all their samples together.)
 #[inline]
 pub fn gradient(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot) -> V8 {
     let e = 0.01;
     // (what the pattern fades to has no slope, whatever it is)
     let mean = (F8::splat(0.5), F8::one());
-    let at = |dx: f32, dy: f32, dz: f32| seen(kind, q + Vec3::new(dx, dy, dz), n, warp, sharp, foot, mean).0;
+    let thin = steep(kind);
+    let at = |dx: f32, dy: f32, dz: f32| {
+        let q = q + Vec3::new(dx, dy, dz);
+        if thin.is_some() { eval(kind, q, n, warp, sharp).0 } else { seen(kind, q, n, warp, sharp, foot, mean).0 }
+    };
     let gx = at(e, 0.0, 0.0) - at(-e, 0.0, 0.0);
     let gy = at(0.0, e, 0.0) - at(0.0, -e, 0.0);
     let gz = at(0.0, 0.0, e) - at(0.0, 0.0, -e);
-    V8::new(gx, gy, gz) * (0.5 / e)
+    let g = V8::new(gx, gy, gz) * (0.5 / e);
+    let Some(c) = thin else { return g };
+    let w = foot.axes();
+    let flat = |g: F8, w: F8| g * (F8::splat(4.0 / 3.0) - w * sharp * (1.0 / (1.5 * c))).clamp(0.0, 1.0);
+    V8::new(flat(g.x, w.x), flat(g.y, w.y), flat(g.z, w.z))
 }
 
 /// The averages of pattern `kind` over a surface: of its blend and of its
@@ -825,6 +849,23 @@ mod tests {
         assert!((at(0.4, 0.4, 0.5) - 0.4).abs() < 1e-3 && (at(0.2, 0.9, 1.0) - 0.9).abs() < 1e-3);
         let near = Foot::new(F8::splat(0.01), n, -n);
         assert_eq!(finish(tex::GRID, F8::splat(0.2), F8::splat(0.9), F8::splat(0.5), F8::one(), &near).lane(0), F8::lerp(F8::splat(0.2), F8::splat(0.9), F8::splat(0.5)).lane(0));
+    }
+
+    /// The relief of thin lines is there while a pixel is narrower than they
+    /// are, and gone where it is several times as wide.
+    #[test]
+    fn thin_relief_goes_flat_far_off() {
+        let n = V8::splat(UP);
+        let steepest = |kind: i32, size: f32| {
+            let foot = Foot::new(F8::splat(size), n, -n);
+            // (along the floor: what leans out of it is dropped)
+            strewn(3000).map(|q| gradient(kind, q, n, F8::zero(), F8::one(), &foot)).map(|g| len2(g.x, g.z).hmax()).fold(0.0, f32::max)
+        };
+        for kind in [tex::CHECKER, tex::GRID, tex::CELLS, tex::CRACKS, tex::BRICKS, tex::HEXAGONS] {
+            let (points, near, far) = (steepest(kind, 0.0), steepest(kind, 0.004), steepest(kind, 0.25));
+            assert!(near > points * 0.6 && far == 0.0, "{}: slopes up to {points}, {near} seen near, {far} far", name(kind));
+        }
+        assert!(steepest(tex::NOISE, 0.05) > 0.1);
     }
 
     /// Up close a pattern is what it was, to the bit: its points.

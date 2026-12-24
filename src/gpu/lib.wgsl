@@ -2643,6 +2643,17 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
     }
 }
 
+/// How wide the slopes of thin lines are, at sharpness 1; 0 for the patterns
+/// whose slopes are as wide as they are (render/pattern.rs steep).
+fn steep(kind: u32) -> f32 {
+    switch kind {
+        case 1u, 9u: { return 0.02; }
+        case 2u, 19u: { return 0.03; }
+        case 8u, 12u, 13u: { return 0.045; }
+        default: { return 0.0; }
+    }
+}
+
 /// The pattern at `q` (xy) and, with `grad`, its gradient (zw.. in the
 /// returned array's slots 1..3): one call site for the whole pattern code.
 fn pattern_with_gradient(kind: u32, q: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean: vec2f, grad: bool) -> array<vec3f, 2> {
@@ -2651,14 +2662,27 @@ fn pattern_with_gradient(kind: u32, q: vec3f, n: vec3f, warp: f32, sharp: f32, f
     var vals: array<f32, 7>;
     var centre = vec2f(0.0, 1.0);
     let count = select(1, 7, grad);
+    // (a thin line's slopes stay those of its points, and go as the pixel
+    // outgrows them)
+    let thin = steep(kind);
     for (var k = 0; k < count; k++) {
-        let r = pattern(kind, q + offs[k], n, warp, sharp, ft, mean);
+        var f = ft;
+        if (k > 0 && thin > 0.0) {
+            f.s = 0.0;
+            f.long = 0.0;
+            f.round = 0.0;
+        }
+        let r = pattern(kind, q + offs[k], n, warp, sharp, f, mean);
         vals[k] = r.x;
         if (k == 0) {
             centre = r;
         }
     }
-    let g = vec3f(vals[1] - vals[2], vals[3] - vals[4], vals[5] - vals[6]) * (0.5 / e);
+    var g = vec3f(vals[1] - vals[2], vals[3] - vals[4], vals[5] - vals[6]) * (0.5 / e);
+    if (thin > 0.0) {
+        let wa = ft.s * sqrt(max(ft.g * ft.g + (vec3f(1.0) - ft.n * ft.n), vec3f(0.0)));
+        g *= clamp(vec3f(4.0 / 3.0) - wa * sharp * (1.0 / (1.5 * thin)), vec3f(0.0), vec3f(1.0));
+    }
     return array<vec3f, 2>(vec3f(centre, 0.0), select(vec3f(0.0), g, grad));
 }
 
