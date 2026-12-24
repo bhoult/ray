@@ -46,9 +46,10 @@ smoke = {"name": "funnel smoke", "type": "emitter", "position": r(top), "rotatio
          "rate": 1.2, "lifespan": 10, "grow": 7, "fade": 3, "speed": 1.4, "spread": 10, "physics": False, "max": 14,
          "emit": {"type": "cloud", "scale": 0.24, "density": 3, "color": [0.5, 0.5, 0.52], "turbulence": 1.2, "softness": 1.5, "gravity": False}}
 
-grass = {"color": [0.26, 0.42, 0.13], "color2": [0.17, 0.3, 0.09], "texture": "noise", "texture_scale": 0.15, "warp": 0.6, "roughness": 0.92, "space": "world"}
+# (the terrain's own material: grass over an olive ground that stands for its rock, and sand under the lake)
 objects = [
-    {"name": "hills", "type": "terrain", "noise": "perlin", "size": 600, "resolution": 512, "height": 14, "base": -2, "frequency": 0.008, "octaves": 5, "seed": 7, "locked": True, "material": grass},
+    {"name": "hills", "type": "terrain", "noise": "perlin", "size": 600, "resolution": 512, "height": 14, "base": -2, "frequency": 0.008, "octaves": 5, "seed": 7, "locked": True,
+     "grass": [0.075, 0.16, 0.03], "rock": [0.12, 0.145, 0.055], "sand": [0.3, 0.25, 0.17], "sand_line": -1.4, "snow_line": 300},
     {"name": "lake", "type": "water", "level": LEVEL, "waves": 0.5},
     boat, smoke,
     balloon("red balloon", [4, 16, -6], 1.0, 20, "red stripes"),
