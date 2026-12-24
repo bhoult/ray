@@ -27,20 +27,39 @@ const NOTHING: f32 = 1e-12;
 /// A voice quieter than this has ended.
 const SILENCE: f32 = 2e-5;
 /// A voice whose place is taken fades out over this long (seconds), beside
-/// the others, as many at once as this.
+/// the others, as many at once as there are: a heap of things thrown into
+/// the water takes the place of all of them in one frame (of sixteen, the
+/// rest were cut off in the middle of a swing).
 const GIVE_WAY: f32 = 0.005;
-const GIVING_WAY: usize = 16;
+const GIVING_WAY: usize = VOICES;
 /// Things sliding or rolling heard at once.
 pub const RUBS: usize = 4;
 /// Fires heard at once.
 pub const FIRES: usize = 3;
 
-/// Where a sound comes from, as heard: its loudness (1: near) and side
-/// (-1 left .. 1 right).
+/// Where a sound comes from, as heard: its loudness (1: near), its side (-1
+/// left .. 1 right), and how far something stands between it and the ears
+/// (0 nothing .. 1 a wall): that lets the low of it through, and less of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Place {
     pub gain: f32,
     pub pan: f32,
+    pub wall: f32,
+}
+
+/// What a wall between lets through: under how many Hz, and how much of that.
+const WALL_HZ: f32 = 450.0;
+const WALL_GAIN: f32 = 0.45;
+
+/// The share a sample of a smoothing filter for a sound `wall` behind a wall
+/// (1: it lets all of it through), and the loudness left.
+fn muffle(wall: f32, rate: f32) -> (f32, f32) {
+    let wall = if wall.is_finite() { wall.clamp(0.0, 1.0) } else { 0.0 };
+    if wall < 0.01 {
+        return (1.0, 1.0);
+    }
+    let hz = 14_000.0 * (WALL_HZ / 14_000.0).powf(wall);
+    (1.0 - (-TAU * hz / rate).exp(), 1.0 - (1.0 - WALL_GAIN) * wall)
 }
 
 /// Something that happens once.
@@ -71,6 +90,8 @@ pub struct Rub {
     pub roll: f32,
     pub size: f32,
     pub pan: f32,
+    /// as a Place's
+    pub wall: f32,
 }
 
 /// What goes on for as long as it does: levels, 0..1.
@@ -214,6 +235,11 @@ struct Voice {
     sweep: f32,
     left: f32,
     right: f32,
+    /// the modes begin as the blow does, over the noise's rise
+    pressed: bool,
+    /// behind a wall: a smoothing filter's share a sample (1: none), twice
+    soft: f32,
+    low: [f32; 2],
     /// giving way: what is left of it, 0..1, and what that loses a sample
     fade: f32,
     fade_by: f32,
@@ -235,6 +261,9 @@ const QUIET: Voice = Voice {
     sweep: 1.0,
     left: 0.0,
     right: 0.0,
+    pressed: false,
+    soft: 1.0,
+    low: [0.0; 2],
     fade: 1.0,
     fade_by: 0.0,
 };
@@ -248,7 +277,9 @@ impl Voice {
 
     fn place(mut self, p: Place, rate: f32, delay: f32) -> Voice {
         let a = (p.pan.clamp(-1.0, 1.0) * 0.85 + 1.0) * std::f32::consts::FRAC_PI_4;
-        let g = p.gain.clamp(0.0, 1.5) * std::f32::consts::SQRT_2;
+        let (soft, through) = muffle(p.wall, rate);
+        self.soft = soft;
+        let g = p.gain.clamp(0.0, 1.5) * through * std::f32::consts::SQRT_2;
         (self.left, self.right) = (g * a.cos(), g * a.sin());
         self.wait = (delay.clamp(0.0, 2.0) * rate) as u32;
         // (its glides are by the block, and a block is shorter the higher the
@@ -289,6 +320,33 @@ impl Ease {
         }
         self.0
     }
+}
+
+/// A fire going on: its loudness, side and the wall before it, which it goes
+/// to smoothly (taken as they came, a step at every frame of the window, and
+/// a jump where two fires changed places).
+#[derive(Clone, Copy, Default)]
+struct Bed {
+    gain: Ease,
+    pan: Ease,
+    wall: Ease,
+    filter: Filter,
+    low: [f32; 2],
+}
+
+/// Something sliding or rolling: the same, and what it is: that stays as it
+/// was while it fades (it became a pebble of stone, and every slide ended in
+/// a hiss).
+#[derive(Clone, Copy, Default)]
+struct Rubbed {
+    slide: Ease,
+    roll: Ease,
+    pan: Ease,
+    wall: Ease,
+    is: Rub,
+    hiss: Filter,
+    rumble: Filter,
+    low: [f32; 2],
 }
 
 struct Cricket {
@@ -336,6 +394,9 @@ impl Room {
     }
 }
 
+/// The loudest it gets.
+const CEILING: f32 = 0.8;
+
 /// What moves is taken to have stopped when nothing is heard of it for this
 /// long (seconds).
 const UNTOLD: f64 = 0.5;
@@ -363,9 +424,8 @@ pub struct Synth {
     charge: Ease,
     room_wet: Ease,
     open: Ease,
-    fires: [Ease; FIRES],
-    fire_filter: [Filter; FIRES],
-    rubs: [(Ease, Ease, Filter, Filter); RUBS],
+    fires: [Bed; FIRES],
+    rubs: [Rubbed; RUBS],
     wind_filter: [Filter; 4],
     sea_filter: [Filter; 4],
     rocket_filter: [Filter; 2],
@@ -378,7 +438,14 @@ pub struct Synth {
     room: Room,
     /// the ears' filter (under water)
     ear: [f32; 4],
-    limit: f32,
+    /// a block made and not yet let out: the limiter sees what is coming.
+    /// Its loudness at most, and what everything is turned down to
+    held: [[f32; 2]; BLOCK],
+    held_peak: f32,
+    down: f32,
+    /// a block let out, and how much of it is taken
+    out: [[f32; 2]; BLOCK],
+    taken: usize,
     /// seconds since it began
     t: f64,
 }
@@ -404,9 +471,8 @@ impl Synth {
             charge: Ease::default(),
             room_wet: Ease::default(),
             open: Ease(1.0),
-            fires: [Ease::default(); FIRES],
-            fire_filter: [Filter::default(); FIRES],
-            rubs: [(Ease::default(), Ease::default(), Filter::default(), Filter::default()); RUBS],
+            fires: [Bed::default(); FIRES],
+            rubs: [Rubbed::default(); RUBS],
             wind_filter: [Filter::default(); 4],
             sea_filter: [Filter::default(); 4],
             rocket_filter: [Filter::default(); 2],
@@ -416,7 +482,11 @@ impl Synth {
             crickets: [cricket(4150.0, 0.62, 0.2), cricket(4620.0, 0.81, 0.75), cricket(3780.0, 1.13, 0.5), cricket(5050.0, 1.47, 0.95)],
             room: Room::new(rate),
             ear: [0.0; 4],
-            limit: 0.0,
+            held: [[0.0; 2]; BLOCK],
+            held_peak: 0.0,
+            down: 1.0,
+            out: [[0.0; 2]; BLOCK],
+            taken: BLOCK,
             t: 0.0,
         }
     }
@@ -560,6 +630,7 @@ impl Synth {
         let top = 300.0 + (r.hard * r.hard) * 9000.0 * (0.25 + 0.75 * force.sqrt());
         let blow = 0.12 + 0.88 * force;
         let mut v = Voice::noise(r.noise * 0.55 * blow * force.sqrt(), (r.noise_pitch * size.powf(-0.3)).clamp(80.0, 7000.0), 0.7, 0.02 + 0.03 * size.min(2.0), 0.0006 + 0.003 * (1.0 - r.hard), rate);
+        v.pressed = true;
         let mut sum = 0.0;
         let mut amps = [0.0f32; PARTIALS];
         for (a, m) in amps.iter_mut().zip(r.modes) {
@@ -577,15 +648,21 @@ impl Synth {
     }
 
     /// The next samples, left and right in turn, between -1 and 1.
+    /// (However many are asked for at a time.)
     pub fn render(&mut self, out: &mut [f32]) {
-        for block in out.chunks_mut(BLOCK * 2) {
-            self.block(block);
+        for o in out.chunks_exact_mut(2) {
+            if self.taken == BLOCK {
+                self.block();
+                self.taken = 0;
+            }
+            o.copy_from_slice(&self.out[self.taken]);
+            self.taken += 1;
         }
     }
 
-    fn block(&mut self, out: &mut [f32]) {
+    fn block(&mut self) {
         let rate = self.rate;
-        let n = out.len() / 2;
+        let n = BLOCK;
         let dt = n as f32 / rate;
         self.t += dt as f64;
         let mut w = self.want;
@@ -610,7 +687,6 @@ impl Synth {
         let open = self.open.to(if w.under { per_sample(0.045, rate) } else { 1.0 }, ease(0.08));
         let grain = self.grain;
         let mut mix = [[0.0f32; 2]; BLOCK];
-        let mix = &mut mix[..n];
 
         for v in self.voices.iter_mut().chain(&mut self.leaving).filter(|v| v.on) {
             if v.wait as usize >= n {
@@ -624,12 +700,22 @@ impl Synth {
                     (p.c, p.s) = ((p.c * p.rc - p.s * p.rs) * p.keep, (p.c * p.rs + p.s * p.rc) * p.keep);
                     x += p.s;
                 }
+                if v.pressed {
+                    // (a blow presses for a moment before it is over: begun
+                    // at full swing, rubber and earth ticked)
+                    x *= v.rise * v.rise * (3.0 - 2.0 * v.rise);
+                }
+                v.rise = (v.rise + v.rise_by).min(1.0);
                 if v.noise > SILENCE {
-                    v.rise = (v.rise + v.rise_by).min(1.0);
                     if v.rise >= 1.0 {
                         v.noise *= v.noise_keep;
                     }
                     x += v.filter.run(self.rng.white() * grain).1 * v.noise * v.rise * 1.6;
+                }
+                if v.soft < 1.0 {
+                    v.low[0] += (x - v.low[0]) * v.soft;
+                    v.low[1] += (v.low[0] - v.low[1]) * v.soft;
+                    x = v.low[1];
                 }
                 x *= v.fade;
                 v.fade = (v.fade - v.fade_by).max(0.0);
@@ -718,25 +804,35 @@ impl Synth {
                 }
             }
         }
+        let side = |v: f32| if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
         for i in 0..FIRES {
             let f = w.fires[i];
-            let g = self.fires[i].to(ok(f.gain), ease(0.25)) * ambience;
+            let bed = &mut self.fires[i];
+            let faint = bed.gain.0 < 1e-4;
+            let g = bed.gain.to(ok(f.gain), ease(0.25)) * ambience;
+            if f.gain > 0.0 {
+                let k = if faint { 1.0 } else { quick };
+                (bed.pan.to(side(f.pan), k), bed.wall.to(ok(f.wall), k));
+            }
             if g < 1e-4 {
                 continue;
             }
-            let pan = if f.pan.is_finite() { f.pan.clamp(-1.0, 1.0) } else { 0.0 };
-            let (l, r) = (g * (1.0 - 0.6 * pan), g * (1.0 + 0.6 * pan));
+            let (pan, wall) = (bed.pan.0, bed.wall.0);
+            let (soft, through) = muffle(wall, rate);
+            let (l, r) = (g * through * (1.0 - 0.6 * pan), g * through * (1.0 + 0.6 * pan));
             // the draught, and the wood's cracks: now and then, in flurries
-            self.fire_filter[i].tune(210.0 + 160.0 * self.gust[1], 0.5, rate);
+            bed.filter.tune(210.0 + 160.0 * self.gust[1], 0.5, rate);
             for m in mix.iter_mut() {
-                let x = self.fire_filter[i].run(self.rng.white() * grain).0 * 0.5;
+                let mut x = bed.filter.run(self.rng.white() * grain).0 * 0.5;
+                bed.low[0] += (x - bed.low[0]) * soft;
+                x = bed.low[0];
                 m[0] += x * l;
                 m[1] += x * r;
             }
             if self.rng.unit() < dt * (3.0 + 20.0 * self.gust[2] * self.gust[2]) {
                 let loud = self.rng.unit().powi(3) * 0.5 + 0.05;
                 let v = Voice::noise(loud, self.rng.within(1100.0, 5200.0), 1.4, self.rng.within(0.006, 0.035), 0.0004, rate);
-                self.add(v.place(Place { gain: g, pan }, rate, 0.0));
+                self.add(v.place(Place { gain: g, pan, wall }, rate, 0.0));
             }
         }
         if rocket > 1e-4 {
@@ -767,28 +863,37 @@ impl Synth {
                 m[1] += x;
             }
         }
-        for i in 0..RUBS {
-            let r = w.rubs[i];
-            let (slide_now, roll_now, sf, rf) = &mut self.rubs[i];
-            let (slide, roll) = (slide_now.to(ok(r.slide), quick), roll_now.to(ok(r.roll), quick));
+        for (r, on) in w.rubs.iter().zip(&mut self.rubs) {
+            let faint = on.slide.0.max(on.roll.0) < 1e-4;
+            let (slide, roll) = (on.slide.to(ok(r.slide), quick), on.roll.to(ok(r.roll), quick));
+            if r.family.is_some() {
+                on.is = *r;
+                let k = if faint { 1.0 } else { quick };
+                (on.pan.to(side(r.pan), k), on.wall.to(ok(r.wall), k));
+            }
             if slide < 1e-4 && roll < 1e-4 {
                 continue;
             }
-            let ring = r.family.unwrap_or(Family::Stone).ring();
-            let size = if r.size.is_finite() { r.size.clamp(0.05, 6.0) } else { 1.0 };
-            sf.tune((ring.noise_pitch * 0.55 * size.powf(-0.3)).clamp(150.0, 5000.0) * (0.7 + 0.5 * slide), 0.8, rate);
-            rf.tune((160.0 * size.powf(-0.4)).clamp(60.0, 700.0) * (0.7 + 0.6 * roll), 0.9, rate);
-            let pan = if r.pan.is_finite() { r.pan.clamp(-1.0, 1.0) } else { 0.0 };
+            let ring = on.is.family.unwrap_or(Family::Stone).ring();
+            let size = if on.is.size.is_finite() { on.is.size.clamp(0.05, 6.0) } else { 1.0 };
+            on.hiss.tune((ring.noise_pitch * 0.55 * size.powf(-0.3)).clamp(150.0, 5000.0) * (0.7 + 0.5 * slide), 0.8, rate);
+            on.rumble.tune((160.0 * size.powf(-0.4)).clamp(60.0, 700.0) * (0.7 + 0.6 * roll), 0.9, rate);
+            let (soft, through) = muffle(on.wall.0, rate);
+            let (l, r) = (through * (1.0 - 0.6 * on.pan.0), through * (1.0 + 0.6 * on.pan.0));
             for m in mix.iter_mut() {
                 let x = self.rng.white() * grain;
-                let y = sf.run(x).1 * slide * 0.28 + rf.run(x).0 * roll * 0.5;
-                m[0] += y * (1.0 - 0.6 * pan);
-                m[1] += y * (1.0 + 0.6 * pan);
+                let mut y = on.hiss.run(x).1 * slide * 0.28 + on.rumble.run(x).0 * roll * 0.5;
+                on.low[0] += (y - on.low[0]) * soft;
+                on.low[1] += (on.low[0] - on.low[1]) * soft;
+                y = on.low[1];
+                m[0] += y * l;
+                m[1] += y * r;
             }
         }
 
         // ---- the ears, the room, the volume and the limiter
-        for (i, (m, o)) in mix.iter().zip(out.chunks_exact_mut(2)).enumerate() {
+        let mut most = 0.0f32;
+        for (i, m) in mix.iter_mut().enumerate() {
             let mut x = *m;
             if open < 0.995 {
                 for side in 0..2 {
@@ -800,14 +905,20 @@ impl Synth {
             let (l, r) = self.room.run(x[0] * wet * 0.35, x[1] * wet * 0.35, 0.55 + 0.33 * wet);
             let volume = volume0 + (volume1 - volume0) * (i + 1) as f32 / n as f32;
             x = [(x[0] + l) * volume, (x[1] + r) * volume];
-            let peak = x[0].abs().max(x[1].abs());
-            self.limit = audible(if peak > self.limit { peak } else { self.limit + (peak - self.limit) * (6.0 / rate) });
-            let gain = if self.limit > 0.8 { 0.8 / self.limit } else { 1.0 };
-            for side in 0..2 {
-                let y = x[side] * gain;
-                o[side] = if y.is_finite() { y.clamp(-1.0, 1.0) } else { 0.0 };
-            }
+            *m = x.map(|v| if v.is_finite() { v } else { 0.0 });
+            most = most.max(m[0].abs()).max(m[1].abs());
         }
+        // (turned down before a peak comes, on the way through the block
+        // before it, to where that just fits, and back up slowly after:
+        // turned down as it came, a loud blow's first swing was cut off flat)
+        let fits = CEILING / most.max(self.held_peak).max(CEILING);
+        let (from, back) = (self.down, self.down + (1.0 - self.down) * ease(1.0 / 6.0));
+        self.down = if back > 1.0 - 1e-6 { fits } else { back.min(fits) };
+        for (i, (o, x)) in self.out.iter_mut().zip(&self.held).enumerate() {
+            let k = from + (self.down - from) * (i + 1) as f32 / n as f32;
+            *o = x.map(|v| (v * k).clamp(-1.0, 1.0));
+        }
+        (self.held, self.held_peak) = (mix, most);
     }
 }
 
@@ -816,7 +927,7 @@ mod tests {
     use super::*;
 
     const RATE: u32 = 48_000;
-    const NEAR: Place = Place { gain: 1.0, pan: 0.0 };
+    const NEAR: Place = Place { gain: 1.0, pan: 0.0, wall: 0.0 };
 
     fn loud() -> Synth {
         let mut s = Synth::new(RATE);
@@ -887,8 +998,8 @@ mod tests {
     #[test]
     fn a_pile_of_sound_stays_within_bounds() {
         let mut s = loud();
-        let nan = Place { gain: f32::NAN, pan: f32::NAN };
-        s.command(Cmd::Beds(Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, night: 1.0, fires: [NEAR, nan, NEAR], rocket: 1.0, charge: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: f32::NAN, size: f32::NAN, pan: 9.0 }; RUBS], under: false, room: 1.0 }));
+        let nan = Place { gain: f32::NAN, pan: f32::NAN, wall: f32::NAN };
+        s.command(Cmd::Beds(Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, night: 1.0, fires: [NEAR, nan, NEAR], rocket: 1.0, charge: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: f32::NAN, size: f32::NAN, pan: 9.0, wall: f32::NAN }; RUBS], under: false, room: 1.0 }));
         for k in 0..20 {
             for snd in every_sound() {
                 s.command(Cmd::Play(snd, if k == 3 { nan } else { NEAR }, 0.0));
@@ -913,12 +1024,13 @@ mod tests {
                 s.command(Cmd::Play(snd, NEAR, 0.01));
             }
             let mut out = vec![0.0; 9600 * 2];
-            for c in out.chunks_mut(BLOCK * 2 * cut) {
+            for c in out.chunks_mut(2 * cut) {
                 s.render(c);
             }
             out
         };
-        assert_eq!(play(1), play(7));
+        assert_eq!(play(BLOCK), play(441));
+        assert_eq!(play(BLOCK), play(7));
     }
 
     /// Things sound as they are: metal rings on where rubber has stopped,
@@ -928,7 +1040,7 @@ mod tests {
     fn materials_sound_apart() {
         let hit = |family, size, force, pan| {
             let mut s = loud();
-            s.command(Cmd::Play(Sound::Hit { family, size, force, planted: false }, Place { gain: 1.0, pan }, 0.0));
+            s.command(Cmd::Play(Sound::Hit { family, size, force, planted: false }, Place { gain: 1.0, pan, wall: 0.0 }, 0.0));
             run(&mut s, 1.0)
         };
         let late = |x: &[f32]| rms(&x[x.len() / 2..]) / rms(&x[..x.len() / 10]);
@@ -1008,7 +1120,7 @@ mod tests {
             ("rocket", Beds { rocket: 1.0, ..still }, None, 3.0, 0.0),
             ("under water", Beds { sea: 1.0, under: true, ..still }, None, 6.0, 0.0),
             ("sea", Beds { sea: 1.0, ..still }, None, 6.0, 0.0),
-            ("slide", Beds { rubs: [Rub { family: Some(Family::Wood), slide: 1.0, roll: 0.5, size: 0.5, pan: 0.0 }; RUBS], ..still }, None, 2.0, 0.0),
+            ("slide", Beds { rubs: [Rub { family: Some(Family::Wood), slide: 1.0, roll: 0.5, size: 0.5, pan: 0.0, wall: 0.0 }; RUBS], ..still }, None, 2.0, 0.0),
         ];
         for (name, beds, sound, secs, each) in sounds {
             let want = play(TUNED as u32, beds, sound, secs);
@@ -1054,7 +1166,7 @@ mod tests {
         s.command(Cmd::Play(Sound::Splash { size: 1.0, speed: 9.0 }, NEAR, 0.0));
         run(&mut s, 30.0);
         let small = |v: f32| v != 0.0 && v.abs() < 1e-20;
-        assert!(!s.room.dull.iter().chain(&s.ear).chain([&s.limit]).chain(s.room.lines.iter().flatten()).any(|v| small(*v)), "{:?} {:?} {}", s.room.dull, s.ear, s.limit);
+        assert!(!s.room.dull.iter().chain(&s.ear).chain(s.room.lines.iter().flatten()).any(|v| small(*v)), "{:?} {:?}", s.room.dull, s.ear);
         assert!(s.room.dull.iter().chain(&s.ear).all(|v| *v == 0.0), "{:?} {:?}", s.room.dull, s.ear);
         assert_eq!((s.volume.0, s.ambience.0, s.room_wet.0), (1.0, 1.0, 1.0));
     }
@@ -1076,6 +1188,135 @@ mod tests {
         assert_eq!(hum(0.0), hum(3600.0));
     }
 
+    /// A loud blow is turned down whole: its swings are as they would be at
+    /// half the volume, not cut off flat, and nothing goes over the ceiling.
+    #[test]
+    fn a_loud_blow_is_not_cut_off_flat() {
+        let play = |volume: f32| {
+            let mut s = Synth::new(RATE);
+            s.command(Cmd::Beds(Beds { volume, ..Default::default() }));
+            run(&mut s, 1.0);
+            for _ in 0..4 {
+                s.command(Cmd::Play(Sound::Hit { family: Family::Metal, size: 1.0, force: 1.0, planted: false }, NEAR, 0.0));
+            }
+            run(&mut s, 0.4)
+        };
+        let (loud, soft) = (play(1.0), play(0.1));
+        let top = |x: &[f32]| x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+        assert!(top(&soft) * 10.0 > 1.2, "not loud enough to be turned down: {}", top(&soft) * 10.0);
+        assert!(top(&loud) <= CEILING + 1e-3 && top(&loud) > 0.7, "{}", top(&loud));
+        let flat = loud.chunks(2).collect::<Vec<_>>().windows(3).filter(|w| w.iter().all(|s| s[0].abs() > CEILING - 1e-3)).count();
+        assert_eq!(flat, 0, "{flat} samples held at the ceiling");
+        // (the same wave, but for how loud it is)
+        let worst = loud.iter().zip(&soft).filter(|(_, b)| b.abs() > 0.01).map(|(a, b)| a / (b * 10.0)).fold((f32::MAX, 0.0f32), |(lo, hi), k| (lo.min(k), hi.max(k)));
+        assert!(worst.0 > 0.15 && worst.1 < 1.01, "{worst:?}");
+    }
+
+    /// What slides sounds the same while it dies away, only fainter: every
+    /// slide ended in the hiss of a pebble.
+    #[test]
+    fn a_slide_ends_as_it_was() {
+        let mut s = loud();
+        let on = |r: Rub| Cmd::Beds(Beds { volume: 1.0, rubs: [r, Rub::default(), Rub::default(), Rub::default()], ..Default::default() });
+        s.command(on(Rub { family: Some(Family::Soft), slide: 0.8, roll: 0.0, size: 2.0, pan: 0.5, wall: 0.0 }));
+        run(&mut s, 0.3);
+        let during = run(&mut s, 0.1);
+        s.command(on(Rub::default()));
+        let after = run(&mut s, 0.1);
+        assert!(rms(&after) < 0.8 * rms(&during) && brightness(&after) < 1.3 * brightness(&during), "{} then {} Hz", brightness(&during), brightness(&after));
+        // (and stays to the right)
+        let side = |x: &[f32], k: usize| rms(&x.iter().skip(k).step_by(2).copied().collect::<Vec<_>>());
+        assert!(side(&after, 1) > 1.5 * side(&after, 0));
+    }
+
+    /// What the sound card's callback costs at its worst (every voice in
+    /// use, every bed on), of the time its buffer lasts:
+    /// cargo test --release what_a_callback_costs -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_a_callback_costs() {
+        let all = Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, night: 1.0, fires: [NEAR; FIRES], rocket: 1.0, charge: 1.0, under: false, room: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: 1.0, size: 0.5, pan: 0.2, wall: 0.5 }; RUBS] };
+        for (frames, busy) in [(256, true), (512, true), (1024, true), (512, false)] {
+            let mut s = Synth::new(RATE);
+            let mut out = vec![0.0; frames * 2];
+            let mut took = Vec::new();
+            for k in 0..2000 {
+                s.command(Cmd::Beds(if busy { all } else { Beds::default() }));
+                if busy && k % 8 == 0 {
+                    for i in 0..VOICES {
+                        s.command(Cmd::Play(Sound::Hit { family: Family::Metal, size: 0.3 + 0.01 * i as f32, force: 1.0, planted: false }, Place { wall: 0.5, ..NEAR }, 0.0));
+                    }
+                }
+                let t = std::time::Instant::now();
+                s.render(&mut out);
+                took.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            took.sort_by(f64::total_cmp);
+            let lasts = frames as f64 / 48.0;
+            eprintln!("{frames} frames ({lasts:.1} ms), {}: median {:.3} ms, 99% {:.3}, worst {:.3}", if busy { "everything at once" } else { "silence" }, took[1000], took[1980], took[1999]);
+        }
+    }
+
+    /// Behind a wall a sound is fainter and duller, whatever it is; half
+    /// behind it, half so.
+    #[test]
+    fn a_wall_muffles() {
+        let hit = |wall: f32| {
+            let mut s = loud();
+            s.command(Cmd::Play(Sound::Hit { family: Family::Glass, size: 0.5, force: 0.8, planted: false }, Place { wall, ..NEAR }, 0.0));
+            run(&mut s, 0.5)
+        };
+        let slide = |wall: f32| {
+            let mut s = loud();
+            for _ in 0..5 {
+                s.command(Cmd::Beds(Beds { volume: 1.0, ambience: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: 0.0, size: 0.5, pan: 0.0, wall }; RUBS], ..Default::default() }));
+                run(&mut s, 0.1);
+            }
+            run(&mut s, 0.4)
+        };
+        for (what, f) in [("a blow", &hit as &dyn Fn(f32) -> Vec<f32>), ("a slide", &slide)] {
+            let (clear, half, behind) = (f(0.0), f(0.5), f(1.0));
+            assert!(rms(&behind) < 0.4 * rms(&clear) && rms(&half) < rms(&clear) && rms(&half) > rms(&behind), "{what}: {} {} {}", rms(&clear), rms(&half), rms(&behind));
+            assert!(brightness(&behind) < 0.6 * brightness(&clear) && rms(&behind) > 1e-4, "{what}: {} then {} Hz", brightness(&clear), brightness(&behind));
+        }
+    }
+
+    /// Rubber does not tick: of a blow on it, next to nothing is far above
+    /// what it rings at.
+    #[test]
+    fn soft_blows_do_not_tick() {
+        for (family, size) in [(Family::Rubber, 0.5), (Family::Rubber, 1.5)] {
+            let mut s = loud();
+            s.command(Cmd::Play(Sound::Hit { family, size, force: 1.0, planted: false }, NEAR, 0.0));
+            let x: Vec<f32> = run(&mut s, 0.02).iter().step_by(2).copied().collect();
+            // (from one sample to the next it moves no more than a swing at
+            // its pitch does)
+            let (top, step) = (x.iter().fold(0.0f32, |a, v| a.max(v.abs())), x.windows(3).map(|w| (w[2] - 2.0 * w[1] + w[0]).abs()).fold(0.0f32, f32::max));
+            assert!(step < 0.05 * top, "{family:?} {size}: bends by {:.3} of its height in a sample", step / top);
+        }
+    }
+
+    /// A quarter of an hour of everything: as loud and as high at its end as
+    /// at its start, and nothing builds up.
+    #[test]
+    fn a_long_run_stays_as_it_was() {
+        let mut s = loud();
+        let mut parts = Vec::new();
+        for k in 0..900 {
+            s.command(Cmd::Beds(Beds { volume: 0.5, ambience: 1.0, wind: 0.5, sea: 0.5, night: 0.5, fires: [NEAR; FIRES], room: 1.0, ..Default::default() }));
+            s.command(Cmd::Play(every_sound()[k % every_sound().len()], NEAR, 0.0));
+            // (all of the first and the last two minutes, and none of the
+            // rest looked at)
+            let x = run(&mut s, 1.0);
+            if !(120..780).contains(&k) {
+                parts.push((rms(&x), brightness(&x), x.iter().sum::<f32>() / x.len() as f32));
+            }
+        }
+        let mean = |v: &[(f32, f32, f32)]| (v.iter().map(|p| p.0).sum::<f32>() / 120.0, v.iter().map(|p| p.1).sum::<f32>() / 120.0, v.iter().map(|p| p.2).sum::<f32>() / 120.0);
+        let (a, b) = (mean(&parts[..120]), mean(&parts[120..]));
+        assert!((b.0 / a.0 - 1.0).abs() < 0.1 && (b.1 / a.1 - 1.0).abs() < 0.1 && b.2.abs() < 1e-3, "{a:?} then {b:?}");
+    }
+
     /// A voice that gives way to a louder one falls over a few
     /// milliseconds: no jump, and then it is gone.
     #[test]
@@ -1084,7 +1325,7 @@ mod tests {
         let tone = |amp: f32| {
             let mut v = QUIET;
             v.mode(100.0, amp, 20.0, RATE as f32);
-            v.place(Place { gain: 1.0, pan: 0.0 }, RATE as f32, 0.0)
+            v.place(NEAR, RATE as f32, 0.0)
         };
         let mut s = loud();
         run(&mut s, 0.3);
@@ -1095,7 +1336,8 @@ mod tests {
         let before = run(&mut s, 0.0025);
         let last = before[before.len() - 2];
         assert!(last.abs() > 0.2, "{last}");
-        for _ in 0..12 {
+        // (all of them at once: more than sixteen were cut off)
+        for _ in 0..VOICES {
             s.add(tone(0.02));
         }
         assert_eq!(s.sounding(), VOICES);
