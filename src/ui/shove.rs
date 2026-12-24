@@ -176,23 +176,28 @@ pub type Make<'a> = &'a mut dyn FnMut(u32) -> Option<Body>;
 
 impl Shove {
     /// Takes the walker along with what it stands on, if that has moved
-    /// since its last step (`doc`: where things are now).
-    pub fn ride(&mut self, g: &mut Game, doc: &Value) {
+    /// since it was last asked (`doc`: where things are now). Whether it has.
+    pub fn ride(&mut self, g: &mut Game, doc: &Value) -> bool {
         let count = doc.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
         if count != self.count {
             *self = Shove { count, spoken: self.spoken, ..Default::default() };
         }
-        let Some((top, x0, r0)) = self.stands.take() else { return };
-        let Some((x1, r1)) = place_of(doc, top).filter(|_| g.grounded) else { return };
+        let Some((top, x0, r0)) = self.stands.take() else { return false };
+        let Some((x1, r1)) = place_of(doc, top).filter(|_| g.grounded) else { return false };
+        self.stands = Some((top, x1, r1));
         if x0 == x1 && r0 == r1 {
-            return;
+            return false;
         }
         let arm = v3(g.feet_world()) - x0;
         let by = (x1 - x0) + r1.apply(r0.transpose().apply(arm)) - arm;
         // (what shoots away from under it leaves it behind)
-        if by.is_finite() && by.length() < 0.5 * (RADIUS * g.height) as f32 {
+        let along = by.is_finite() && by.length() < 0.5 * (RADIUS * g.height) as f32;
+        if along {
             g.carry(d3(by));
+        } else {
+            self.stands = None;
         }
+        along
     }
 
     /// Wakes what the walker is about to walk into and can shove, with what
@@ -233,7 +238,8 @@ impl Shove {
         let apart = |a: &Aabb| a.min.x > near.max.x || a.max.x < near.min.x || a.min.y > near.max.y || a.max.y < near.min.y || a.min.z > near.max.z || a.max.z < near.min.z;
         for (i, o) in scene.objects.iter().enumerate() {
             let top = o.doc_index;
-            if o.locked || o.ghost || apart(&o.aabb) || world.find(top).is_some() || world.stubborn.contains(&top) {
+            // (a group is one thing, whichever of its members it is met at)
+            if o.locked || o.ghost || apart(&o.aabb) || world.find(top).is_some() || world.stubborn.contains(&top) || pressed.iter().any(|p| p.0 == top) {
                 continue;
             }
             let anchor = V8::splat(ctx.anchor);
@@ -414,8 +420,8 @@ fn gradient(p: Vec3, eps: f32, dist: &mut dyn FnMut(V8) -> [f32; 8]) -> Vec3 {
 }
 
 impl App {
-    /// The walker's step among what can move: before it, it is taken along
-    /// with what it stands on, and what it is about to walk into is woken
+    /// The walker's step among what can move: before it, what it is about to
+    /// walk into is woken
     /// (Edit > Physics on drop off: nothing is; what is moving is still
     /// met). The scene held still, nothing gives way.
     pub(super) fn before_walk(&mut self, yaw: f32, input: &Input, dt: f32) {
@@ -457,6 +463,17 @@ impl App {
         shove.stand(scene, g, (yaw, input), &doc.v, world);
     }
 
+    /// After the physics' step: along with what it stands on, before the frame
+    /// is drawn (carried at its own next step, it was a frame behind, by more
+    /// or less as the frames came, and what it stood on shook under it).
+    pub(super) fn ride_on(&mut self) {
+        let App { game: Some(g), shove, doc, cam, game_eye, .. } = self else { return };
+        if shove.ride(g, &doc.v) {
+            cam.set_exact(g.eye());
+            *game_eye = cam.exact();
+        }
+    }
+
     /// Nothing walks here any more, or what it shoved is not where it was
     /// (the document changed under it).
     pub(super) fn forget_walker(&mut self) {
@@ -490,6 +507,8 @@ mod tests {
         /// bodies made, and scenes compiled
         made: usize,
         compiled: usize,
+        /// what the shoving took of each frame (ms)
+        took: Vec<f64>,
     }
 
     const GO: Input = Input { forward: 1.0, right: 0.0, run: false, jet: false, jump: false, grow: 0.0, fast: false };
@@ -504,17 +523,21 @@ mod tests {
         }
 
         fn framed(objects: Value, feet: D3, tall: f64, frame: Option<super::super::game::M3>) -> Play {
-            let doc = json!({ "objects": objects });
+            Play::of(json!({ "objects": objects }), feet, tall, frame)
+        }
+
+        fn of(doc: Value, feet: D3, tall: f64, frame: Option<super::super::game::M3>) -> Play {
             let mut cache = TerrainCache::default();
             let scene = Scene::from_value(&doc, &mut cache).unwrap();
             let g = view_query(&scene, &camera(feet), &Settings::default(), |c, r| Game::stand_in(&mut Probe::new(c, r), feet, tall, frame));
-            Play { doc, scene, world: World::default(), g, shove: Shove::default(), cache, t: 0.0, yaw: 0.0, made: 0, compiled: 0 }
+            Play { doc, scene, world: World::default(), g, shove: Shove::default(), cache, t: 0.0, yaw: 0.0, made: 0, compiled: 0, took: Vec::new() }
         }
 
         fn frame(&mut self, input: Input, dt: f32) {
             let s = Settings::default();
             let cam = camera(self.g.eye());
-            let Play { doc, scene, world, g, shove, made, t, yaw, .. } = self;
+            let Play { doc, scene, world, g, shove, made, t, yaw, took, .. } = self;
+            let began = std::time::Instant::now();
             shove.ride(g, doc);
             view_query(scene, &cam, &s, |c, r| {
                 shove.press(c, r, g, (*yaw, &input), doc, world, (*t, dt), &mut |o| {
@@ -522,11 +545,14 @@ mod tests {
                     physics::body_of(doc, scene.objects[o as usize].doc_index)
                 })
             });
+            let press = began.elapsed();
             {
                 let loose = loose(scene, world);
                 view_query(scene, &cam, &s, |c, r| g.step(&mut Probe::new(c, r).among(&loose), (*yaw, 0.0), &input, dt as f64, scene.gravity as f64, None));
             }
+            let began = std::time::Instant::now();
             shove.stand(scene, g, (*yaw, &input), doc, world);
+            took.push((press + began.elapsed()).as_secs_f64() * 1e3);
             for b in &mut world.bodies {
                 b.obj = scene.objects.iter().position(|o| o.doc_index == b.top).map(|i| i as u32);
             }
@@ -546,6 +572,7 @@ mod tests {
                 self.doc["objects"][b.top]["rotation"] = json!(rot);
             }
             self.world.bodies.retain(|b| !b.asleep());
+            self.shove.ride(&mut self.g, &self.doc);
             self.scene = Scene::from_value(&self.doc, &mut self.cache).unwrap();
             self.compiled += 1;
             self.g.stir();
@@ -745,6 +772,41 @@ mod tests {
         assert!(p.compiled == compiled, "{} scenes compiled leaning on it", p.compiled - compiled);
     }
 
+    /// A group is shoved as the one thing it is, whichever of its members the
+    /// walker meets, two at once too; a heavy one stays, asleep.
+    #[test]
+    fn a_group_goes_as_one() {
+        let push = |mass: f64| {
+            let part = |x: f64| json!({ "type": "box", "size": [0.4, 1.2, 0.5], "position": [x, 0.6, 0.0] });
+            let mut p = Play::new(json!([floor(), { "type": "group", "position": [0.0, 0.0, -1.2], "mass": mass, "children": [part(-0.2), part(0.2)] }]), [0.0; 3], 1.8);
+            assert_eq!(p.scene.objects.iter().filter(|o| o.doc_index == 1).count(), 2, "it should compile to two objects");
+            p.run(GO, 2.0);
+            (-1.2 - p.at(1).z, p.compiled, p.inside())
+        };
+        let (light, heavy) = (push(15.0), push(500.0));
+        assert!(light.0 > 2.0 && light.2 < 0.1, "a light one went {} m, the walker {} inside", light.0, light.2);
+        assert!(heavy.0 == 0.0 && heavy.1 == 0, "a heavy one went {} m", heavy.0);
+    }
+
+    /// What the shoving costs a frame, walking through the physics scene:
+    /// cargo test --release what_shoving_costs -- --ignored --nocapture
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_shoving_costs() {
+        let doc: Value = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/saves/physics.json")).unwrap()).unwrap();
+        let at = doc["objects"].as_array().unwrap().iter().filter(|o| o["type"] == "box").filter_map(|o| super::super::doc::as_vec3(o.get("position")?)).next().unwrap();
+        for back in [3.0, 6.0] {
+            let mut p = Play::of(doc.clone(), [at[0], at[1] + 0.5, at[2] + back], 1.8, None);
+            p.run(IDLE, 1.0);
+            p.took.clear();
+            p.run(GO, 5.0);
+            let went = p.g.feet_world();
+            p.took.sort_by(f64::total_cmp);
+            let n = p.took.len();
+            eprintln!("{} objects, to {went:.1?}, {} bodies made, {} frames of {n} with something moving: median {:.3} ms, 99% {:.3}, worst {:.3}", p.scene.objects.len(), p.made, p.compiled, p.took[n / 2], p.took[n * 99 / 100], p.took[n - 1]);
+        }
+    }
+
     /// Low things: a heavy one is a step up, a light one is kicked along; a
     /// ball is kicked and rolls on; a rug is walked over.
     #[test]
@@ -801,14 +863,12 @@ mod tests {
             let (x, r) = place_of(&p.doc, 1).unwrap();
             r.transpose().apply(v3(p.g.feet_world()) - x)
         };
-        // (the scene the walker stood in at its last step)
+        // (on it as it is drawn, at the end of each frame)
         let mut last = spot(&p);
         let (start, mut worst) = (last, 0.0f32);
         for f in 0..90 {
-            let was = p.doc.clone();
             p.frame(IDLE, [0.012, 0.02, 0.016][f % 3]);
-            let (x, r) = place_of(&was, 1).unwrap();
-            let now = r.transpose().apply(v3(p.g.feet_world()) - x);
+            let now = spot(&p);
             worst = worst.max((now - last).length());
             last = now;
             assert!(p.g.grounded, "it fell off at frame {f}");

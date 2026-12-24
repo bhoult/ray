@@ -69,7 +69,10 @@ impl Ears {
         let up = side.cross(ahead);
         let ways: [Vec3; 8] = std::array::from_fn(|i| {
             let (s, c) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
-            (d + side * (c * about) + up * (s * about)).normalize()
+            // (level with it at the lowest: what lies on the floor has nothing
+            // before it but the floor, which the ways below it ran into)
+            let o = side * (c * about) + up * (s * about);
+            (d + Vec3::new(o.x, o.y.max(0.0), o.z)).normalize()
         });
         let lanes = |f: fn(&Vec3) -> f32| F8::from_array(std::array::from_fn(|i| f(&ways[i])));
         let o = V8::splat(self.at);
@@ -719,6 +722,16 @@ mod tests {
         // (past its edge, at x 3: hidden, half, not)
         let edge: Vec<f32> = [5.0, 5.25, 5.5, 6.2].iter().map(|x| wall(Vec3::new(*x, 0.5, -5.0), &[])).collect();
         assert!(edge[0] > 0.95 && edge[3] < 0.05 && edge.windows(2).all(|w| w[1] <= w[0]), "{edge:?}");
+        // (out in the open nothing is in the way of what lies on the floor,
+        // however far: what slides there, or two things struck together)
+        let open = Scene::from_value(&serde_json::json!({ "objects": [{ "type": "plane" }] }), &mut TerrainCache::default()).unwrap();
+        for far in [1.0, 3.0, 10.0, 60.0] {
+            for near in [0.2, 1.0, 1.8] {
+                let ears = Ears { at: Vec3::new(0.0, 0.9 * near, 0.0), near, ..EARS };
+                let w = query(&open, &Settings::default(), |ctx, regs| ears.wall(ctx, regs, Vec3::new(0.3, 0.0, -far), &[5]));
+                assert_eq!(w, 0.0, "{far} m off on the open floor, ears {near}");
+            }
+        }
         // (a stone does not hide its own splash, whatever is behind it)
         let mut out = Vec::new();
         let near = Heard { splashes: vec![super::super::physics::Splash { a: 2, at: Vec3::new(0.0, 0.1, -5.3), v: 4.0, size: 0.5, enters: true, t: 0.0 }], ..Default::default() };

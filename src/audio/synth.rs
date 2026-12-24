@@ -703,7 +703,10 @@ impl Synth {
                 if v.pressed {
                     // (a blow presses for a moment before it is over: begun
                     // at full swing, rubber and earth ticked)
-                    x *= v.rise * v.rise * (3.0 - 2.0 * v.rise);
+                    // (soon, though: over all of that, the soft ones lost
+                    // 2 dB of what they are)
+                    let k = (3.0 * v.rise).min(1.0);
+                    x *= k * k * (3.0 - 2.0 * k);
                 }
                 v.rise = (v.rise + v.rise_by).min(1.0);
                 if v.noise > SILENCE {

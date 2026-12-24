@@ -5375,6 +5375,7 @@ impl eframe::App for App {
         if self.paused.is_none() {
             self.emit_step(dt);
             self.physics_step(dt);
+            self.ride_on();
         }
         self.sound_frame(ctx.input(|i| i.focused), dt, filmed == Some(true));
         self.lap(3);

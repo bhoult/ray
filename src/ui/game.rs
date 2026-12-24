@@ -108,8 +108,8 @@ const GRIP_LEAST: f64 = 10.0;
 const JUMP_EARLY: f64 = 0.12;
 const JUMP_LATE: f64 = 0.1;
 /// How fast the eye comes after the feet when they have gone up or down a
-/// step (1/s: it is there within half a second), and how far below its place
-/// it may be, of the height.
+/// step (1/s: it is there, to the last bit, some 0.6 s after), and how far
+/// below its place it may be, of the height.
 const EYE_EASE: f64 = 16.0;
 const EYE_BEHIND: f64 = 0.4;
 /// The highest ledge it steps up onto, of its height.
@@ -1812,7 +1812,7 @@ mod tests {
         assert!((15..40).contains(&w.iter().filter(|f| !f.3).count()) && g.feet[1] < 0.02);
     }
 
-    /// After a step the eye is where it belongs within half a second, to the
+    /// After a step the eye is where it belongs within 0.8 s, to the
     /// last bit, and is never outside the body or in what it stands under;
     /// on a slope and on the flat it is there all the time.
     #[test]
@@ -1827,6 +1827,8 @@ mod tests {
             assert!(off(&w[up]) < -0.25 * s && w[up - 1].1 <= w[up].1 && w[up].1 - w[up - 1].1 < 0.1 * s, "the eye jumped: {} then {}", w[up - 1].1, w[up].1);
             assert!(w.iter().all(|f| off(f) > -EYE_BEHIND * tall - 1e-9 && off(f) < 0.06 * tall + 1e-9));
             // (it is over the edge within a sixth of a second)
+            let there = w.iter().rposition(|f| off(f).abs() > 1e-12).unwrap() + 1 - up;
+            eprintln!("{tall:.2} m tall: the eye is in its place {:.2} s after stepping up", there as f64 / 60.0);
             assert!(w[up + 48..].iter().all(|f| off(f).abs() < 1e-12), "still {} off after 0.8 s", off(&w[up + 48]));
         }
         let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 4, 20], "position": [0, 1.9, -11.4], "rotation": [25, 0, 0] }]));
@@ -1914,6 +1916,16 @@ mod tests {
         assert!([1, 3, 5].iter().all(|l| off(*l, false) > 0.7), "just after the edge: {:?}", [1, 3, 5].map(|l| off(l, false)));
         assert!(off(12, false) < 0.01, "long after it: {}", off(12, false));
         assert!(off(40, true) < 0.01, "after a jump: {}", off(40, true));
+        // (nor right after a jump: pressed again it goes no higher)
+        let twice = |again: usize| {
+            let mut g = spawn(&flat, [0.0, 1.656, 0.0]);
+            run(&flat, &mut g, 0.0, IDLE, 0.2);
+            (0..50).fold(0.0f64, |top, f| {
+                run(&flat, &mut g, 0.0, if f == 0 || f == again { jump } else { IDLE }, tick);
+                top.max(g.feet[1])
+            })
+        };
+        assert!([1, 2, 3, 5, 8].iter().all(|f| twice(*f) == twice(0)), "a second jump in the air: {:?} m, one jump {}", [1, 2, 3, 5, 8].map(twice), twice(0));
     }
 
     /// Small steps of the camera add up below what f32 holds at six metres.
@@ -2084,7 +2096,7 @@ mod tests {
             std::fs::write(dir.join(format!("{name}.csv")), out).unwrap();
         }
         // a jump pressed so many frames before landing, or after walking off
-        // an edge 40 cm high: does it come?
+        // an edge a metre high: does it come?
         let mut out = String::from("what,frames,jumped\n");
         for early in 1..=12 {
             let sc = scene(flat.clone());
@@ -2111,9 +2123,11 @@ mod tests {
             out += &format!("before-landing,{early},{}\n", (top > 0.3) as u8);
             let _ = air;
         }
+        // (higher than a step, which it walks down)
+        let high = step(1.0);
         for late in 1..=12 {
-            let sc = scene(ledge.clone());
-            let mut g = spawn(&sc, [0.0, 0.4 + 1.656, -4.0]);
+            let sc = scene(high.clone());
+            let mut g = spawn(&sc, [0.0, 1.0 + 1.656, -4.0]);
             run(&sc, &mut g, back, IDLE, 0.5);
             let (mut off, mut top) = (None, 0.0f64);
             for f in 0..240 {
@@ -2126,7 +2140,7 @@ mod tests {
                     top = top.max(g.feet[1]);
                 }
             }
-            out += &format!("after-edge,{late},{}\n", (top > 0.6) as u8);
+            out += &format!("after-edge,{late},{}\n", (top > 1.2) as u8);
         }
         std::fs::write(dir.join("jumps.csv"), out).unwrap();
     }
