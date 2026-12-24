@@ -17,7 +17,7 @@ pub const LIBRARY: &str = include_str!("lib.wgsl");
 
 /// Record sizes in words (must match lib.wgsl).
 pub const OBJ: usize = 48;
-const MAT: usize = 30;
+const MAT: usize = 32;
 const TER: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -511,7 +511,7 @@ impl Emit {
             }
             Op::Relief { d, p, kind, freq, depth, warp, sharp } => {
                 let (k, fr, dp, w, sh) = (self.pu(kind as u32), self.p(freq), self.p(depth), self.p(warp), self.p(sharp));
-                self.line(&format!("d{d} = d{d} - {dp} * pattern({k}, p{p} * {fr}, p{p} * inverseSqrt(max(dot(p{p}, p{p}), 1e-12)), {w}, {sh}).x;"));
+                self.line(&format!("d{d} = d{d} - {dp} * pattern({k}, p{p} * {fr}, p{p} * inverseSqrt(max(dot(p{p}, p{p}), 1e-12)), {w}, {sh}, NO_FOOT, vec2f(0.5, 1.0)).x;"));
             }
             Op::Displace { d, p, amp, freq, octaves } => {
                 let (a, fr, o) = (self.p(amp), self.p(freq), self.pu(octaves));
@@ -761,6 +761,8 @@ pub fn build(
         s[at + 27] = f(m.translucency);
         s[at + 28] = m.bump_tex as u32;
         s[at + 29] = f(m.bump_scale);
+        s[at + 30] = f(m.mean[0]);
+        s[at + 31] = f(m.mean[1]);
     }
     lay.off_lights = s.len() as u32;
     lay.n_lights = scene.lights.len() as u32;

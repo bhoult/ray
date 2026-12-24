@@ -1532,6 +1532,7 @@ fn render_rows(
                 let sample = base + k;
                 let (jx, jy) = jitter(sample, pix);
                 regs.thr_k = thr_jitter(sample, pix);
+                regs.share = shade::share(sample);
                 let d = primary_rays(ctx.cam, row, col, jx, jy);
                 // depth of field: from a point on the lens, toward where the
                 // pinhole's ray meets the plane in focus
