@@ -26,8 +26,6 @@ pub const ERROR: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
 pub const LABEL_W: f32 = 118.0;
 const VALUE_W: f32 = 56.0;
 const ROW_GAP: f32 = 10.0;
-/// (a slider that runs over decades wrote its zero as 0.000000)
-const DECIMALS: usize = 4;
 
 /// UI fonts from the system, ahead of egui's light default (which stays
 /// behind them, with the emoji and symbol fallbacks): Noto Sans for the
@@ -55,7 +53,7 @@ const EDGE: Color32 = Color32::from_gray(0x36);
 /// Text that comes second: 4.5 to 1 and over on every surface but a lit one,
 /// where it is `WEAK_LIT` (the keys in a menu, at the right of the palette).
 const WEAK: Color32 = Color32::from_gray(0x98);
-pub const WEAK_LIT: Color32 = Color32::from_gray(0xaa);
+pub const WEAK_LIT: Color32 = Color32::from_gray(0xb8);
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -96,8 +94,9 @@ pub fn apply(ctx: &egui::Context) {
         sp.menu_margin = egui::Margin::same(6);
         sp.window_margin = egui::Margin::same(12);
         // (thin, and faint until a list is under the pointer; but there: a
-        // list cut off at a whole row looked like all there was)
-        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, dormant_handle_opacity: 0.35, ..egui::style::ScrollStyle::floating() };
+        // list cut off at a whole row looked like all there was; so it has its
+        // own strip, not the ends of the rows)
+        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, floating_allocated_width: 6.0, dormant_handle_opacity: 0.35, ..egui::style::ScrollStyle::floating() };
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = PANEL;
@@ -154,6 +153,26 @@ pub fn floating_ctx(ctx: &egui::Context) -> egui::Frame {
 /// The keys at the right of a menu's entry, which is lit under the pointer.
 pub fn keys(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text).color(WEAK_LIT)
+}
+
+/// What a panel holds, kept to the panel's width: egui widens a panel by what
+/// a row runs over it, on every frame again, and never back, and the view
+/// beside it is then drawn anew at another size.
+pub fn held<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let room = ui.available_rect_before_wrap();
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room));
+    let r = body(&mut inner);
+    let used = inner.min_rect();
+    ui.advance_cursor_after_rect(used.with_max_x(used.right().min(room.right())));
+    r
+}
+
+/// Before a slider with something ahead of it in its row (a box to tick, a
+/// colour): narrower by as much, so that its value box stands with the others.
+pub fn rest(ui: &mut egui::Ui) {
+    let ahead = ui.cursor().left() - ui.min_rect().left();
+    let sp = ui.spacing_mut();
+    sp.slider_width = (sp.slider_width - ahead).max(30.0);
 }
 
 /// Before a button in a wrapped row that is not simply one (a menu, one that
@@ -326,14 +345,20 @@ pub fn row<R>(ui: &mut egui::Ui, name: &str, tip: &str, add: impl FnOnce(&mut eg
     r
 }
 
+/// The most decimals of a slider's number: one that runs over decades wrote
+/// its zero as 0.000000.
+fn decimals<N: egui::emath::Numeric>() -> usize {
+    if N::INTEGRAL { 0 } else { 4 }
+}
+
 /// A bounded number: a slider with its value box.
 pub fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, name: &str, tip: &str, v: &mut N, range: RangeInclusive<N>, log: bool) -> bool {
-    row(ui, name, tip, |ui| ui.add(egui::Slider::new(v, range).logarithmic(log).max_decimals(DECIMALS)).on_hover_text(tip).changed())
+    row(ui, name, tip, |ui| ui.add(egui::Slider::new(v, range).logarithmic(log).max_decimals(decimals::<N>())).on_hover_text(tip).changed())
 }
 
 /// `slider`, greyed out unless `on`.
 pub fn slider_if<N: egui::emath::Numeric>(ui: &mut egui::Ui, on: bool, name: &str, tip: &str, v: &mut N, range: RangeInclusive<N>, log: bool) -> bool {
-    row(ui, name, tip, |ui| ui.add_enabled(on, egui::Slider::new(v, range).logarithmic(log).max_decimals(DECIMALS)).on_hover_text(tip).changed())
+    row(ui, name, tip, |ui| ui.add_enabled(on, egui::Slider::new(v, range).logarithmic(log).max_decimals(decimals::<N>())).on_hover_text(tip).changed())
 }
 
 /// A switch.
@@ -419,6 +444,25 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
+    /// A row that runs over does not widen the panel it is in.
+    #[test]
+    fn a_panel_keeps_its_width() {
+        let ctx = egui::Context::default();
+        let widths: Vec<f32> = (0..5)
+            .map(|_| {
+                let mut w = 0.0;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    let panel = egui::SidePanel::left("panel").default_width(300.0).show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| held(ui, |ui| ui.allocate_space(egui::vec2(ui.available_width() + 9.0, 20.0))));
+                    });
+                    w = panel.response.rect.width();
+                });
+                w
+            })
+            .collect();
+        assert!(widths.iter().all(|w| *w == widths[0]) && widths[0] >= 300.0, "{widths:?}");
+    }
+
     /// Text of every kind can be read on every surface it stands on: 4.5 to
     /// 1, what WCAG asks of small text.
     #[test]
@@ -435,6 +479,7 @@ mod tests {
             ("weak, a window", WEAK, RAISED),
             ("weak, a list's row under the pointer", WEAK, CONTROL),
             ("keys, a menu's lit entry", WEAK_LIT, LIT),
+            ("keys, an entry that is on", WEAK_LIT, HELD),
             ("held", HELD_TEXT, HELD),
             ("a held row's kind", held_weak, HELD),
             ("a link", QUANTITY, PANEL),

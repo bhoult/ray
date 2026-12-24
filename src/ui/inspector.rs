@@ -1516,7 +1516,7 @@ impl App {
                             let m = (v * 60.0).round() as i64;
                             format!("{:02}:{:02}", m / 60 % 24, m % 60)
                         };
-                        ui.spacing_mut().slider_width -= 26.0;
+                        style::rest(ui);
                         if ui.add_enabled(on, egui::Slider::new(&mut h, 0.0..=24.0).custom_formatter(clock)).on_hover_text(tip).changed() {
                             set(&mut self.doc, "time_of_day", Some(json!((h as f64 * 100.0).round() / 100.0)), false);
                         }

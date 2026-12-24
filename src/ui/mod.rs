@@ -5961,13 +5961,13 @@ impl App {
             }
         }
         if self.show_scene {
-            egui::SidePanel::left("scene").resizable(true).default_width(360.0).show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.scene_panel(ui));
+            egui::SidePanel::left("scene").resizable(true).default_width(360.0).min_width(334.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| style::held(ui, |ui| self.scene_panel(ui)));
             });
         }
         if self.show_render {
-            egui::SidePanel::right("render").resizable(true).default_width(332.0).show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.render_panel(ui));
+            egui::SidePanel::right("render").resizable(true).default_width(332.0).min_width(324.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| style::held(ui, |ui| self.render_panel(ui)));
             });
         }
         if self.help {
@@ -5994,7 +5994,7 @@ impl App {
                 // (as tall as its rows where the window has the room: at
                 // 560 points its colours were below the fold)
                 .default_height((ctx.content_rect().height() - at.y - 190.0).clamp(560.0, 900.0))
-                .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.env_inspector(ui)));
+                .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| style::held(ui, |ui| self.env_inspector(ui))));
             self.show_env = open;
         }
     }
