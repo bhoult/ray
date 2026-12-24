@@ -321,7 +321,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         let frame = renderer.picture().unwrap();
         let traced = renderer.stats.traced;
         if job.live && traced && job.gather.is_some() {
-            room.frame(if renderer.of_many() { frame.w * frame.h } else { 0 }, renderer.stats.post_ms);
+            room.drawn(job.w * job.h, renderer.stats.trace_ms, if renderer.of_many() { frame.w * frame.h } else { 0 }, renderer.stats.post_ms);
         }
         if log {
             let st = renderer.stats;

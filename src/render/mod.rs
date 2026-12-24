@@ -2910,6 +2910,12 @@ mod tests {
         let (w, h) = (640usize, 360usize);
         let share: f32 = std::env::var("RAY_GATHER_SHARE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.4);
         let (cw, ch) = ((w as f32 * share) as usize, (h as f32 * share) as usize);
+        // the frame alone at another size than those gathered (what the same
+        // time is good for), and a view larger than the gathered picture
+        let env = |n: &str, d: f32| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (lone_share, view) = (env("RAY_GATHER_LONE", share), env("RAY_GATHER_VIEW", 1.0));
+        let (lw, lh) = ((w as f32 * lone_share) as usize, (h as f32 * lone_share) as usize);
+        let (tw, th) = ((w as f32 * view) as usize, (h as f32 * view) as usize);
         let mut id = 0;
         for name in names.split(',') {
             let mut doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("saves/{name}.json")).unwrap()).unwrap();
@@ -2956,50 +2962,54 @@ mod tests {
                 // the frame alone, as it was shown
                 live.gather = None;
                 live.frame = None;
-                live.render(&now, &cam, &s, cw, ch, id, &View::default(), STILL);
+                live.render(&now, &cam, &s, lw, lh, id, &View::default(), STILL);
                 let mut lone: Vec<f32> = (0..15)
                     .map(|k| {
-                        live.render(&now, &cam, &Settings { accumulate: false, exposure: 1.0 + k as f32 * 1e-6, max_steps: s.max_steps + k % 2, ..s }, cw, ch, id, &View::default(), STILL);
+                        live.render(&now, &cam, &Settings { accumulate: false, exposure: 1.0 + k as f32 * 1e-6, max_steps: s.max_steps + k % 2, ..s }, lw, lh, id, &View::default(), STILL);
                         live.stats.trace_ms
                     })
                     .collect();
-                live.render(&now, &cam, &s, cw, ch, id, &View::default(), STILL);
+                live.render(&now, &cam, &s, lw, lh, id, &View::default(), STILL);
                 lone.sort_by(f32::total_cmp);
                 traced.sort_by(f32::total_cmp);
                 let alone = live.frame.as_ref().unwrap().rgba();
                 let mut still = Renderer::new();
                 still.gpu = live.gpu.take();
-                still.render(&now, &cam, &Settings { spp: 64, ..s }, w, h, id, &View::default(), STILL);
+                still.render(&now, &cam, &Settings { spp: 64, ..s }, tw, th, id, &View::default(), STILL);
                 let truth = still.frame.as_ref().unwrap().rgba();
                 // stretched bilinearly, as the window does
-                let mut stretched = vec![255u8; w * h * 4];
-                for y in 0..h {
-                    for x in 0..w {
-                        let at = |v: usize, n: usize, m: usize| {
-                            let u = ((v as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, m as f32 - 1.0);
-                            (u as usize, (u as usize + 1).min(m - 1), u.fract())
-                        };
-                        let ((x0, x1, fx), (y0, y1, fy)) = (at(x, w, cw), at(y, h, ch));
-                        for c in 0..3 {
-                            let g = |x: usize, y: usize| alone[(y * cw + x) * 4 + c] as f32;
-                            let v = (g(x0, y0) * (1.0 - fx) + g(x1, y0) * fx) * (1.0 - fy) + (g(x0, y1) * (1.0 - fx) + g(x1, y1) * fx) * fy;
-                            stretched[(y * w + x) * 4 + c] = v.round() as u8;
+                let stretch = |from: &[u8], (cw, ch): (usize, usize)| {
+                    let mut to = vec![255u8; tw * th * 4];
+                    for y in 0..th {
+                        for x in 0..tw {
+                            let at = |v: usize, n: usize, m: usize| {
+                                let u = ((v as f32 + 0.5) * m as f32 / n as f32 - 0.5).clamp(0.0, m as f32 - 1.0);
+                                (u as usize, (u as usize + 1).min(m - 1), u.fract())
+                            };
+                            let ((x0, x1, fx), (y0, y1, fy)) = (at(x, tw, cw), at(y, th, ch));
+                            for c in 0..3 {
+                                let g = |x: usize, y: usize| from[(y * cw + x) * 4 + c] as f32;
+                                let v = (g(x0, y0) * (1.0 - fx) + g(x1, y0) * fx) * (1.0 - fy) + (g(x0, y1) * (1.0 - fx) + g(x1, y1) * fx) * fy;
+                                to[(y * tw + x) * 4 + c] = v.round() as u8;
+                            }
                         }
                     }
-                }
-                let rms = |a: &[u8]| (a.iter().zip(&truth).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>() / (w * h * 3) as f64).sqrt();
+                    to
+                };
+                let (stretched, many) = (stretch(&alone, (lw, lh)), stretch(&many, (w, h)));
+                let rms = |a: &[u8]| (a.iter().zip(&truth).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>() / (tw * th * 3) as f64).sqrt();
                 // (the differences between neighbours: how sharp)
-                let sharp = |a: &[u8]| a.chunks_exact(w * 4).flat_map(|r| r.windows(5).map(|p| p[0].abs_diff(p[4]) as f64)).sum::<f64>() / sharpness(&truth, w);
+                let sharp = |a: &[u8]| a.chunks_exact(tw * 4).flat_map(|r| r.windows(5).map(|p| p[0].abs_diff(p[4]) as f64)).sum::<f64>() / sharpness(&truth, tw);
                 ms.sort_by(f32::total_cmp);
                 println!("{name:12} {case:8} from the still view: alone {:5.2}, gathered {:5.2}; sharpness of its {:.2}, {:.2}; trace {:.1} ms alone, {:.1} gathered; gathering and post {:.2} ms at best on {} threads", rms(&stretched), rms(&many), sharp(&stretched), sharp(&many), lone[7], traced[traced.len() / 2], ms[0], rayon::current_num_threads());
                 if let Some(dir) = &out {
-                    let mut all = vec![255u8; w * h * 12];
-                    for y in 0..h {
+                    let mut all = vec![255u8; tw * th * 12];
+                    for y in 0..th {
                         for (k, p) in [&truth, &stretched, &many].into_iter().enumerate() {
-                            all[(y * w * 3 + k * w) * 4..][..w * 4].copy_from_slice(&p[y * w * 4..][..w * 4]);
+                            all[(y * tw * 3 + k * tw) * 4..][..tw * 4].copy_from_slice(&p[y * tw * 4..][..tw * 4]);
                         }
                     }
-                    write_png(&std::path::Path::new(dir).join(format!("{name}-{case}.png")), w * 3, h, &all).unwrap();
+                    write_png(&std::path::Path::new(dir).join(format!("{name}-{case}.png")), tw * 3, th, &all).unwrap();
                 }
             }
         }

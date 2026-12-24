@@ -155,7 +155,7 @@ pub fn size(view: (usize, usize), (w, h): (usize, usize), on: bool) -> Option<(u
     let area = (view.0 * view.1) as f32;
     let k = (MOST_PIXELS / area.max(1.0)).sqrt().min(1.0);
     let (vw, vh) = ((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize);
-    let least = (w * h) as f32 * if on { 1.05 } else { 1.3 };
+    let least = (w * h) as f32 * if on { 1.05 } else { BEGIN };
     ((vw * vh) as f32 >= least && vw >= w && vh >= h && w >= 16 && h >= 16).then_some((vw, vh))
 }
 
@@ -187,24 +187,64 @@ pub struct Room {
     since: u32,
     /// frames until more are tried again, twice as many each time it failed
     wait: u32,
+    /// milliseconds a pixel to trace, and a whole pass, both smoothed; how
+    /// many frames running one alone would have done as well; and how many
+    /// more are drawn alone
+    trace: f32,
+    pass: f32,
+    worse: u32,
+    alone: u32,
+    /// milliseconds a pixel of the post pass, for a frame alone
+    post: f32,
 }
 
 /// Milliseconds a frame for gathering and post; and how far over is too far.
 const SPEND: f32 = 5.0;
 const OVER: f32 = 1.4;
+/// A gathered picture is worth its time with so many times the pixels of the
+/// frame that could be drawn alone in it, and gathering begins with so many
+/// (measured: docs/GPU_PERFORMANCE.md, 7).
+const WORTH: f32 = 1.7;
+const BEGIN: f32 = 2.2;
+/// So many frames alone once it was not: the frame rate finds their size.
+const ALONE: u32 = 120;
 /// Fewer pixels than this are not worth gathering.
 const LEAST_PIXELS: f32 = 250_000.0;
 
 impl Room {
     pub fn new(threads: usize) -> Room {
         let whole = if threads >= 4 { (threads as f32 * 100_000.0).min(MOST_PIXELS) } else { 0.0 };
-        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600 }
+        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600, trace: 0.0, pass: 0.0, worse: 0, alone: 0, post: 1.05e-5 / threads.max(1) as f32 }
     }
 
     /// The size to gather a view of `view` pixels at. None: not at all.
     pub fn of(&self, view: (usize, usize)) -> Option<(usize, usize)> {
         let k = (self.pixels / (view.0 * view.1).max(1) as f32).sqrt().min(1.0);
-        (self.pixels > 0.0).then_some(((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize))
+        (self.pixels > 0.0 && self.alone == 0).then_some(((view.0 as f32 * k) as usize, (view.1 as f32 * k) as usize))
+    }
+
+    /// A moving frame of `traced` pixels took `ms` to trace and `post` more,
+    /// gathered into `pixels` (0: it was not). Gathering takes time a frame
+    /// alone would have for more pixels of its own, and the frames get
+    /// smaller for it: where one alone would show as much, it is.
+    pub fn drawn(&mut self, traced: usize, ms: f32, pixels: usize, post: f32) {
+        self.frame(pixels, post);
+        self.alone = self.alone.saturating_sub(1);
+        if pixels == 0 || traced == 0 {
+            (self.worse, self.trace) = (0, 0.0);
+            return;
+        }
+        let (trace, pass) = (ms / traced as f32, ms + post);
+        if self.trace == 0.0 {
+            (self.trace, self.pass) = (trace, pass);
+        }
+        self.trace += (trace.min(self.trace * 3.0) - self.trace) * 0.2;
+        self.pass += (pass.min(self.pass * 3.0) - self.pass) * 0.2;
+        let lone = self.pass / (self.trace + self.post);
+        self.worse = if (pixels as f32) < lone * WORTH { self.worse + 1 } else { 0 };
+        if self.worse >= 8 {
+            (self.worse, self.alone, self.trace) = (0, ALONE, 0.0);
+        }
     }
 
     /// A moving frame was drawn: `ms` it took to gather `pixels` and make the
@@ -212,7 +252,7 @@ impl Room {
     /// over it for a while, as many fewer pixels as it is over, or none; and
     /// after a longer while the whole is tried again (the machine may have
     /// been busy). Every change begins the picture anew, so they are few.
-    pub fn frame(&mut self, pixels: usize, ms: f32) {
+    fn frame(&mut self, pixels: usize, ms: f32) {
         self.since = self.since.saturating_add(1);
         if pixels > 0 {
             let cost = ms * 1.0e6 / pixels as f32;
@@ -852,6 +892,25 @@ mod tests {
         // no longer: all of it again
         run(&mut room, 5.0, 45_000);
         assert_eq!(room.of((1920, 1080)), Some((w, h)));
+    }
+
+    /// Frames are gathered while that shows more than one alone would in the
+    /// time, and not in a large view the devices draw quickly.
+    #[test]
+    fn gathering_gives_way() {
+        let gathered = |traced: usize, ms: f32| {
+            let mut room = Room::new(22);
+            let view = (3134, 1918);
+            (0..ALONE).filter(|_| {
+                let n = room.of(view).map_or(0, |(w, h)| w * h);
+                room.drawn(traced, ms, n, n as f32 * 3.0e-6);
+                n > 0
+            }).count() as u32
+        };
+        // (a frame of 313 x 191 in 8 ms: one alone would have 100,000)
+        assert_eq!(gathered(60_000, 8.0), ALONE);
+        // (one of 931 x 570 in 3 ms: it would have 1.5 megapixels)
+        assert_eq!(gathered(530_000, 3.0), 8);
     }
 
     /// A frame's pixels cover what the gathered picture's do, whatever its
