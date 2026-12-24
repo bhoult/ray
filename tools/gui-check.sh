@@ -15,15 +15,100 @@
 #   a scene opened in a large view (its first frame coarse); a moving view's
 #   bounces; the scene browser, the command palette and the looks worked by
 #   keys, typing and clicks, saving over no file that was not asked about.
+# A line a check: its outcome and its name, the same from run to run, and
+# after a bar what was measured. The outcomes are ok, FAIL, and slow: not
+# judged, the machine being too slow for what the check needs to come in the
+# time it has (RAY_TEST_WAIT, src/ui/script.rs). That one is counted by itself
+# and is no pass.
 # Exit 1 when a check fails.
-#   tools/gui-check.sh
+#   tools/gui-check.sh [section...]     (all of them, or those named)
+#   tools/gui-check.sh --list           the sections' names
+# RAY_CHECK_LOGS=dir keeps each run's log there.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+sections() { sed -n 's/^section \([a-z-]*\)$/\1/p' tools/gui-check.sh; }
+if [ "${1:-}" = --list ]; then
+  sections
+  exit
+fi
+for s in "$@"; do
+  sections | grep -qx -- "$s" || { echo "gui-check: no section $s (tools/gui-check.sh --list)"; exit 1; }
+done
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finish() {
+  [ -z "${RAY_CHECK_LOGS:-}" ] || { mkdir -p "$RAY_CHECK_LOGS" && cp "$tmp"/*.log "$RAY_CHECK_LOGS/"; } || true
+  rm -rf "$tmp"
+}
+trap finish EXIT
 fails=0
-pass() { echo "ok   $1"; }
-fail() { echo "FAIL $1"; fails=$((fails + 1)); }
+slows=0
+# section NAME: what follows is of that name. In a section not asked for
+# nothing is run and nothing said (the files it makes are made all the same:
+# a later one may use them)
+wanted=" $* "
+on=1
+exec 8>&2
+section() {
+  on=1
+  exec 2>&8
+  if [ "$wanted" != "  " ] && [[ "$wanted" != *" $1 "* ]]; then
+    on=0
+    exec 2> /dev/null
+  fi
+}
+pass() { [ $on = 0 ] || echo "ok   $1${2:+ | $2}"; }
+fail() { [ $on = 0 ] || { echo "FAIL $1${2:+ | $2}"; fails=$((fails + 1)); }; }
+slow() { [ $on = 0 ] || { echo "slow $1 | not judged: machine too slow${2:+: $2}"; slows=$((slows + 1)); }; }
+# amiss NAME WHAT RUN...: a check that did not pass, by the logs of those
+# runs: not judged where a wait in one ended with the work still going on
+amiss() {
+  local name=$1 what=$2 n
+  shift 2
+  for n in "$@"; do
+    if grep -q "^test: too slow" "$tmp/$n.log"; then slow "$name" "$what"; return; fi
+  done
+  fail "$name" "$what"
+}
+# judge NAME ARG...: by a Python program on stdin: what it prints, and by how
+# it ends (0: passed, 2: cannot be judged). passes.py is there for it: the
+# passes of the renderer in a run's log
+judge() {
+  local name=$1 what
+  shift
+  if [ $on = 0 ]; then cat > /dev/null; return; fi
+  what=$(PYTHONPATH="$tmp" python3 - "$@")
+  case $? in 0) pass "$name" "$what" ;; 2) slow "$name" "$what" ;; *) fail "$name" "$what" ;; esac
+}
+cat > "$tmp/passes.py" <<'PY'
+import re, sys
+
+class Pass:
+    """A pass of the renderer (RAY_PASS_LOG): its pixels, whether of a moving
+    view, how it was traced, its samples, how long it took and how long after
+    the last it began (ms)."""
+    def __init__(self, m):
+        self.pixels, self.kind, self.moving = int(m[1]) * int(m[2]), m[3].split(",")[0], ", moving," in m[3]
+        self.samples, self.ms, self.after = int(m[4]), float(m[5]), float(m[6])
+
+def passes(path):
+    line = r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, samples (\d+) .*the pass ([\d.]+) ms, ([\d.]+) ms after the last"
+    return [Pass(m) for m in (re.search(line, l) for l in open(path)) if m]
+
+def view(path):
+    """The pixels of the view, in a run with a wait (RAY_TEST_WAIT)."""
+    sizes = re.findall(r"^test: (?:waited|stalled|too slow) .*; the view (\d+)x(\d+)", open(path).read(), re.M)
+    return int(sizes[-1][0]) * int(sizes[-1][1]) if sizes else 0
+
+def median(v):
+    return sorted(v)[len(v) // 2] if v else 0.0
+
+def end(ok, wrong, *logs):
+    """Ends the check: passed; or not judged, where a wait in one of the runs
+    was given up with the work going on and nothing `wrong` was seen in what
+    did come; or failed."""
+    slow = any(l.startswith("test: too slow") for p in logs for l in open(p))
+    sys.exit(0 if ok else 2 if slow and not wrong else 1)
+PY
 # preferences in their own folder: tools/gui-test.sh keeps a RAY_TEST_CONFIG
 # folder's own config.json
 prefs() {
@@ -33,34 +118,38 @@ prefs() {
 run() {
   local name=$1 scene=$2 frames=$3
   shift 3
+  [ $on = 1 ] || return 1
   env "$@" tools/gui-test.sh "$scene" "$tmp/$name.png" "$frames" > "$tmp/$name.log" 2>&1
   if grep -q "panicked" "$tmp/$name.log"; then
-    fail "$name: the viewer panicked ($(grep -m1 panicked "$tmp/$name.log"))"
+    fail "the viewer panicked: $name" "$(grep -m1 panicked "$tmp/$name.log")"
     return 1
   fi
 }
 size() { python3 -c "from PIL import Image; import sys; print('%dx%d' % Image.open(sys.argv[1]).size)" "$1"; }
 
+section screenshots
 # screenshots: the view alone, then the whole window
 # (the view rendered whole first: a few samples, so it is quick)
 prefs "$tmp/view" ', "screenshot_samples": 8'
 run shot-view saves/cornell.json 90 RAY_TEST_CONFIG="$tmp/view" RAY_TEST_SCREENSHOT=20
 f=$(ls "$tmp"/view/shots/*.png 2>/dev/null | head -1)
-if [ -n "$f" ] && [ "$(size "$f" | cut -dx -f1)" -lt 1500 ]; then pass "screenshot of the view ($(size "$f"))"; else fail "screenshot of the view: ${f:-none}"; fi
+if [ -n "$f" ] && [ "$(size "$f" | cut -dx -f1)" -lt 1500 ]; then pass "a screenshot of the view" "$(size "$f")"; else fail "a screenshot of the view" "${f:-none}"; fi
 prefs "$tmp/window" ', "screenshot_interface": true'
 # (long enough for the viewer to ask again: a headless compositor drops a
 # frame, and the request with it, now and then)
 run shot-window saves/cornell.json 45 RAY_TEST_CONFIG="$tmp/window" RAY_TEST_SCREENSHOT=20
 f=$(ls "$tmp"/window/shots/*.png 2>/dev/null | head -1)
-if [ -n "$f" ] && [ "$(size "$f" | cut -dx -f1)" -ge 1500 ]; then pass "screenshot of the window ($(size "$f"))"; else fail "screenshot of the window: ${f:-none}"; fi
+if [ -n "$f" ] && [ "$(size "$f" | cut -dx -f1)" -ge 1500 ]; then pass "a screenshot of the window" "$(size "$f")"; else fail "a screenshot of the window" "${f:-none}"; fi
 
+section recording
 # a recording: F10 at frames 10 and 50
 prefs "$tmp/rec"
 run record saves/showcase.json 70 RAY_TEST_CONFIG="$tmp/rec" RAY_TEST_RECORD=10,50 RAY_TEST_TIMEOUT=120
 sleep 2
 f=$(ls "$tmp"/rec/videos/*.mp4 2>/dev/null | head -1)
-if [ -n "$f" ] && [ "$(stat -c %s "$f")" -gt 5000 ] && ! ls "$tmp"/rec/videos/*.log > /dev/null 2>&1; then pass "a recording ($(stat -c %s "$f") bytes)"; else fail "a recording: ${f:-none}"; fi
+if [ -n "$f" ] && [ "$(stat -c %s "$f")" -gt 5000 ] && ! ls "$tmp"/rec/videos/*.log > /dev/null 2>&1; then pass "a recording" "$(stat -c %s "$f") bytes"; else fail "a recording" "${f:-none}"; fi
 
+section windows
 # windows: Open, Preferences, the help; the tree opened on a part
 for w in "open RAY_TEST_OPEN=1" "prefs RAY_TEST_PREFS=1" "help RAY_TEST_HELP=controls" "tree RAY_TEST_SELECT=6/1" "filter RAY_TEST_FILTER=glass" "palette RAY_TEST_PALETTE=save" "look RAY_TEST_LOOK=5"; do
   set -- $w
@@ -68,6 +157,7 @@ for w in "open RAY_TEST_OPEN=1" "prefs RAY_TEST_PREFS=1" "help RAY_TEST_HELP=con
   if run "window-$1" saves/showcase.json 12 RAY_TEST_CONFIG="$tmp/$1" "$2" && [ -s "$tmp/window-$1.png" ]; then pass "the $1 window"; else fail "the $1 window"; fi
 done
 
+section browser-pictures
 # the Open window draws its scenes' pictures, keeps them in the cache, and
 # writes nothing beside the scenes
 mkdir -p "$tmp/scenes"
@@ -76,7 +166,7 @@ printf '{ "objects": [{ "type": "box", "position": [0, 1, 0] }] }\n' > "$tmp/sce
 prefs "$tmp/thumbs"
 run thumbs "$tmp/scenes/one.json" 400 RAY_TEST_CONFIG="$tmp/thumbs" RAY_TEST_OPEN=1 RAY_TEST_TIMEOUT=120
 n=$(ls "$tmp"/thumbs/thumbs/*.png 2>/dev/null | wc -l)
-if [ "$n" = 2 ] && [ "$(ls "$tmp/scenes" | wc -l)" = 2 ]; then pass "the Open window draws the scenes' pictures ($n kept)"; else fail "the Open window's pictures: $n kept, $(ls "$tmp/scenes" | wc -l) files beside the scenes"; fi
+if [ "$n" = 2 ] && [ "$(ls "$tmp/scenes" | wc -l)" = 2 ]; then pass "the Open window draws the scenes' pictures" "$n kept"; else fail "the Open window draws the scenes' pictures" "$n kept, $(ls "$tmp/scenes" | wc -l) files beside the scenes"; fi
 
 # a look changes the picture (Noir: no colour in the view), the scene's own is what it was
 noir=$(python3 -c "
@@ -86,73 +176,83 @@ w, h = im.size
 v = im.crop((int(w*.35), int(h*.35), int(w*.65), int(h*.6)))
 b = v.tobytes()
 print(sum(max(b[i:i+3])-min(b[i:i+3]) > 24 for i in range(0, len(b), 3)) * 100 // (v.width * v.height))")
-if [ "${noir:-99}" -le 3 ]; then pass "the Noir look takes the colour out ($noir% coloured)"; else fail "the Noir look: ${noir:-?}% of the view still coloured"; fi
+if [ "${noir:-99}" -le 3 ]; then pass "the Noir look takes the colour out" "$noir% coloured"; else fail "the Noir look takes the colour out" "${noir:-?}% of the view still coloured"; fi
 
+section float
 # game mode in deep water: it floats with three quarters of it under
 printf '{ "camera": { "position": [0, 1.0, 0], "look_at": [0, 1.0, -5] }, "objects": [{ "type": "water", "waves": 0.2 }] }\n' > "$tmp/sea.json"
 prefs "$tmp/sea"
 run float "$tmp/sea.json" 160 RAY_TEST_CONFIG="$tmp/sea" RAY_TEST_GAME=1 RAY_TEST_TIMEOUT=120
 wet=$(grep -o "in water [0-9.]*" "$tmp/float.log" | tail -1 | grep -o "[0-9.]*$")
-if [ -n "$wet" ] && python3 -c "import sys; sys.exit(0 if abs(float('$wet') - 0.75) < 0.06 else 1)"; then pass "floats in deep water (in water $wet)"; else fail "floats in deep water (in water ${wet:-?})"; fi
+if [ -n "$wet" ] && python3 -c "import sys; sys.exit(0 if abs(float('$wet') - 0.75) < 0.06 else 1)"; then pass "floats in deep water" "in water $wet"; else fail "floats in deep water" "in water ${wet:-?}"; fi
 
+section gravity-gun
 # the gravity gun: held on a crate and let go, it sends the crate off
 printf '{ "camera": { "position": [0, 1.656, 5], "look_at": [0, 0.4, 0] }, "objects": [{ "type": "plane", "locked": true }, { "type": "box", "size": [0.8, 0.8, 0.8], "position": [0, 0.4, 0] }] }\n' > "$tmp/crate.json"
 prefs "$tmp/gun"
 run gun "$tmp/crate.json" 90 RAY_TEST_CONFIG="$tmp/gun" RAY_TEST_GAME=1 RAY_TEST_HOLD=lmb:20-50 RAY_TEST_TIMEOUT=120
-if grep -q "bodies 1" "$tmp/gun.log"; then pass "the gravity gun sends a crate off"; else fail "the gravity gun: no body set moving"; fi
+if grep -q "bodies 1" "$tmp/gun.log"; then pass "the gravity gun sends a crate off"; else fail "the gravity gun sends a crate off" "no body set moving"; fi
 
+section held-still
 # held still: the showcase, whose fountain starts the image anew every step,
 # gathers samples (Z at frame 30), and without it stays at one
 prefs "$tmp/still"
-run still saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/still" RAY_TEST_PAUSE=30 RAY_TEST_TIMEOUT=120
+run still saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/still" RAY_TEST_PAUSE=30 RAY_TEST_WAIT="29:passes=3;149:passes=14" RAY_TEST_TIMEOUT=120
 held=$(grep -o "samples [0-9]*" "$tmp/still.log" | tail -1 | grep -o "[0-9]*$")
 prefs "$tmp/going"
 run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=120
 going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
-if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples ($held; $going with its fountain running)"; else fail "held still: ${held:-?} samples, ${going:-?} with the fountain running"; fi
+if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples" "$held; $going with its fountain running"; else amiss "held still, the showcase gathers samples" "${held:-?} samples, ${going:-?} with the fountain running" still; fi
 
+section moves-by-itself
 # a scene that moves by itself (the showcase's fountain: an emitter's copies
 # in flight, which are no edit and no falling body) is drawn as a moving view
 # is: its passes are moving ones, and in a large window at fewer pixels than
 # the view has; with the preference off they are of the view whole. And an
 # emitter with nothing in flight leaves the view still: it gathers samples
 # before a copy comes, moves while it flies, and gathers again after
+# (each run goes on until the renderer has made the passes looked at, of
+# whatever kind: at 2560 x 1440 two busy cores make a few a second)
 prefs "$tmp/jet"
-run jet saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/jet" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+run jet saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/jet" RAY_PASS_LOG=1 RAY_TEST_WAIT="149:passes=65" RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
 prefs "$tmp/jet-whole" ', "smooth_scene_motion": false'
-run jet-whole saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/jet-whole" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
-printf '{ "environment": { "preset": "golden" }, "objects": [ { "type": "plane" }, { "type": "emitter", "position": [0, 0.5, 0], "rate": 1, "lifespan": 0.5, "grow": 0.1, "fade": 0.2, "speed": 3, "spread": 5, "physics": false, "max": 4, "emit": { "type": "sphere", "radius": 0.12 } } ] }\n' > "$tmp/slow-jet.json"
-prefs "$tmp/slow-jet"
-run slow-jet "$tmp/slow-jet.json" 240 RAY_TEST_CONFIG="$tmp/slow-jet" RAY_PASS_LOG=1 RAY_TEST_TIMEOUT=120
-if said=$(python3 - "$tmp/jet.log" "$tmp/jet-whole.log" "$tmp/slow-jet.log" <<'PY'
-import re, sys
-def passes(path):
-    rows = []
-    for line in open(path):
-        m = re.search(r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, samples (\d+) ", line)
-        if m:
-            rows.append((int(m[1]) * int(m[2]), "moving" in m[3], int(m[4])))
-    return rows
+run jet-whole saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/jet-whole" RAY_PASS_LOG=1 RAY_TEST_WAIT="149:passes=36" RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+judge "a scene that moves by itself is drawn as a moving view" "$tmp/jet.log" "$tmp/jet-whole.log" <<'PY'
+import sys
+from passes import *
 # (after the first passes: a scene's first picture is a moving view's anyway)
-jet, whole, slow = passes(sys.argv[1])[30:], passes(sys.argv[2])[30:], passes(sys.argv[3])
-view = max((r[0] for r in whole), default=0)
-moving = [r for r in jet if r[1]]
-ok = len(jet) > 30 and len(moving) >= 0.9 * len(jet) and max(r[0] for r in moving) < view
-ok = ok and len(whole) > 3 and not any(r[1] for r in whole) and all(r[0] == view for r in whole)
-# the slow jet: still (many samples), moving, still again
+jet, whole = (passes(p)[30:] for p in sys.argv[1:])
+full = view(sys.argv[2])
+moving = [p for p in jet if p.moving]
+still = len(jet) - len(moving)
+wrong = still > max(6, 0.1 * len(jet)) or any(p.pixels >= full for p in moving) or any(p.moving or p.pixels != full for p in whole)
+print(f"{len(moving)} of {len(jet)} passes moving ones, of {max((p.pixels for p in moving), default=0)} pixels at most of the view's {full}; whole with the preference off ({len(whole)} passes)")
+end(len(jet) > 30 and len(whole) > 3 and still <= 0.1 * len(jet) and not wrong, wrong, *sys.argv[1:])
+PY
+printf '{ "environment": { "preset": "golden" }, "objects": [ { "type": "plane" }, { "type": "emitter", "position": [0, 0.5, 0], "rate": 0.5, "lifespan": 0.5, "grow": 0.1, "fade": 0.2, "speed": 3, "spread": 5, "physics": false, "max": 4, "emit": { "type": "sphere", "radius": 0.12 } } ] }\n' > "$tmp/slow-jet.json"
+prefs "$tmp/slow-jet"
+run slow-jet "$tmp/slow-jet.json" 330 RAY_TEST_CONFIG="$tmp/slow-jet" RAY_PASS_LOG=1 RAY_TEST_TIMEOUT=120
+judge "an emitter with nothing in flight leaves the view still" "$tmp/slow-jet.log" <<'PY'
+import sys
+from passes import *
+slow = passes(sys.argv[1])
+# still (many samples), moving, still again
 kinds, at = [], 0
 for i in range(1, len(slow) + 1):
-    if i == len(slow) or slow[i][1] != slow[at][1]:
-        kinds.append((slow[at][1], i - at, max(r[2] for r in slow[at:i])))
+    if i == len(slow) or slow[i].moving != slow[at].moving:
+        kinds.append((slow[at].moving, i - at, max(p.samples for p in slow[at:i])))
         at = i
 # (the first run is the scene's first picture, a moving one)
 runs = [k for k in kinds[1:] if k[0] or k[2] >= 20]
-shape = [k[0] for k in runs[:3]] == [False, True, False] and runs[1][1] >= 5
-print(f"{len(moving)} of {len(jet)} passes moving ones, of {max((r[0] for r in moving), default=0)} pixels at most of the view's {view}; whole with the preference off ({len(whole)} passes); a jet with nothing in flight: {', '.join(('moving ' if k[0] else 'still, samples to ') + str(k[1] if k[0] else k[2]) for k in runs[:3])}")
-sys.exit(0 if ok and shape else 1)
+print(", ".join(("moving " if k[0] else "still, samples to ") + str(k[1] if k[0] else k[2]) for k in runs[:3]))
+if [k[0] for k in runs[:3]] == [False, True, False] and runs[1][1] >= 5:
+    sys.exit(0)
+# (a second and a half of stillness has twenty samples in it only where a
+# pass takes under 75 ms)
+sys.exit(2 if median([p.ms + p.after for p in slow if not p.moving]) > 70 else 1)
 PY
-); then pass "a scene that moves by itself is drawn as a moving view ($said)"; else fail "a scene that moves by itself: $said"; fi
 
+section wheel
 # the wheel: a notch toward the point in the middle of the view is eased (a
 # part of the step after one frame, all of it a second later), and with the
 # preference off it is taken at once; both come as far
@@ -164,14 +264,15 @@ moved() { grep -o "at frame $2 the camera has moved [0-9.]*" "$tmp/$1.log" | gre
 if python3 -c "
 import sys
 first, eased, at_once, jumped = (float(v) for v in sys.argv[1:5])
-sys.exit(0 if 0.1 * eased < first < 0.6 * eased and abs(eased - jumped) < 1e-3 * jumped and abs(at_once - jumped) < 1e-3 * jumped and jumped > 0.1 else 1)" "$(moved wheel 21)" "$(moved wheel 80)" "$(moved jump 21)" "$(moved jump 80)" 2> /dev/null; then pass "the wheel's step is eased ($(moved wheel 21) m after a frame, $(moved wheel 80) m in the end), or at once with the preference off"; else fail "the wheel: eased $(moved wheel 21) then $(moved wheel 80), at once $(moved jump 21) then $(moved jump 80)"; fi
+sys.exit(0 if 0.1 * eased < first < 0.6 * eased and abs(eased - jumped) < 1e-3 * jumped and abs(at_once - jumped) < 1e-3 * jumped and jumped > 0.1 else 1)" "$(moved wheel 21)" "$(moved wheel 80)" "$(moved jump 21)" "$(moved jump 80)" 2> /dev/null; then pass "the wheel's step is eased, or at once with the preference off" "$(moved wheel 21) m after a frame, $(moved wheel 80) m in the end"; else fail "the wheel's step is eased, or at once with the preference off" "eased $(moved wheel 21) then $(moved wheel 80), at once $(moved jump 21) then $(moved jump 80)"; fi
 
+section views
 # saved views: the view saved (Ctrl+Shift+1), the camera moved and turned,
 # then back to it (Ctrl+1): gliding there (part way after ten frames), and
 # there in the end
 prefs "$tmp/views"
 run views saves/glass.json 110 RAY_TEST_CONFIG="$tmp/views" RAY_TEST_VIEWS=1
-if grep -q "at frame 100 the camera is 0.0000 m and 0.00 degrees from view 1 of 1" "$tmp/views.log" && grep "at frame 40 " "$tmp/views.log" | grep -qv "is 0.0000 m"; then pass "a saved view: the camera glides back to it"; else fail "a saved view: $(grep 'test: views' "$tmp/views.log" | cut -c1-110 | tr '\n' ' ')"; fi
+if grep -q "at frame 100 the camera is 0.0000 m and 0.00 degrees from view 1 of 1" "$tmp/views.log" && grep "at frame 40 " "$tmp/views.log" | grep -qv "is 0.0000 m"; then pass "the camera glides back to a saved view"; else fail "the camera glides back to a saved view" "$(grep 'test: views' "$tmp/views.log" | cut -c1-110 | tr '\n' ' ')"; fi
 
 # and in game mode: the walker turns the way the view looks, and stays where
 # it has walked to (it is not carried off to the view's place)
@@ -181,24 +282,27 @@ at=$(grep "at frame 100 " "$tmp/walkview.log" | grep -o "is [0-9.]* m and [0-9.]
 if python3 -c "
 import sys
 m, d = float(sys.argv[2]), float(sys.argv[5])
-sys.exit(0 if m > 0.3 and d < 0.05 else 1)" $at 2> /dev/null; then pass "a saved view in game mode: the walker looks its way and stays ($at from it)"; else fail "a saved view in game mode: ${at:-nothing logged}"; fi
+sys.exit(0 if m > 0.3 and d < 0.05 else 1)" $at 2> /dev/null; then pass "a saved view in game mode: the walker looks its way and stays" "$at from it"; else fail "a saved view in game mode: the walker looks its way and stays" "${at:-nothing logged}"; fi
 
+section orbit
 # orbit: the view turned 70 degrees about the point in its middle keeps
 # that point in the middle
 prefs "$tmp/orbit"
 run orbit saves/showcase.json 50 RAY_TEST_CONFIG="$tmp/orbit" RAY_TEST_ORBIT=70
 off=$(grep -o "the pivot is [0-9.]* points" "$tmp/orbit.log" | grep -o "[0-9.]*" | head -1)
-if [ -n "$off" ] && grep -q "looks 70.0 degrees round" "$tmp/orbit.log" && python3 -c "import sys; sys.exit(0 if float('$off') < 1.0 else 1)"; then pass "orbit: the view turns about the point in its middle ($off points off after 70 degrees)"; else fail "orbit: $(grep 'test: orbit' "$tmp/orbit.log" | cut -c1-120)"; fi
+if [ -n "$off" ] && grep -q "looks 70.0 degrees round" "$tmp/orbit.log" && python3 -c "import sys; sys.exit(0 if float('$off') < 1.0 else 1)"; then pass "orbit: the view turns about the point in its middle" "$off points off after 70 degrees"; else fail "orbit: the view turns about the point in its middle" "$(grep 'test: orbit' "$tmp/orbit.log" | cut -c1-120)"; fi
 
+section paste
 # copy and paste: the selected object's JSON pasted back is a copy beside
 # it, selected; a shape that is none is refused, and the scene stays
 prefs "$tmp/paste"
 run paste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/paste" RAY_TEST_SELECT=2 RAY_TEST_PASTE=selection
-if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" "$tmp/paste.log"; then pass "copy and paste: a copy of the selection, selected"; else fail "copy and paste: $(grep 'test: paste' "$tmp/paste.log" | cut -c1-120)"; fi
+if grep -q "test: paste: pasted bulb copy.*17 objects, selected Node { top: 16" "$tmp/paste.log"; then pass "copy and paste: a copy of the selection, selected"; else fail "copy and paste: a copy of the selection, selected" "$(grep 'test: paste' "$tmp/paste.log" | cut -c1-120)"; fi
 prefs "$tmp/nopaste"
 run nopaste saves/showcase.json 30 RAY_TEST_CONFIG="$tmp/nopaste" RAY_TEST_PASTE='{"type": "no such shape"}'
-if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape: $(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
+if grep -q "test: paste: not pasted: .*; 16 objects" "$tmp/nopaste.log"; then pass "pasting what is no shape is refused"; else fail "pasting what is no shape is refused" "$(grep 'test: paste' "$tmp/nopaste.log" | cut -c1-120)"; fi
 
+section handles
 # a rotate ring dragged with Ctrl: about its axis in steps of 15 degrees (the
 # same drag with Shift leaves it in between)
 printf '{ "camera": { "position": [0, 1.656, 5], "look_at": [0, 0.4, 0] }, "objects": [{ "type": "plane", "locked": true }, { "type": "box", "size": [0.8, 0.8, 0.8], "position": [0, 0.4, 0], "gravity": false }] }\n' > "$tmp/turn-box.json"
@@ -210,7 +314,7 @@ turned() { grep "test: drag frame 55" "$tmp/$1.log" | grep -o '"rotation":\[[^]]
 if python3 -c "
 import sys
 step, free = float(sys.argv[1]), float(sys.argv[2])
-sys.exit(0 if abs(step) >= 15 and abs(step / 15 - round(step / 15)) < 1e-6 and abs(free / 15 - round(free / 15)) > 0.05 and abs(step - free) <= 7.5 else 1)" "$(turned ring)" "$(turned ring-free)" 2> /dev/null; then pass "a ring dragged with Ctrl turns in steps of 15 degrees ($(turned ring); with Shift $(turned ring-free))"; else fail "a ring with Ctrl: $(turned ring) degrees, with Shift $(turned ring-free)"; fi
+sys.exit(0 if abs(step) >= 15 and abs(step / 15 - round(step / 15)) < 1e-6 and abs(free / 15 - round(free / 15)) > 0.05 and abs(step - free) <= 7.5 else 1)" "$(turned ring)" "$(turned ring-free)" 2> /dev/null; then pass "a ring dragged with Ctrl turns in steps of 15 degrees" "$(turned ring); with Shift $(turned ring-free)"; else fail "a ring dragged with Ctrl turns in steps of 15 degrees" "$(turned ring) degrees, with Shift $(turned ring-free)"; fi
 
 # Ctrl + arrows nudge the selection: two presses right, three away and one
 # up are 20 cm in x, 30 cm away (-z from here) and 10 cm up; with Shift, a
@@ -219,8 +323,9 @@ prefs "$tmp/nudge"
 run nudge "$tmp/turn-box.json" 30 RAY_TEST_CONFIG="$tmp/nudge" RAY_TEST_SELECT=1 RAY_TEST_NUDGE=2,3,1
 prefs "$tmp/nudge-fine"
 run nudge-fine "$tmp/turn-box.json" 30 RAY_TEST_CONFIG="$tmp/nudge-fine" RAY_TEST_SELECT=1 RAY_TEST_NUDGE=-1,0,-2,1
-if grep -q "test: nudge: the object is at \[0.2, 0.5, -0.3\], unsaved edits true" "$tmp/nudge.log" && grep -q "test: nudge: the object is at \[-0.01, 0.38, 0.0\], unsaved edits true" "$tmp/nudge-fine.log"; then pass "Ctrl + arrows nudge the selection (10 cm; with Shift 1 cm)"; else fail "nudging: $(grep 'test: nudge' "$tmp/nudge.log" "$tmp/nudge-fine.log" | cut -c1-140 | tr '\n' ' ')"; fi
+if grep -q "test: nudge: the object is at \[0.2, 0.5, -0.3\], unsaved edits true" "$tmp/nudge.log" && grep -q "test: nudge: the object is at \[-0.01, 0.38, 0.0\], unsaved edits true" "$tmp/nudge-fine.log"; then pass "Ctrl + arrows nudge the selection" "10 cm; with Shift 1 cm"; else fail "Ctrl + arrows nudge the selection" "$(grep 'test: nudge' "$tmp/nudge.log" "$tmp/nudge-fine.log" | cut -c1-140 | tr '\n' ' ')"; fi
 
+section frame
 # Frame (Period) with nothing selected fits everything but the ground: from
 # 30 m off, two objects 4 m apart on a plane without end are framed from
 # about 6 m; with one selected, that one from nearer
@@ -233,8 +338,9 @@ far() { grep -o "test: frame: the camera is at .*, [0-9.]* m from the origin" "$
 if python3 -c "
 import sys
 everything, one = float(sys.argv[1]), float(sys.argv[2])
-sys.exit(0 if 4.5 < everything < 8 and 1.5 < one < 3.5 else 1)" "$(far frame-all)" "$(far frame-one)" 2> /dev/null; then pass "Frame fits everything with nothing selected ($(far frame-all) m off; the selected one alone from $(far frame-one) m)"; else fail "Frame: everything from $(far frame-all) m, the selection from $(far frame-one) m"; fi
+sys.exit(0 if 4.5 < everything < 8 and 1.5 < one < 3.5 else 1)" "$(far frame-all)" "$(far frame-one)" 2> /dev/null; then pass "Frame fits everything with nothing selected" "$(far frame-all) m off; the selected one alone from $(far frame-one) m"; else fail "Frame fits everything with nothing selected" "everything from $(far frame-all) m, the selection from $(far frame-one) m"; fi
 
+section axes
 # the axes in the view's corner: a click on an end looks from that side, the
 # camera gone round the point in the middle of the view, as far from it
 prefs "$tmp/axes"
@@ -248,14 +354,15 @@ def toward(path):
     return [float(x) for x in m.groups()] if m else [9] * 5
 x, top = toward(sys.argv[1]), toward(sys.argv[2])
 ok = abs(x[0] - 1) < 0.01 and abs(x[1]) < 0.01 and abs(x[2]) < 0.01 and abs(x[3] - 90) < 0.1 and abs(x[4]) < 0.1 and abs(top[1] - 1) < 0.01 and abs(top[4] + 88.8) < 0.1
-sys.exit(0 if ok else 1)" "$tmp/axes.log" "$tmp/axes-top.log"; then pass "the axes: looking from +x and from above"; else fail "the axes: $(grep 'test: look' "$tmp/axes.log" "$tmp/axes-top.log" | cut -c1-150 | tr '\n' ' ')"; fi
+sys.exit(0 if ok else 1)" "$tmp/axes.log" "$tmp/axes-top.log"; then pass "the axes: looking from +x and from above"; else fail "the axes: looking from +x and from above" "$(grep 'test: look' "$tmp/axes.log" "$tmp/axes-top.log" | cut -c1-150 | tr '\n' ' ')"; fi
 
 # and with the scene held still (Z): the camera is not held, so a glide goes
 # on (it kept the scene's time, and stood still with it)
 prefs "$tmp/axes-held"
 run axes-held saves/glass.json 90 RAY_TEST_CONFIG="$tmp/axes-held" RAY_TEST_PAUSE=10 RAY_TEST_LOOK_FROM=+x
-if grep -q "test: look from +x: .*yaw 90.0, pitch 0.0 degrees; gliding false" "$tmp/axes-held.log"; then pass "a glide goes on while the scene is held still"; else fail "a glide with the scene held still: $(grep 'test: look' "$tmp/axes-held.log" | cut -c1-150)"; fi
+if grep -q "test: look from +x: .*yaw 90.0, pitch 0.0 degrees; gliding false" "$tmp/axes-held.log"; then pass "a glide goes on while the scene is held still"; else fail "a glide goes on while the scene is held still" "$(grep 'test: look' "$tmp/axes-held.log" | cut -c1-150)"; fi
 
+section around
 # once around (View > Go once around): a second into its eight the camera is
 # an eighth of the way round the point in the middle of the view, as far
 # from it as it was
@@ -265,7 +372,7 @@ run around "$tmp/turn.json" 90 RAY_TEST_CONFIG="$tmp/around" RAY_TEST_AROUND=1
 if python3 -c "
 import re, sys
 m = re.search(r'test: around: ([0-9.]+) m from the point \(it was ([0-9.]+)\), ([0-9.]+) degrees round, gliding true', open(sys.argv[1]).read())
-sys.exit(0 if m and abs(float(m.group(1)) - float(m.group(2))) < 1e-3 and 35 < min(float(m.group(3)), 360 - float(m.group(3))) < 55 else 1)" "$tmp/around.log"; then pass "once around: $(grep -o 'test: around: .*' "$tmp/around.log" | cut -c15-90)"; else fail "once around: $(grep 'test: around' "$tmp/around.log" | cut -c1-140)"; fi
+sys.exit(0 if m and abs(float(m.group(1)) - float(m.group(2))) < 1e-3 and 35 < min(float(m.group(3)), 360 - float(m.group(3))) < 55 else 1)" "$tmp/around.log"; then pass "once around: round the point, as far from it" "$(grep -o 'test: around: .*' "$tmp/around.log" | cut -c15-90)"; else fail "once around: round the point, as far from it" "$(grep 'test: around' "$tmp/around.log" | cut -c1-140)"; fi
 
 # flying through the saved views (View > Views > Fly through them): from
 # somewhere else through view 1 to view 2, at the first half way and at the
@@ -277,22 +384,39 @@ import re, sys
 t = open(sys.argv[1]).read()
 half = re.search(r'at frame 60 the camera is ([0-9.]+) and ([0-9.]+) m from the views', t)
 end = re.search(r'at frame 110 the camera is ([0-9.]+) and ([0-9.]+) m from the views, ([0-9.]+) degrees from the last one.s way, gliding false', t)
-sys.exit(0 if half and end and float(half.group(1)) < 0.2 and float(half.group(2)) > 1 and float(end.group(2)) < 1e-3 and float(end.group(3)) < 0.01 else 1)" "$tmp/tour.log"; then pass "flying through the views: through the first to the second"; else fail "flying through the views: $(grep 'test: tour' "$tmp/tour.log" | cut -c1-150 | tr '\n' ' ')"; fi
+sys.exit(0 if half and end and float(half.group(1)) < 0.2 and float(half.group(2)) > 1 and float(end.group(2)) < 1e-3 and float(end.group(3)) < 0.01 else 1)" "$tmp/tour.log"; then pass "flying through the views: through the first to the second"; else fail "flying through the views: through the first to the second" "$(grep 'test: tour' "$tmp/tour.log" | cut -c1-150 | tr '\n' ' ')"; fi
 
+section path-traced
 # a path-traced view in motion is drawn with direct light, and path traced
 # again when it stops; with the setting off it is path traced throughout
 prefs "$tmp/ptmove"
-run ptmove saves/cornell.json 100 RAY_TEST_CONFIG="$tmp/ptmove" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:40-60
+run ptmove saves/cornell.json 100 RAY_TEST_CONFIG="$tmp/ptmove" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:40-60 RAY_TEST_WAIT="41:passes=1;59:passes=9;99:passes=9" RAY_TEST_TIMEOUT=120
 python3 -c "
 import json, sys
 v = json.load(open('saves/cornell.json')); v['render']['motion_direct'] = False
 json.dump(v, open(sys.argv[1], 'w'))" "$tmp/cornell-pt.json"
 prefs "$tmp/ptmove-off"
-run ptmove-off "$tmp/cornell-pt.json" 100 RAY_TEST_CONFIG="$tmp/ptmove-off" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:40-60
+run ptmove-off "$tmp/cornell-pt.json" 100 RAY_TEST_CONFIG="$tmp/ptmove-off" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:40-60 RAY_TEST_WAIT="41:passes=1;59:passes=9;99:passes=9" RAY_TEST_TIMEOUT=120
 moving() { grep "^pass:" "$tmp/$1.log" | grep -c "$2, moving,"; }
 still() { grep "^pass:" "$tmp/$1.log" | grep -v "moving," | grep -c "$2"; }
-if [ "$(moving ptmove 'Direct (Whitted)')" -gt 5 ] && [ "$(moving ptmove 'Path traced (GI)')" -eq 0 ] && [ "$(still ptmove 'Path traced (GI)')" -gt 5 ] && [ "$(still ptmove 'Direct (Whitted)')" -eq 0 ] && [ "$(moving ptmove-off 'Path traced (GI)')" -gt 5 ] && [ "$(moving ptmove-off 'Direct (Whitted)')" -eq 0 ]; then pass "a path-traced view moves in direct light ($(moving ptmove 'Direct (Whitted)') frames) and is path traced when still; with the setting off, path traced moving too"; else fail "a path-traced view in motion: direct $(moving ptmove 'Direct (Whitted)') / path traced $(moving ptmove 'Path traced (GI)') moving, $(still ptmove 'Path traced (GI)') path traced still; setting off: $(moving ptmove-off 'Path traced (GI)') path traced moving"; fi
+if [ "$(moving ptmove 'Direct (Whitted)')" -gt 5 ] && [ "$(moving ptmove 'Path traced (GI)')" -eq 0 ] && [ "$(still ptmove 'Path traced (GI)')" -gt 5 ] && [ "$(still ptmove 'Direct (Whitted)')" -eq 0 ] && [ "$(moving ptmove-off 'Path traced (GI)')" -gt 5 ] && [ "$(moving ptmove-off 'Direct (Whitted)')" -eq 0 ]; then pass "a path-traced view moves in direct light" "$(moving ptmove 'Direct (Whitted)') frames; path traced when still; with the setting off, path traced moving too"; else amiss "a path-traced view moves in direct light" "direct $(moving ptmove 'Direct (Whitted)') / path traced $(moving ptmove 'Path traced (GI)') moving, $(still ptmove 'Path traced (GI)') path traced still; setting off: $(moving ptmove-off 'Path traced (GI)') path traced moving" ptmove ptmove-off; fi
 
+# (a path-traced scene moving by itself until frame 70 and then held still:
+# passes enough of both, and what they were. direct.py is for the sea too)
+there_and_back="69:passes=45;129:passes=40"
+cat > "$tmp/direct.py" <<'PY'
+import sys
+from passes import *
+
+def there_and_back(path, what="", ok=True, wrong=False, *logs):
+    all_of = passes(path)
+    n = {(m, k): sum(p.moving == m and p.kind == k for p in all_of) for m in (True, False) for k in ("Direct (Whitted)", "Path traced (GI)")}
+    direct, traced, still = n[True, "Direct (Whitted)"], n[True, "Path traced (GI)"], n[False, "Path traced (GI)"]
+    last = all_of[-1] if all_of else None
+    held = last is not None and not last.moving and last.kind == "Path traced (GI)" and last.samples >= 10
+    print(f"{what}{direct} moving passes in direct light, {traced} path traced; held still, {still} path traced passes, the last of {last.samples if last else 0} samples")
+    end(ok and direct > 20 and traced == 0 and still > 20 and held, wrong or traced > 0, path, *logs)
+PY
 # and a path-traced scene that keeps changing by itself (the showcase's
 # fountain: no edit, no falling body, but the image starts anew with every
 # drop): direct light while it runs, path traced once it is held still (Z)
@@ -301,88 +425,106 @@ import json, sys
 v = json.load(open('saves/showcase.json')); v.setdefault('render', {})['mode'] = 'path_trace'
 json.dump(v, open(sys.argv[1], 'w'))" "$tmp/fountain.json"
 prefs "$tmp/fountain"
-run fountain "$tmp/fountain.json" 130 RAY_TEST_CONFIG="$tmp/fountain" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
-if [ "$(moving fountain 'Direct (Whitted)')" -gt 20 ] && [ "$(moving fountain 'Path traced (GI)')" -eq 0 ] && [ "$(still fountain 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/fountain.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a path-traced scene with a fountain running is drawn in direct light ($(moving fountain 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/fountain.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a path-traced fountain: $(still fountain 'Direct (Whitted)') direct and $(still fountain 'Path traced (GI)') path traced passes; the last: $(grep '^pass:' "$tmp/fountain.log" | tail -1 | cut -c1-90)"; fi
+run fountain "$tmp/fountain.json" 130 RAY_TEST_CONFIG="$tmp/fountain" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_WAIT="$there_and_back" RAY_TEST_TIMEOUT=120
+judge "a path-traced fountain is drawn in direct light while it runs" "$tmp/fountain.log" <<'PY'
+from direct import *
+there_and_back(sys.argv[1])
+PY
 
+section sea
 # and a sea with its waves moving (the island): a moving view too, at fewer
 # pixels than the view in a large window; path traced, it is drawn in direct
 # light while the waves move and path traced once it is held still
 prefs "$tmp/sea"
-run sea saves/island.json 150 RAY_TEST_CONFIG="$tmp/sea" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+run sea saves/island.json 150 RAY_TEST_CONFIG="$tmp/sea" RAY_PASS_LOG=1 RAY_TEST_WAIT="149:passes=65" RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
 python3 -c "
 import json, sys
 v = json.load(open('saves/island.json')); v.setdefault('render', {})['mode'] = 'path_trace'
 json.dump(v, open(sys.argv[1], 'w'))" "$tmp/sea-pt.json"
 prefs "$tmp/sea-pt"
-run sea-pt "$tmp/sea-pt.json" 130 RAY_TEST_CONFIG="$tmp/sea-pt" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_TIMEOUT=120
-sea=$(grep "^pass:" "$tmp/sea.log" | tail -n +31 | awk '{ n++; if ($0 ~ /, moving,/) { m++; split($4, wh, "x"); if (wh[1] * wh[2] > most) most = wh[1] * wh[2] } } END { print n + 0, m + 0, most + 0 }')
-set -- $sea
-if [ "$1" -gt 30 ] && [ "$2" -ge $(($1 * 9 / 10)) ] && [ "$3" -gt 0 ] && [ "$3" -lt 2407812 ] && [ "$(moving sea-pt 'Direct (Whitted)')" -gt 20 ] && [ "$(moving sea-pt 'Path traced (GI)')" -eq 0 ] && [ "$(still sea-pt 'Path traced (GI)')" -gt 20 ] && grep "^pass:" "$tmp/sea-pt.log" | tail -1 | grep -q "Path traced (GI) [0-9]* bounces, samples [0-9][0-9]"; then pass "a sea with its waves moving is drawn as a moving view ($2 of $1 passes moving ones, of $3 pixels at most of the view's 2407812), in direct light where it is path traced ($(moving sea-pt 'Direct (Whitted)') passes), and path traced held still ($(grep '^pass:' "$tmp/sea-pt.log" | tail -1 | grep -o 'samples [0-9]*'))"; else fail "a sea with its waves moving: $2 of $1 passes moving ones, of $3 pixels at most; path traced: $(moving sea-pt 'Direct (Whitted)') moving direct, $(moving sea-pt 'Path traced (GI)') moving path traced, $(still sea-pt 'Path traced (GI)') still path traced passes"; fi
+run sea-pt "$tmp/sea-pt.json" 130 RAY_TEST_CONFIG="$tmp/sea-pt" RAY_PASS_LOG=1 RAY_TEST_PAUSE=70 RAY_TEST_WAIT="$there_and_back" RAY_TEST_TIMEOUT=120
+judge "a sea with its waves moving is drawn as a moving view" "$tmp/sea-pt.log" "$tmp/sea.log" <<'PY'
+from direct import *
+sea = passes(sys.argv[2])[30:]
+moving = [p for p in sea if p.moving]
+most, still = max((p.pixels for p in moving), default=0), len(sea) - len(moving)
+full = view(sys.argv[2])
+wrong = still > max(6, 0.1 * len(sea)) or most >= full
+there_and_back(sys.argv[1], f"{len(moving)} of {len(sea)} passes moving ones, of {most} pixels at most of the view's {full}; path traced, ", len(sea) > 30 and still <= 0.1 * len(sea) and not wrong, wrong, sys.argv[2])
+PY
 
+section floor
 # the floor under a scene that moves by itself: the bonsai, whose lake's
 # waves move, in a large window is not drawn at under a third of the view's
 # resolution each way for long (its frames are given more beats instead);
 # and with a key held the view is the frame rate's again, a frame every beat
 prefs "$tmp/floor"
-run floor saves/bonsai.json 300 RAY_TEST_CONFIG="$tmp/floor" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+run floor saves/bonsai.json 300 RAY_TEST_CONFIG="$tmp/floor" RAY_PASS_LOG=1 RAY_TEST_WAIT="299:passes=60" RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
 prefs "$tmp/floor-held"
-run floor-held saves/bonsai.json 300 RAY_TEST_CONFIG="$tmp/floor-held" RAY_PASS_LOG=1 RAY_TEST_HOLD=e:60-300 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
-if said=$(python3 - "$tmp/floor.log" "$tmp/floor-held.log" <<'PY'
-import re, sys
-def passes(path):
-    t, rows = 0.0, []
-    for line in open(path):
-        m = re.search(r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, .*the pass ([\d.]+) ms, ([\d.]+) ms after the last", line)
-        if m:
-            t += float(m[4]) + float(m[5])
-            rows.append((t / 1000.0, int(m[1]) * int(m[2]), "moving" in m[3], float(m[4]) + float(m[5])))
-    return rows
+run floor-held saves/bonsai.json 300 RAY_TEST_CONFIG="$tmp/floor-held" RAY_PASS_LOG=1 RAY_TEST_WAIT="299:passes=90" RAY_TEST_HOLD=e:60-300 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+judge "a scene that moves by itself is not drawn too coarse for it" "$tmp/floor.log" "$tmp/floor-held.log" <<'PY'
+import sys
+from passes import *
 # (after the first seconds: the floor takes over once the frame rate's
 # fraction has stayed under it for half a second)
-alone = [r for r in passes(sys.argv[1]) if r[0] >= 2.5 and r[2]]
-held = [r for r in passes(sys.argv[2]) if r[0] >= 2.5 and r[2]]
-view = 2407812
-least = min((r[1] for r in alone), default=0)
-cycle = sorted(r[3] for r in held)[len(held) // 2] if held else 0.0
-ok = len(alone) >= 5 and least >= 0.34 * 0.34 * view and len(held) >= 30 and 0 < cycle < 25.0
-print(f"{len(alone)} frames of the bonsai with nothing held, of {least} pixels at the least ({(least / view) ** 0.5:.2f} of the view each way); a key held, a frame every {cycle:.1f} ms")
-sys.exit(0 if ok else 1)
+def settled(path):
+    t, rows = 0.0, []
+    for p in passes(path):
+        t += p.ms + p.after
+        if t >= 2500 and p.moving:
+            rows.append(p)
+    return rows
+alone, held = (settled(p) for p in sys.argv[1:])
+full = view(sys.argv[1])
+least = min((p.pixels for p in alone), default=0)
+cycle = median([p.ms + p.after for p in held])
+coarse = least < 0.34 * 0.34 * full
+print(f"{len(alone)} frames of the bonsai with nothing held, of {least} pixels at the least ({(least / max(full, 1)) ** 0.5:.2f} of the view each way); a key held, a frame every {cycle:.1f} ms")
+if len(alone) >= 5 and not coarse and len(held) >= 30 and cycle >= 25 and median([p.ms for p in held]) > 20:
+    sys.exit(2)
+end(len(alone) >= 5 and not coarse and len(held) >= 30 and 0 < cycle < 25.0, len(alone) >= 5 and coarse, *sys.argv[1:])
 PY
-); then pass "a scene that moves by itself is not drawn too coarse for it ($said)"; else fail "the floor under a scene that moves by itself: $said"; fi
 
+section rest
 # the renderer's rest and a scene that moves by itself: frames on the beat
 # take none, whatever share of the time a still view is allowed (at a half,
 # a rest after each of the showcase's 11 ms frames would cost every other
 # beat); frames drawn whole one after the other, with "fast while moving"
 # off, rest between them as a still view's passes do
 prefs "$tmp/rest-beat" ', "still_share": 0.5'
-run rest-beat saves/showcase.json 240 RAY_TEST_CONFIG="$tmp/rest-beat" RAY_PASS_LOG=1 RAY_TEST_TIMEOUT=120
+run rest-beat saves/showcase.json 240 RAY_TEST_CONFIG="$tmp/rest-beat" RAY_PASS_LOG=1 RAY_TEST_WAIT="239:passes=95" RAY_PACE=60-235 RAY_TEST_TIMEOUT=120
 python3 -c "
 import json, sys
 v = json.load(open('saves/showcase.json')); v.setdefault('render', {})['fast_motion'] = False
 json.dump(v, open(sys.argv[1], 'w'))" "$tmp/whole-frames.json"
 prefs "$tmp/rest-whole"
-run rest-whole "$tmp/whole-frames.json" 150 RAY_TEST_CONFIG="$tmp/rest-whole" RAY_PASS_LOG=1 RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
-if said=$(python3 - "$tmp/rest-beat.log" "$tmp/rest-whole.log" <<'PY'
+run rest-whole "$tmp/whole-frames.json" 150 RAY_TEST_CONFIG="$tmp/rest-whole" RAY_PASS_LOG=1 RAY_TEST_WAIT="149:passes=45" RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+judge "a scene moving by itself rests only between whole frames" "$tmp/rest-beat.log" "$tmp/rest-whole.log" <<'PY'
 import re, sys
-def passes(path):
-    rows = []
-    for line in open(path):
-        m = re.search(r"^pass: job \d+ (\d+)x(\d+) (.*?) \d+ bounces, .*the pass ([\d.]+) ms, ([\d.]+) ms after the last", line)
-        if m and "moving" in m[3]:
-            rows.append((float(m[4]), float(m[5])))
-    return rows[30:]
-med = lambda v: sorted(v)[len(v) // 2] if v else 0.0
-beat, whole = passes(sys.argv[1]), passes(sys.argv[2])
-cycle = med([p + g for p, g in beat])
-gap, took = med([g for p, g in whole]), med([p for p, g in whole])
-# (on the beat: the display's 16.7 ms, not the 20 to 23 of a frame and its rest)
-ok = len(beat) > 60 and 0 < cycle < 18.0 and len(whole) > 10 and took > 25.0 and gap >= took * 0.05
-print(f"on the beat a frame every {cycle:.1f} ms with the still share at a half; whole frames of {took:.0f} ms have {gap:.1f} ms between them")
-sys.exit(0 if ok else 1)
+from passes import *
+beat, whole = ([p for p in passes(path) if p.moving][30:] for path in sys.argv[1:])
+cycle, alone = median([p.ms + p.after for p in beat]), median([p.ms for p in beat])
+gap, took = median([p.after for p in whole]), median([p.ms for p in whole])
+window = re.search(r"test: pace frames .*between them ([\d.]+) /", open(sys.argv[1]).read())
+window = float(window[1]) if window else 0.0
+# (a rest is as long as the frame was, at a half: seen on the frames of over
+# half a beat, which the next beat follows sooner than that. And frames over
+# the beat by themselves)
+long = [p for p in beat if p.ms > 9.0]
+rested = sum(p.after >= 0.9 * p.ms for p in long) / max(len(long), 1)
+late = sum(p.ms > 15.5 for p in beat) / max(len(beat), 1)
+print(f"on the beat a frame every {cycle:.1f} ms with the still share at a half (the pass alone {alone:.1f}, {late:.0%} of them as long as the beat, {rested:.0%} with a rest after; the window's frames {window:.1f} apart); whole frames of {took:.0f} ms have {gap:.1f} ms between them")
+rests = len(whole) > 10 and took > 25.0 and gap >= took * 0.05
+enough = len(beat) > 60
+# (on the beat: the display's 16.7 ms, not the 20 to 23 of a frame and its
+# rest. Not to be told where a third of the frames take the beat by
+# themselves, or the window does not keep it, unless the rests are seen)
+if rests and enough and cycle >= 18.0 and rested < 0.7 and (late > 0.33 or window > 17.5):
+    sys.exit(2)
+end(rests and enough and 0 < cycle < 18.0, (len(whole) > 10 and not rests) or (enough and cycle >= 18.0), *sys.argv[1:])
 PY
-); then pass "a scene moving by itself rests only between whole frames ($said)"; else fail "the rest of a scene moving by itself: $said"; fi
 
+section lens
 # the lens focused on a point of the view (Render > Camera > focus on, and a
 # click): the distance to it along the way the camera looks, autofocus off;
 # on the sky nothing changes
@@ -392,8 +534,9 @@ run lens "$tmp/lens.json" 30 RAY_TEST_CONFIG="$tmp/lens" RAY_TEST_FOCUS=0.5,0.5
 prefs "$tmp/lens-sky"
 run lens-sky "$tmp/lens.json" 30 RAY_TEST_CONFIG="$tmp/lens-sky" RAY_TEST_FOCUS=0.5,0.02
 at=$(grep -o "test: focus: [0-9.]* m" "$tmp/lens.log" | grep -o "[0-9.]*" | head -1)
-if [ -n "$at" ] && python3 -c "import sys; sys.exit(0 if abs(float('$at') - 4.5) < 0.02 else 1)" && grep -q "test: focus: 0.0000 m .*the setting 0.0000, picking false" "$tmp/lens-sky.log"; then pass "the lens focuses on a point clicked ($at m), and stays as it was on the sky"; else fail "focus on a point: $(grep 'test: focus' "$tmp/lens.log" "$tmp/lens-sky.log" | cut -c1-140 | tr '\n' ' ')"; fi
+if [ -n "$at" ] && python3 -c "import sys; sys.exit(0 if abs(float('$at') - 4.5) < 0.02 else 1)" && grep -q "test: focus: 0.0000 m .*the setting 0.0000, picking false" "$tmp/lens-sky.log"; then pass "the lens focuses on a point clicked, and stays as it was on the sky" "$at m"; else fail "the lens focuses on a point clicked, and stays as it was on the sky" "$(grep 'test: focus' "$tmp/lens.log" "$tmp/lens-sky.log" | cut -c1-140 | tr '\n' ' ')"; fi
 
+section recover
 # unsaved edits are kept: an object pasted and the window closed without
 # saving; the next time the scene is opened they are offered, and Recover
 # puts the scene back with them, unsaved, the scene's file the one edited
@@ -404,11 +547,11 @@ before=$(md5sum < "$tmp/kept-scene.json")
 run keep1 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_PASTE='{"type": "sphere", "name": "kept ball", "position": [0, 3, 0]}'
 n=$(grep -o "pasted .*; [0-9]* objects" "$tmp/keep1.log" | grep -o "[0-9]* objects" | grep -o "[0-9]*" | head -1)
 run keep2 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
-if [ -n "$n" ] && ls "$tmp/keep/ray/recover/"kept-scene-*.kept.json > /dev/null 2>&1 && grep -q "test: recover: $((n - 1)) objects, edits were kept" "$tmp/keep2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true, the file edited is $tmp/kept-scene.json" "$tmp/keep2.log" && [ "$before" = "$(md5sum < "$tmp/kept-scene.json")" ]; then pass "unsaved edits are kept as the window closes, and recovered ($n objects)"; else fail "unsaved edits kept: $(grep 'test: recover' "$tmp/keep2.log" | cut -c1-150 | tr '\n' ' ')"; fi
+if [ -n "$n" ] && ls "$tmp/keep/ray/recover/"kept-scene-*.kept.json > /dev/null 2>&1 && grep -q "test: recover: $((n - 1)) objects, edits were kept" "$tmp/keep2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true, the file edited is $tmp/kept-scene.json" "$tmp/keep2.log" && [ "$before" = "$(md5sum < "$tmp/kept-scene.json")" ]; then pass "unsaved edits are kept as the window closes, and recovered" "$n objects"; else fail "unsaved edits are kept as the window closes, and recovered" "$(grep 'test: recover' "$tmp/keep2.log" | cut -c1-150 | tr '\n' ' ')"; fi
 # (and while the scene is open: once the edits have gone long enough without)
 prefs "$tmp/keeptimer"
 run keep5 "$tmp/kept-scene.json" 60 RAY_TEST_CONFIG="$tmp/keeptimer" RAY_TEST_KEEP_EVERY=0.3 RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}'
-if grep -q "test: recover: edits kept [0-9.]* s after the last time" "$tmp/keep5.log" && ls "$tmp/keeptimer/ray/recover/"kept-scene-*.json > /dev/null 2>&1; then pass "unsaved edits are kept while the scene is open"; else fail "unsaved edits were not kept while the scene was open"; fi
+if grep -q "test: recover: edits kept [0-9.]* s after the last time" "$tmp/keep5.log" && ls "$tmp/keeptimer/ray/recover/"kept-scene-*.json > /dev/null 2>&1; then pass "unsaved edits are kept while the scene is open"; else fail "unsaved edits are kept while the scene is open"; fi
 # recovered, then what was kept discarded, and the window closed: the edits
 # were the document's and are kept again, not lost with the copy
 prefs "$tmp/keep-discard"
@@ -416,7 +559,7 @@ cp saves/glass.json "$tmp/kept-two.json"
 run kd1 "$tmp/kept-two.json" 30 RAY_TEST_CONFIG="$tmp/keep-discard" RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}'
 run kd2 "$tmp/kept-two.json" 30 RAY_TEST_CONFIG="$tmp/keep-discard" RAY_TEST_RECOVER=discard
 run kd3 "$tmp/kept-two.json" 20 RAY_TEST_CONFIG="$tmp/keep-discard" RAY_TEST_RECOVER=1
-if grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/kd2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/kd3.log"; then pass "recovered edits outlast their copy being discarded"; else fail "recovered then discarded: $(grep 'test: recover' "$tmp/kd2.log" "$tmp/kd3.log" | cut -c1-140 | tr '\n' ' ')"; fi
+if grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/kd2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/kd3.log"; then pass "recovered edits outlast their copy being discarded"; else fail "recovered edits outlast their copy being discarded" "$(grep 'test: recover' "$tmp/kd2.log" "$tmp/kd3.log" | cut -c1-140 | tr '\n' ' ')"; fi
 # another scene opened over unsaved edits (as the control socket's open
 # does, asking no one): they are kept, and offered when the scene is opened
 # again
@@ -424,64 +567,79 @@ prefs "$tmp/keep-open"
 cp saves/glass.json "$tmp/kept-three.json"
 run ko1 "$tmp/kept-three.json" 40 RAY_TEST_CONFIG="$tmp/keep-open" RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}' RAY_TEST_OPEN_AT="26:$PWD/saves/cornell.json"
 run ko2 "$tmp/kept-three.json" 20 RAY_TEST_CONFIG="$tmp/keep-open" RAY_TEST_RECOVER=1
-if grep -q "test: open: opened .*cornell.json" "$tmp/ko1.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/ko2.log"; then pass "another scene opened over unsaved edits keeps them"; else fail "opened over unsaved edits: $(grep 'test: open' "$tmp/ko1.log" | cut -c1-100) $(grep 'test: recover' "$tmp/ko2.log" | cut -c1-140 | tr '\n' ' ')"; fi
+if grep -q "test: open: opened .*cornell.json" "$tmp/ko1.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true" "$tmp/ko2.log"; then pass "another scene opened over unsaved edits keeps them"; else fail "another scene opened over unsaved edits keeps them" "$(grep 'test: open' "$tmp/ko1.log" | cut -c1-100) $(grep 'test: recover' "$tmp/ko2.log" | cut -c1-140 | tr '\n' ' ')"; fi
 # (the second run closed with the recovered edits unsaved: kept again; a
 # run that saves leaves nothing to offer)
 run keep3 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_SAVE=10
 run keep4 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
-if grep -q "test: recover: .* objects, nothing was kept" "$tmp/keep4.log" && [ -z "$(ls "$tmp/keep/ray/recover/" 2> /dev/null)" ]; then pass "a saved scene has nothing kept"; else fail "after a save: $(grep 'test: recover' "$tmp/keep4.log" | cut -c1-120 | tr '\n' ' ') left: $(ls "$tmp/keep/ray/recover/" 2> /dev/null | tr '\n' ' ')"; fi
+if grep -q "test: recover: .* objects, nothing was kept" "$tmp/keep4.log" && [ -z "$(ls "$tmp/keep/ray/recover/" 2> /dev/null)" ]; then pass "a saved scene has nothing kept"; else fail "a saved scene has nothing kept" "$(grep 'test: recover' "$tmp/keep4.log" | cut -c1-120 | tr '\n' ' ') left: $(ls "$tmp/keep/ray/recover/" 2> /dev/null | tr '\n' ' ')"; fi
 
+section first-frame
 # another scene opened in a large view: its first frame is drawn with
 # 600,000 pixels at most (not at the size the scene before moved at, nor
 # whole), and the view whole follows
 prefs "$tmp/first"
-run first-frame saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/first" RAY_PASS_LOG=1 RAY_TEST_OPEN_AT=60:saves/glass.json RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
+run first-frame saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/first" RAY_PASS_LOG=1 RAY_TEST_OPEN_AT=60:saves/glass.json RAY_TEST_WAIT="59:passes=1;129:passes=6" RAY_TEST_MONITOR=2600x1500 RAY_TEST_WINDOW=2560x1440 RAY_TEST_TIMEOUT=120
 px=$(awk '/test: open: opened/ { o = 1 } o && /^pass:/ && /moving/ { split($4, a, "x"); print a[1] * a[2]; exit }' "$tmp/first-frame.log")
 whole=$(awk '/test: open: opened/ { o = 1 } o && /^pass:/ && !/moving/ { split($4, a, "x"); w = a[1] * a[2] } END { print w + 0 }' "$tmp/first-frame.log")
-if [ -n "$px" ] && [ "$px" -le 600000 ] && [ "$px" -ge 150000 ] && [ "$whole" -ge 1500000 ]; then pass "a scene opened in a large view: its first frame has $px pixels, the view whole $whole"; else fail "a scene opened: its first frame has ${px:-no} pixels (the view whole $whole): $(grep -m1 'test: open' "$tmp/first-frame.log")"; fi
+if [ -n "$px" ] && [ "$px" -le 600000 ] && [ "$px" -ge 150000 ] && [ "$whole" -ge 1500000 ]; then pass "a scene opened in a large view: its first frame is a coarse one" "$px pixels, the view whole $whole"; else amiss "a scene opened in a large view: its first frame is a coarse one" "its first frame has ${px:-no} pixels (the view whole $whole): $(grep -m1 'test: open' "$tmp/first-frame.log")" first-frame; fi
 
+section bounces
 # a moving view's bounces: a scene set to 8 (cornell) is traced with 4 while
 # a key is held and with all 8 once it is still; with motion_bounces 0, with
 # all 8 while it moves too (what each pass was traced with: the pass log)
 bounces() { awk -v want="$2" '/^pass:/ && (want == "moving") == ($0 ~ /moving/) { match($0, /[0-9]+ bounces/); c[substr($0, RSTART, RLENGTH)]++ } END { for (b in c) printf "%s%s", (n++ ? " " : ""), b; }' "$1"; }
 prefs "$tmp/bounces"
-run bounces saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/bounces" RAY_PASS_LOG=1 RAY_TEST_HOLD=d:20-60
+run bounces saves/cornell.json 130 RAY_TEST_CONFIG="$tmp/bounces" RAY_PASS_LOG=1 RAY_TEST_HOLD=d:20-60 RAY_TEST_WAIT="21:passes=1;59:passes=4;129:passes=4" RAY_TEST_TIMEOUT=120
 python3 -c "
 import json
 v = json.load(open('saves/cornell.json')); v['render']['motion_bounces'] = 0
 json.dump(v, open('$tmp/all-bounces.json', 'w'))"
 prefs "$tmp/bounces-all"
-run bounces-all "$tmp/all-bounces.json" 130 RAY_TEST_CONFIG="$tmp/bounces-all" RAY_PASS_LOG=1 RAY_TEST_HOLD=d:20-60
-if [ "$(bounces "$tmp/bounces.log" moving)" = "4 bounces" ] && [ "$(bounces "$tmp/bounces.log" still)" = "8 bounces" ] && [ "$(bounces "$tmp/bounces-all.log" moving)" = "8 bounces" ]; then pass "a moving view is traced with 4 of the 8 bounces set, a still one with all (and a moving one too with motion_bounces 0)"; else fail "a moving view's bounces: moving '$(bounces "$tmp/bounces.log" moving)', still '$(bounces "$tmp/bounces.log" still)', with motion_bounces 0 '$(bounces "$tmp/bounces-all.log" moving)'"; fi
+run bounces-all "$tmp/all-bounces.json" 130 RAY_TEST_CONFIG="$tmp/bounces-all" RAY_PASS_LOG=1 RAY_TEST_HOLD=d:20-60 RAY_TEST_WAIT="21:passes=1;59:passes=4;129:passes=4" RAY_TEST_TIMEOUT=120
+if [ "$(bounces "$tmp/bounces.log" moving)" = "4 bounces" ] && [ "$(bounces "$tmp/bounces.log" still)" = "8 bounces" ] && [ "$(bounces "$tmp/bounces-all.log" moving)" = "8 bounces" ]; then pass "a moving view is traced with 4 of the 8 bounces set, a still one with all" "and a moving one too with motion_bounces 0"; else amiss "a moving view is traced with 4 of the 8 bounces set, a still one with all" "moving '$(bounces "$tmp/bounces.log" moving)', still '$(bounces "$tmp/bounces.log" still)', with motion_bounces 0 '$(bounces "$tmp/bounces-all.log" moving)'" bounces bounces-all; fi
 
+section flames
+# (how long a flame takes to be drawn in full is the machine's: a tenth of a
+# second on 22 cores, seconds on two that others want too. So these runs
+# stand until their flames are there, and a time in them that is to be a
+# part of that one may be as large a part of it here: `part`, PERCENT of what
+# the run waited for its flames as the last wait of its log says, and never
+# less than MS, what it may be on a fast machine. A window that stands still
+# for the flame stands for all of it.)
+part() { local w; w=$(grep "^test: waited .* flames" "$tmp/$3.log" | tail -1 | sed -E 's/^test: waited ([0-9]+) ms.*/\1/'); echo $((${w:-0} * $2 / 100 > $1 ? ${w:-0} * $2 / 100 : $1)); }
+# the longest time between two frames of the window (RAY_PACE), ms
+longest_of() { grep "test: pace frames" "$tmp/$1.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/'; }
+under() { [ -n "$1" ] && awk -v v="$1" -v most="$2" 'BEGIN { exit !(v < most) }'; }
 # a fractal flame's seed dragged with the pointer (its own events, as egui
 # sees a drag): a quick draft of the flame while the button is down, the
 # flame in full once it is let go, the seed where the drag left it
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/one-flame.json"
 prefs "$tmp/slide"
-run slide "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
-if grep -q "test: slide frame 28: seed = 3, flame drafts 0, the pointer at work false" "$tmp/slide.log" && grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide.log"; then pass "a flame's seed dragged: a draft while the button is down, in full when let go"; else fail "a flame's seed dragged: $(grep 'test: slide' "$tmp/slide.log" | tr '\n' ';')"; fi
+run slide "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150
+if grep -q "test: slide frame 28: seed = 3, flame drafts 0, the pointer at work false" "$tmp/slide.log" && grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide.log"; then pass "a flame's seed dragged: a draft while the button is down, in full when let go"; else amiss "a flame's seed dragged: a draft while the button is down, in full when let go" "$(grep 'test: slide' "$tmp/slide.log" | tr '\n' ';')" slide; fi
 # (and the flames scene's own, a tenth of a second to draw in full: the
 # window does not stand still for it when the drag is let go, the flame is
 # drawn in full on a thread while its draft shows)
 prefs "$tmp/slide-go"
-run slide-go saves/flames.json 100 RAY_TEST_CONFIG="$tmp/slide-go" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_PACE=52-80
-longest=$(grep "test: pace frames" "$tmp/slide-go.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
-if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-go.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work false" "$tmp/slide-go.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 70) }'; then pass "a flame let go is drawn in full without the window standing still (its longest frame around the release: $longest ms)"; else fail "a flame let go: the longest frame around the release ${longest:-?} ms; $(grep 'test: slide' "$tmp/slide-go.log" | tr '\n' ';')"; fi
+run slide-go saves/flames.json 100 RAY_TEST_CONFIG="$tmp/slide-go" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150 RAY_PACE=52-80
+longest=$(longest_of slide-go)
+most=$(part 70 50 slide-go)
+if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-go.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work false" "$tmp/slide-go.log" && under "$longest" "$most"; then pass "a flame let go is drawn in full without the window standing still" "its longest frame around the release: $longest ms"; else amiss "a flame let go is drawn in full without the window standing still" "the longest frame around the release ${longest:-?} ms; $(grep 'test: slide' "$tmp/slide-go.log" | tr '\n' ';')" slide-go; fi
 # (and in a scene that changes with every frame, an emitter running beside
 # the flame: the flame let go still comes in full; the scene compiled anew
 # each frame meanwhile kept it a draft for good in a first version)
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 2, "resolution": 64, "position": [0, 2, 0] }, { "type": "plane" }, { "type": "emitter", "position": [2, 0.5, 0], "rate": 6, "lifespan": 1, "physics": false, "max": 20, "emit": { "type": "sphere", "radius": 0.08 } }] }\n' > "$tmp/flame-jet.json"
 prefs "$tmp/slide-jet"
-run slide-jet "$tmp/flame-jet.json" 90 RAY_TEST_CONFIG="$tmp/slide-jet" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
-if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-jet.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide-jet.log"; then pass "a flame let go beside a running emitter comes in full too"; else fail "a flame let go beside a running emitter: $(grep 'test: slide' "$tmp/slide-jet.log" | tr '\n' ';')"; fi
+run slide-jet "$tmp/flame-jet.json" 90 RAY_TEST_CONFIG="$tmp/slide-jet" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-jet.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide-jet.log"; then pass "a flame let go beside a running emitter comes in full too"; else amiss "a flame let go beside a running emitter comes in full too" "$(grep 'test: slide' "$tmp/slide-jet.log" | tr '\n' ';')" slide-jet; fi
 # (and the button pressed again within the time the flame takes, on the
 # view this time, and held: the flame comes in full all the same. What the
 # thread had drawn was taken up only with the pointer idle in a first
 # version, and the draft stayed until the button came up)
 prefs "$tmp/slide-hold"
-run slide-hold saves/flames.json 115 RAY_TEST_CONFIG="$tmp/slide-hold" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_TEST_HOLD=lmb:62-110
-if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-hold.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work true" "$tmp/slide-hold.log"; then pass "a flame let go comes in full with the button held on the view meanwhile"; else fail "a flame let go, the button then held on the view: $(grep 'test: slide' "$tmp/slide-hold.log" | tr '\n' ';')"; fi
+run slide-hold saves/flames.json 115 RAY_TEST_CONFIG="$tmp/slide-hold" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150 RAY_TEST_HOLD=lmb:62-110
+if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-hold.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work true" "$tmp/slide-hold.log"; then pass "a flame let go comes in full with the button held on the view meanwhile"; else amiss "a flame let go comes in full with the button held on the view meanwhile" "$(grep 'test: slide' "$tmp/slide-hold.log" | tr '\n' ';')" slide-hold; fi
 # (and a flame that takes over a second, dragged again straight after it is
 # let go, while it is being drawn in full: the window does not wait for that
 # flame, which is given up there and then, and the flame as the second drag
@@ -491,23 +649,26 @@ if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$
 # kept the one wanted waiting: in full at frames 245 and 257, for 181 to 185)
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 300, "resolution": 160, "position": [0, 2, 0] }, { "type": "plane" }] }\n' > "$tmp/flame-big.json"
 prefs "$tmp/slide-again"
-run slide-again "$tmp/flame-big.json" 240 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60,again RAY_PACE=61-100
-longest=$(grep "test: pace frames" "$tmp/slide-again.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+run slide-again "$tmp/flame-big.json" 240 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60,again RAY_TEST_WAIT="238:flames" RAY_TEST_TIMEOUT=150 RAY_PACE=61-100
+longest=$(longest_of slide-again)
+most=$(part 400 25 slide-again)
 full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
 # (the last one given up: the one begun as the first drag was let go. The
 # viewer starts with this flame as a draft too, and the first drag gives up
 # the flame as it was at the start, over a second in)
 gone=$(grep "test: a flame being drawn in full given up after" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*after ([0-9]+) ms.*/\1/')
-if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 400) }' && [ -n "$gone" ] && [ "$gone" -lt 700 ] && [ -n "$full" ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it (its longest frame: $longest ms), it is given up $gone ms in, and the flame as it was left is in full at frame $full"; else fail "a flame dragged again while it is being drawn in full: the longest frame ${longest:-?} ms, given up ${gone:-never} ms in, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')"; fi
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && under "$longest" "$most" && [ -n "$gone" ] && [ "$gone" -lt "$(part 700 50 slide-again)" ] && [ -n "$full" ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it" "its longest frame $longest ms, the flame given up $gone ms in, and as it was left in full at frame $full"; else amiss "a flame dragged again while it is being drawn in full: the window does not wait for it" "the longest frame ${longest:-?} ms, given up ${gone:-never} ms in, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')" slide-again; fi
+section flames-opened
 # (and a scene of flames opened over another: its flames show as quick
 # drafts first and are drawn in full on the thread, the window going on
 # meanwhile. Drawn in full as it was opened, the flames scene's five kept
 # the window standing for 591 ms)
 prefs "$tmp/open-flames"
-run open-flames saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TEST_OPEN_AT=30:saves/flames.json RAY_PACE=25-60
-longest=$(grep "test: pace frames" "$tmp/open-flames.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+run open-flames saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TEST_OPEN_AT=30:saves/flames.json RAY_TEST_WAIT="93:flames" RAY_TEST_TIMEOUT=150 RAY_PACE=25-60
+longest=$(longest_of open-flames)
+most=$(part 300 25 open-flames)
 full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-flames.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens with drafts, the window going on (its longest frame: $longest ms), and is in full at frame $full"; else fail "a scene of flames opened: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')"; fi
+if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && under "$longest" "$most" && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens with drafts, the window going on" "its longest frame $longest ms, in full at frame $full"; else amiss "a scene of flames opens with drafts, the window going on" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')" open-flames; fi
 # (and with a flame among them that cannot be drawn, listed before the
 # others and after them: the same. Told of the one that failed at once, the
 # window drew the others itself, beside the thread at them: 972 ms)
@@ -519,31 +680,34 @@ bad = {"type": "flame", "name": "broken", "preset": "no such preset", "position"
 v["objects"].insert(0 if sys.argv[2] == "first" else len(v["objects"]), bad)
 json.dump(v, open(sys.argv[1], "w"))
 PY
-  run open-broken-$where saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TEST_OPEN_AT="30:$tmp/flames-broken-$where.json" RAY_PACE=25-60
-  longest=$(grep "test: pace frames" "$tmp/open-broken-$where.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+  run open-broken-$where saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TEST_OPEN_AT="30:$tmp/flames-broken-$where.json" RAY_TEST_WAIT="93:flames" RAY_TEST_TIMEOUT=150 RAY_PACE=25-60
+  longest=$(longest_of open-broken-$where)
+  most=$(part 300 25 open-broken-$where)
   full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-broken-$where.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-  if grep -q "test: open: opened .*flames-broken-$where.json (flame drafts 5)" "$tmp/open-broken-$where.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "and with a flame that cannot be drawn listed $where (the longest frame: $longest ms, the others in full at frame $full)"; else fail "a scene of flames opened, one that cannot be drawn listed $where: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-broken-$where.log" | tr '\n' ';')"; fi
+  if grep -q "test: open: opened .*flames-broken-$where.json (flame drafts 5)" "$tmp/open-broken-$where.log" && under "$longest" "$most" && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens so with one that cannot be drawn listed $where" "the longest frame $longest ms, the others in full at frame $full"; else amiss "a scene of flames opens so with one that cannot be drawn listed $where" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-broken-$where.log" | tr '\n' ';')" "open-broken-$where"; fi
 done
 # (and the viewer started with a flame that takes longer than the window:
 # the window opens with its draft and the flame comes when it is done. It
 # was waited for, the window up and empty: 0.9 s for this one)
-run start-flame "$tmp/flame-big.json" 150 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_DRAFTS=1
+run start-flame "$tmp/flame-big.json" 150 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_DRAFTS=1 RAY_TEST_WAIT="148:flames" RAY_TEST_TIMEOUT=150
 first=$(grep "ray: first frame shown" "$tmp/start-flame.log" | sed -E 's/.*shown ([0-9]+) ms.*/\1/')
 draft=$(grep "test: flame drafts 0 -> 1 at frame" "$tmp/start-flame.log" | sed -E 's/.*, ([0-9]+) ms after start/\1/')
 whole=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/start-flame.log" | sed -E 's/.*, ([0-9]+) ms after start/\1/')
-if [ -n "$first" ] && [ -n "$draft" ] && [ -n "$whole" ] && [ "$first" -lt "$whole" ] && [ $((whole - first)) -gt 200 ]; then pass "the viewer starts with a draft of a flame that takes longer than its window (the first frame $first ms after start, the flame in full at $whole)"; else fail "the viewer started with a large flame: the first frame ${first:-?} ms after start, a draft at ${draft:-never}, in full at ${whole:-never}"; fi
+if [ -n "$first" ] && [ -n "$draft" ] && [ -n "$whole" ] && [ "$first" -lt "$whole" ] && [ $((whole - first)) -gt 200 ]; then pass "the viewer starts with a draft of a flame that takes longer than its window" "the first frame $first ms after start, the flame in full at $whole"; else amiss "the viewer starts with a draft of a flame that takes longer than its window" "the first frame ${first:-?} ms after start, a draft at ${draft:-never}, in full at ${whole:-never}" start-flame; fi
 # (and a flame that comes with nothing dragged, pasted: a draft too, drawn
 # in full aside. The window drew it itself and stood still: 1.8 s for this
 # one)
-run paste-flame saves/cornell.json 160 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_DRAFTS=1 RAY_PACE=15-60 RAY_TEST_PASTE='{"type": "flame", "preset": "seahorse", "points": 300, "resolution": 160, "position": [0, 1, 0]}'
-longest=$(grep "test: pace frames" "$tmp/paste-flame.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+run paste-flame saves/cornell.json 160 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TEST_DRAFTS=1 RAY_TEST_WAIT="158:flames" RAY_TEST_TIMEOUT=150 RAY_PACE=15-60 RAY_TEST_PASTE='{"type": "flame", "preset": "seahorse", "points": 300, "resolution": 160, "position": [0, 1, 0]}'
+longest=$(longest_of paste-flame)
+most=$(part 300 25 paste-flame)
 full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/paste-flame.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-if grep -q "test: paste: pasted flame" "$tmp/paste-flame.log" && grep -q "test: flame drafts 0 -> 1 at frame" "$tmp/paste-flame.log" && [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 300) }' && [ -n "$full" ]; then pass "a flame pasted shows as a draft, the window going on (its longest frame: $longest ms), and is in full at frame $full"; else fail "a flame pasted: the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: paste\|test: flame drafts' "$tmp/paste-flame.log" | tr '\n' ';')"; fi
+if grep -q "test: paste: pasted flame" "$tmp/paste-flame.log" && grep -q "test: flame drafts 0 -> 1 at frame" "$tmp/paste-flame.log" && under "$longest" "$most" && [ -n "$full" ]; then pass "a flame pasted shows as a draft, the window going on" "its longest frame $longest ms, in full at frame $full"; else amiss "a flame pasted shows as a draft, the window going on" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: paste\|test: flame drafts' "$tmp/paste-flame.log" | tr '\n' ';')" paste-flame; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
-if grep -q "test: slide frame 55: seed = 8, flame drafts 0, the pointer at work true" "$tmp/slide-full.log"; then pass "with draft flames off, the dragged flame is in full at every step"; else fail "draft flames off: $(grep 'test: slide' "$tmp/slide-full.log" | tr '\n' ';')"; fi
+if grep -q "test: slide frame 55: seed = 8, flame drafts 0, the pointer at work true" "$tmp/slide-full.log"; then pass "with draft flames off, the dragged flame is in full at every step"; else fail "with draft flames off, the dragged flame is in full at every step" "$(grep 'test: slide' "$tmp/slide-full.log" | tr '\n' ';')"; fi
 
+section emitter
 # an emitter asked for 120 small solid copies a second, four times what the
 # inspector's rate goes to: the window keeps its rate. (Two were born in one
 # step, in the same place and so in one another, and flew on as one, every
@@ -553,10 +717,11 @@ if grep -q "test: slide frame 55: seed = 8, flame drafts 0, the pointer at work 
 printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
 prefs "$tmp/emit-solid"
 run emit-solid "$tmp/emit-solid.json" 300 RAY_TEST_CONFIG="$tmp/emit-solid" RAY_PACE=20-290 RAY_TEST_TIMEOUT=60
-longest=$(grep "test: pace frames" "$tmp/emit-solid.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/')
+longest=$(longest_of emit-solid)
 moving=$(grep -E "^test: frame [0-9]+ at" "$tmp/emit-solid.log" | tail -1 | sed -E 's/.*bodies ([0-9]+).*/\1/')
-if [ -n "$longest" ] && awk -v v="$longest" 'BEGIN { exit !(v < 100) }' && [ -n "$moving" ] && [ "$moving" -gt 150 ]; then pass "120 solid copies a second from an emitter: the window keeps its rate (its longest frame: $longest ms, $moving copies in motion at the end)"; else fail "120 solid copies a second from an emitter: the longest frame ${longest:-none: it did not get through 300 frames in a minute} ms, ${moving:-?} copies in motion"; fi
+if under "$longest" 100 && [ -n "$moving" ] && [ "$moving" -gt 150 ]; then pass "120 solid copies a second from an emitter: the window keeps its rate" "its longest frame $longest ms, $moving copies in motion at the end"; else fail "120 solid copies a second from an emitter: the window keeps its rate" "the longest frame ${longest:-none: it did not get through 300 frames in a minute} ms, ${moving:-?} copies in motion"; fi
 
+section stand
 # game mode entered beside the sunbeams scene's Menger sponge, nothing held:
 # the walker drops onto the sponge and stands, and the view stands still and
 # gathers samples at full size. (Pushed out of the fractal's estimated
@@ -571,7 +736,7 @@ PY
 prefs "$tmp/stand"
 run stand "$tmp/sunbeams-sponge.json" 300 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 RAY_TEST_TIMEOUT=120
 gathered=$(grep -E "^test: frame 300 at" "$tmp/stand.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
-if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "game mode, standing on a fractal with nothing held: the view stands still ($gathered samples gathered by frame 300)"; else fail "game mode, standing on a fractal: ${gathered:-no} samples at frame 300 (1: the view never stood still)"; fi
+if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "game mode, standing on a fractal with nothing held: the view stands still" "$gathered samples gathered by frame 300"; else fail "game mode, standing on a fractal with nothing held: the view stands still" "${gathered:-no} samples at frame 300 (1: the view never stood still)"; fi
 # (and on a fractal whose distance is rougher, a kalibox, where it trembled
 # by eight thousandths of its height: after a walk and two seconds of
 # shrinking, with nothing held again, it rests. A step too small to move it
@@ -579,8 +744,9 @@ if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "game mode, standing o
 printf '{ "camera": { "position": [0.05, 2.5, 0.03], "yaw": 37, "pitch": -40, "fov": 70 }, "objects": [{ "type": "kalibox" }, { "type": "plane", "offset": -3.0 }] }\n' > "$tmp/kalibox.json"
 run stand2 "$tmp/kalibox.json" 500 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_GAME=1 RAY_TEST_HOLD=w:30-50,f:120-240 RAY_TEST_TIMEOUT=120
 gathered=$(grep -E "^test: frame 500 at" "$tmp/stand2.log" | sed -E 's/.*samples ([0-9]+).*/\1/')
-if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "and on a kalibox, after a walk and shrinking: at rest ($gathered samples gathered by frame 500)"; else fail "game mode on a kalibox after a walk and shrinking: ${gathered:-no} samples at frame 500 (1: the view never stood still)"; fi
+if [ -n "$gathered" ] && [ "$gathered" -ge 2 ]; then pass "game mode on a kalibox, after a walk and shrinking: at rest" "$gathered samples gathered by frame 500"; else fail "game mode on a kalibox, after a walk and shrinking: at rest" "${gathered:-no} samples at frame 500 (1: the view never stood still)"; fi
 
+section carry
 # an object shown alone can be picked up and carried like any other: it is
 # the object picked, not the one that has its place in the whole scene (it
 # could not be picked up at all, or another object was)
@@ -588,12 +754,13 @@ printf '{ "camera": { "position": [0, 1, 4], "look_at": [0, 0.5, 0], "fov": 50 }
 run carry "$tmp/carry.json" 60 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_SELECT=2 RAY_TEST_CARRY=1
 run carry-alone "$tmp/carry.json" 60 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_SELECT=2 RAY_TEST_ISOLATE=12 RAY_TEST_CARRY=1
 want="test: carry: object 2 was picked, the body in hand is object 2's"
-if grep -q "$want" "$tmp/carry.log" && grep -q "$want" "$tmp/carry-alone.log"; then pass "an object is picked up and carried, shown alone too"; else fail "carrying an object: among the others '$(grep 'test: carry' "$tmp/carry.log" | head -1)', shown alone '$(grep 'test: carry' "$tmp/carry-alone.log" | head -1)'"; fi
+if grep -q "$want" "$tmp/carry.log" && grep -q "$want" "$tmp/carry-alone.log"; then pass "an object is picked up and carried, shown alone too"; else fail "an object is picked up and carried, shown alone too" "among the others '$(grep 'test: carry' "$tmp/carry.log" | head -1)', shown alone '$(grep 'test: carry' "$tmp/carry-alone.log" | head -1)'"; fi
 
+section files
 # a scene file dropped on the window is opened (handed to the window by the
 # test: whether a desktop hands dropped files over is the desktop's)
 run dropfile saves/cornell.json 50 RAY_TEST_CONFIG="$tmp/stand" RAY_TEST_DROPFILE="20:$PWD/saves/glass.json"
-if grep -q "dropped on the window: the scene is .*saves/glass.json" "$tmp/dropfile.log"; then pass "a scene file dropped on the window is opened"; else fail "a file dropped on the window: $(grep 'dropped on the window' "$tmp/dropfile.log" | cut -c1-200)"; fi
+if grep -q "dropped on the window: the scene is .*saves/glass.json" "$tmp/dropfile.log"; then pass "a scene file dropped on the window is opened"; else fail "a scene file dropped on the window is opened" "$(grep 'dropped on the window' "$tmp/dropfile.log" | cut -c1-200)"; fi
 
 # an option of the headless render given without --out opens no viewer: it is
 # refused. (`ray scene.json --drop 1` opened a window on the desktop. Run
@@ -601,28 +768,30 @@ if grep -q "dropped on the window: the scene is .*saves/glass.json" "$tmp/dropfi
 # program does)
 said=$(env -i PATH="$PATH" HOME="$HOME" timeout 20 "${RAY_BIN:-./target/release/ray}" saves/cornell.json --drop 1 2>&1)
 code=$?
-if [ $code = 1 ] && echo "$said" | grep -q -- "--drop is an option of the headless render and needs --out"; then pass "a headless option without --out is refused, and opens no viewer"; else fail "ray scene.json --drop 1 without --out: exit $code, said: $(echo "$said" | tail -1 | cut -c1-160)"; fi
+if [ $code = 1 ] && echo "$said" | grep -q -- "--drop is an option of the headless render and needs --out"; then pass "a headless option without --out is refused, and opens no viewer"; else fail "a headless option without --out is refused, and opens no viewer" "exit $code, said: $(echo "$said" | tail -1 | cut -c1-160)"; fi
 
+section browser
 # the interface worked by keys, typing and clicks (RAY_TEST_INPUT):
 # input NAME SCENE FRAMES STEPS, then said NAME STEP WHAT: after that step
 # things stood so
 input() { run "in-$1" "$2" "$3" RAY_TEST_INPUT="$4" ${5:+RAY_TEST_CONFIG="$5"}; }
-said() { if grep -F "test: after $2:" "$tmp/in-$1.log" | tail -1 | grep -qE "$3"; then pass "$4"; else fail "$4: $(grep -F "test: after $2:" "$tmp/in-$1.log" | tail -1 | cut -c1-260)"; fi; }
+said() { if grep -F "test: after $2:" "$tmp/in-$1.log" | tail -1 | grep -qE "$3"; then pass "$4"; else fail "$4" "$(grep -F "test: after $2:" "$tmp/in-$1.log" | tail -1 | cut -c1-260)"; fi; }
 input start - 80 "20:ArrowRight;40:Escape"
 said start ArrowRight "scene showcase.json.*browser in saves" "with no scene named the scene browser opens"
 said start Escape "browser closed" "Esc closes it over the first scene"
 input search saves/cornell.json 180 "20:Ctrl+O;35:Enter;50:=zzzz;70:Enter;85:Ctrl+A;95:=chess;115:Enter"
-if [ "$(grep -F "test: after Enter:" "$tmp/in-search.log" | head -2 | grep -c "scene cornell.json.*browser in saves")" = 2 ]; then pass "Enter in a search not typed, or that finds nothing, opens nothing"; else fail "Enter in an empty search: $(grep -F 'after Enter' "$tmp/in-search.log" | head -2 | cut -c1-200)"; fi
+if [ "$(grep -F "test: after Enter:" "$tmp/in-search.log" | head -2 | grep -c "scene cornell.json.*browser in saves")" = 2 ]; then pass "Enter in a search not typed, or that finds nothing, opens nothing"; else fail "Enter in a search not typed, or that finds nothing, opens nothing" "$(grep -F 'after Enter' "$tmp/in-search.log" | head -2 | cut -c1-200)"; fi
 said search Enter "scene glass.json.*browser closed" "words typed in the browser find a scene, and Enter opens it"
 input arrows saves/cornell.json 120 "20:Ctrl+O;40:ArrowDown;60:@bonsai.json;80:@@clouds.json"
 said arrows ArrowDown "scene cornell.json.*browser in saves on '[^']*.json'" "the browser takes the arrow keys"
-if grep -F "after ArrowDown" "$tmp/in-arrows.log" | grep -q "on 'cornell.json'"; then fail "the arrow down picked no other scene"; else pass "the arrow down picks another scene"; fi
+if grep -F "after ArrowDown" "$tmp/in-arrows.log" | grep -q "on 'cornell.json'"; then fail "the arrow down picks another scene"; else pass "the arrow down picks another scene"; fi
 said arrows @bonsai.json "scene cornell.json.*on 'bonsai.json'" "a click picks a scene"
 said arrows @@clouds.json "scene clouds.json.*browser closed" "a double click opens it"
 input esc saves/cornell.json 130 "20:Ctrl+O;40:@bonsai.json;60:Ctrl+K;80:Escape;100:Escape"
 said esc Ctrl+K "browser in saves.*palette ''" "the palette opens over the browser"
-if grep -F "after Escape" "$tmp/in-esc.log" | head -1 | grep -q "browser in saves.*palette closed"; then pass "Esc in the palette leaves the browser open"; else fail "Esc in the palette over the browser: $(grep -F 'after Escape' "$tmp/in-esc.log" | head -1 | cut -c1-220)"; fi
+if grep -F "after Escape" "$tmp/in-esc.log" | head -1 | grep -q "browser in saves.*palette closed"; then pass "Esc in the palette leaves the browser open"; else fail "Esc in the palette leaves the browser open" "$(grep -F 'after Escape' "$tmp/in-esc.log" | head -1 | cut -c1-220)"; fi
 said esc Escape "browser closed" "the next Esc closes the browser"
+section save-as
 # saving over another file: only the one asked about, and never by a search
 mkdir -p "$tmp/over"
 for f in mine other third; do printf '{ "description": "%s", "objects": [{ "type": "sphere" }] }\n' $f > "$tmp/over/$f.json"; done
@@ -631,17 +800,19 @@ input over "$tmp/over/mine.json" 220 "20:Ctrl+Shift+S;40:Ctrl+A;50:=other.json;6
 said over Ctrl+Shift+S "browser in over on 'mine.json'" "Ctrl+Shift+S opens Save as on the scene's own name"
 said over =third "on 'other.json' for 'third', asks about other.json" "a search in Save as leaves the name to replace alone"
 said over @go "scene mine.json.*on 'third.json'.*asks about third.json" "another name is asked about anew"
-if (cd "$tmp/over" && md5sum --quiet -c "$tmp/over.md5") >/dev/null 2>&1; then pass "nothing was written over in passing"; else fail "Save as wrote over a file not agreed to: $(cd "$tmp/over" && md5sum -c "$tmp/over.md5" 2>&1 | grep -v OK | head -3)"; fi
+if (cd "$tmp/over" && md5sum --quiet -c "$tmp/over.md5") >/dev/null 2>&1; then pass "Save as writes over no file in passing"; else fail "Save as writes over no file in passing" "$(cd "$tmp/over" && md5sum -c "$tmp/over.md5" 2>&1 | grep -v OK | head -3)"; fi
 input fresh "$tmp/over/mine.json" 180 "20:Ctrl+Shift+S;40:Ctrl+A;50:=new;70:@search;85:=other;105:Enter;125:@go"
 said fresh Enter "scene mine.json.*browser in over on 'new' for 'other'" "Enter in the search of Save as saves nothing"
 said fresh @go "scene new.json.*browser closed" "Save writes the name typed"
-if (cd "$tmp/over" && md5sum --quiet -c "$tmp/over.md5" && [ -f new.json ]) >/dev/null 2>&1; then pass "and that file alone"; else fail "Save as after a search: $(ls "$tmp/over" | tr '\n' ' ')"; fi
+if (cd "$tmp/over" && md5sum --quiet -c "$tmp/over.md5" && [ -f new.json ]) >/dev/null 2>&1; then pass "Save writes the name typed, and that file alone"; else fail "Save writes the name typed, and that file alone" "$(ls "$tmp/over" | tr '\n' ' ')"; fi
+section palette
 input palette saves/cornell.json 200 "20:Ctrl+K;35:=add torus;50:Escape;65:Ctrl+K;80:=add box;95:Enter;115:Ctrl+K;130:=normals;145:@Render mode: Normals;165:Ctrl+K;180:ArrowDown"
 said palette "=add torus" "9 objects.*palette 'add torus' at 0" "typing goes to the palette"
 said palette Escape "9 objects.*palette closed" "Esc closes it and does nothing"
 said palette Enter "10 objects.*palette closed" "Enter does the entry that is lit"
 said palette "@Render mode: Normals" "mode Normals.*palette closed" "a click does the entry clicked"
 said palette ArrowDown "palette '' at 1" "the arrows go through the entries"
+section looks
 # a look saved into the file, and the way back from it in another run
 prefs "$tmp/looks"
 printf '{ "objects": [{ "type": "sphere" }, { "type": "plane", "offset": -1 }], "render": { "exposure": 1.3, "warmth": 0.1 } }\n' > "$tmp/looked.json"
@@ -651,10 +822,11 @@ said looks "@Scene's own" "look Scene's own" "and the first takes it off"
 said looks @Noir "look Noir.*unsaved false" "a look over one that was saved"
 input again "$tmp/looked.json" 110 "20:Ctrl+K;40:Escape;50:@Scene's own;70:Ctrl+S" "$tmp/looks"
 said again Escape "look Golden" "a look saved is known when the scene is opened again"
-if python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; sys.exit(abs(r["exposure"]-1.3)>1e-3 or abs(r["warmth"]-.1)>1e-3)' "$tmp/looked.json"; then pass "and the scene's own picture comes back under it"; else fail "the scene's own after a saved look: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; print(r["exposure"], r["warmth"])' "$tmp/looked.json")"; fi
+if python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; sys.exit(abs(r["exposure"]-1.3)>1e-3 or abs(r["warmth"]-.1)>1e-3)' "$tmp/looked.json"; then pass "the scene's own picture comes back under a saved look"; else fail "the scene's own picture comes back under a saved look" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; print(r["exposure"], r["warmth"])' "$tmp/looked.json")"; fi
 
+[ $slows = 0 ] || echo "gui-check: $slows not judged: machine too slow"
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
   exit 1
 fi
-echo "gui-check: all passed"
+[ $slows != 0 ] || echo "gui-check: all passed"

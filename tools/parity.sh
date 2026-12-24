@@ -6,6 +6,7 @@
 # folder when one is named (what a change did to every scene). Run it into
 # one folder before a change and into another after, naming the first.
 #   tools/parity.sh out-dir [baseline-dir]
+# (RAY_BIN=path compares another build's two)
 # Fails (exit 1) when a scene does not render, leaves an object out, or more
 # than LIMIT of its pixels differ visibly (by more than 0.1) between CPU and
 # GPU (PT_LIMIT for path-traced scenes, noisier at 8 frames). Visibly
@@ -23,7 +24,7 @@ for f in saves/*.json; do
   n=$(basename "$f" .json)
   [ "$n" = quicksave ] && continue
   for d in cpu gpu; do
-    if ! ./target/release/ray "$f" --device "$d" --size 320x180 --frames 8 -o "$out/$n-$d.png" > "$out/$n-$d.log" 2>&1; then
+    if ! "${RAY_BIN:-./target/release/ray}" "$f" --device "$d" --size 320x180 --frames 8 -o "$out/$n-$d.png" > "$out/$n-$d.log" 2>&1; then
       echo "$n ($d): did not render (see $out/$n-$d.log)"
       status=1
     elif grep -qi "left out" "$out/$n-$d.log"; then

@@ -4,6 +4,7 @@
 # loads each scene it writes: exit 1 when a generator fails or a scene does
 # not load whole (an object left out, a parse error).
 #   tools/generators-check.sh
+# (RAY_BIN=path loads them with another build)
 set -uo pipefail
 cd "$(dirname "$0")/.."
 root=$(pwd)
@@ -16,7 +17,7 @@ gen() {
   if (cd tools/scenes && python3 "$@" > "$tmp/$what.log" 2>&1); then
     echo "ok   $what"
   else
-    echo "FAIL $what: $(tail -1 "$tmp/$what.log")"
+    echo "FAIL $what | $(tail -1 "$tmp/$what.log")"
     fails=$((fails + 1))
   fi
 }
@@ -40,9 +41,9 @@ gen settle settle.py "$tmp/settle.json" kettle
 # every scene they wrote loads whole
 for f in "$tmp"/*.json "$tmp"/seed3/*.json "$tmp"/touched/*.json; do
   case "$f" in *-in.json) continue ;; esac
-  log=$(./target/release/ray "$f" --device cpu --size 64x36 --frames 1 -o "$tmp/x.png" 2>&1)
+  log=$("${RAY_BIN:-./target/release/ray}" "$f" --device cpu --size 64x36 --frames 1 -o "$tmp/x.png" 2>&1)
   if [ $? -ne 0 ] || echo "$log" | grep -qi "left out\|panicked\|^error"; then
-    echo "FAIL ${f#$tmp/}: $(echo "$log" | grep -i -m1 'left out\|panicked\|error')"
+    echo "FAIL ${f#$tmp/} loads | $(echo "$log" | grep -i -m1 'left out\|panicked\|error')"
     fails=$((fails + 1))
   else
     echo "ok   ${f#$tmp/} loads"

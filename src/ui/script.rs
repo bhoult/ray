@@ -101,7 +101,7 @@ const IDLE: u32 = 300;
 const NO_PASS: Duration = Duration::from_secs(30);
 
 /// Processor time after which flames still not in full never will be: the
-/// largest a check has (300 million points) takes 20 to 30 seconds of it.
+/// largest a check has (300 million points) takes some 40 seconds of it.
 const FLAMES_RAN: f64 = 150.0;
 
 /// Where the waits of RAY_TEST_WAIT are.
@@ -218,10 +218,12 @@ impl App {
             return false;
         }
         let ms = took.as_millis();
+        // (and the view's size, to tell a moving view's fewer pixels by)
+        let (vw, vh) = self.render_size;
         if come {
-            eprintln!("test: waited {ms} ms at frame {at}: {how_far}");
+            eprintln!("test: waited {ms} ms at frame {at}: {how_far}; the view {vw}x{vh}");
         } else {
-            eprintln!("test: {} at frame {at}: {how_far} in {ms} ms, {} frames of the window with nothing being drawn", if stalled { "stalled" } else { "too slow" }, w.idle);
+            eprintln!("test: {} at frame {at}: {how_far} in {ms} ms, {} frames of the window with nothing being drawn; the view {vw}x{vh}", if stalled { "stalled" } else { "too slow" }, w.idle);
         }
         w.left.pop_front();
         (w.since, w.passes) = (None, 0);
