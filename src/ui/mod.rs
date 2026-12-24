@@ -4647,12 +4647,15 @@ impl App {
             }
             ui.separator();
             let name = self.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            if self.desk.untitled {
-                ui.label("new scene").on_hover_text("It has no file yet: Ctrl+S asks for its name.");
-            } else if self.doc.dirty {
-                ui.label(egui::RichText::new(format!("{name} ●")).font(style::strong(13.0)).color(ui.visuals().strong_text_color())).on_hover_text("Unsaved edits (Ctrl+S saves).");
+            let (name, tip) = match (self.desk.untitled, self.doc.dirty) {
+                (true, _) => ("new scene".to_string(), "It has no file yet: Ctrl+S asks for its name."),
+                (_, true) => (name, "Unsaved edits (Ctrl+S saves)."),
+                _ => (name, "Saved."),
+            };
+            if self.doc.dirty {
+                ui.label(egui::RichText::new(format!("{name} ●")).font(style::strong(13.0)).color(ui.visuals().strong_text_color())).on_hover_text(tip);
             } else {
-                ui.label(name).on_hover_text("Saved.");
+                ui.label(name).on_hover_text(tip);
             }
             if self.changed_on_disk {
                 ui.colored_label(style::WARN, "changed on disk")
@@ -5984,7 +5987,7 @@ impl App {
             // beside the render panel (the view's edge; before the first frame
             // has measured it, the screen's less that panel's width)
             let screen = ctx.content_rect();
-            let right = if self.view_rect.width() > 1.0 { self.view_rect.right() } else { screen.right() - 320.0 };
+            let right = if self.view_rect.width() > 1.0 { self.view_rect.right() } else { screen.right() - 332.0 };
             let at = egui::pos2(right - 8.0, screen.top() + 40.0);
             egui::Window::new("Environment")
                 .open(&mut open)

@@ -11,7 +11,7 @@ use std::time::Instant;
 /// middle of it: there shapes that are added land in the view, on something.
 pub fn scene() -> serde_json::Value {
     serde_json::json!({
-        "camera": { "position": [0, 2.2, 7], "look_at": [0, 0.7, 0], "fov": 55, "speed": 4 },
+        "camera": { "position": [0, 2, 5.5], "look_at": [0, 0.45, 0], "fov": 55, "speed": 4 },
         "environment": { "preset": "golden", "sun_azimuth": -40, "sun_elevation": 38, "fog_density": 0.002, "clouds": 0.2 },
         "render": { "exposure": 0.75 },
         "objects": [super::floor([0.0, 0.0])]
@@ -31,7 +31,7 @@ pub fn home() -> Option<PathBuf> {
 }
 
 /// The shapes a click away while the scene has only its ground.
-const FIRST: [&str; 6] = ["sphere", "box", "cylinder", "cone", "torus", "capsule"];
+const FIRST: [&str; 5] = ["sphere", "box", "cylinder", "cone", "torus"];
 
 /// What the mouse and the keys do in the view, in a few words (Help >
 /// Controls has it all).

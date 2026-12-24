@@ -94,9 +94,8 @@ pub fn apply(ctx: &egui::Context) {
         sp.menu_margin = egui::Margin::same(6);
         sp.window_margin = egui::Margin::same(12);
         // (thin, and faint until a list is under the pointer; but there: a
-        // list cut off at a whole row looked like all there was; so it has its
-        // own strip, not the ends of the rows)
-        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, floating_allocated_width: 6.0, dormant_handle_opacity: 0.35, ..egui::style::ScrollStyle::floating() };
+        // list cut off at a whole row looked like all there was)
+        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, dormant_handle_opacity: 0.35, ..egui::style::ScrollStyle::floating() };
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = PANEL;
@@ -157,13 +156,13 @@ pub fn keys(text: impl Into<String>) -> egui::RichText {
 
 /// What a panel holds, kept to the panel's width: egui widens a panel by what
 /// a row runs over it, on every frame again, and never back, and the view
-/// beside it is then drawn anew at another size.
+/// beside it is then drawn anew at another size. Clear of the scroll bar too,
+/// whether there is one or not: nothing moves aside as it comes and goes.
 pub fn held<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let room = ui.available_rect_before_wrap();
-    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room));
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room.with_max_x(room.right() - 6.0)));
     let r = body(&mut inner);
-    let used = inner.min_rect();
-    ui.advance_cursor_after_rect(used.with_max_x(used.right().min(room.right())));
+    ui.advance_cursor_after_rect(inner.min_rect().with_max_x(room.right()));
     r
 }
 
@@ -444,16 +443,18 @@ mod tests {
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
     }
 
-    /// A row that runs over does not widen the panel it is in.
+    /// A row that runs over does not widen the panel it is in, nor does the
+    /// scroll bar that comes as there is more in it than its height.
     #[test]
     fn a_panel_keeps_its_width() {
         let ctx = egui::Context::default();
-        let widths: Vec<f32> = (0..5)
-            .map(|_| {
+        let widths: Vec<f32> = (0..30)
+            .map(|frame| {
+                let tall = if frame < 3 { 20.0 } else { 30000.0 };
                 let mut w = 0.0;
                 let _ = ctx.run(egui::RawInput::default(), |ctx| {
                     let panel = egui::SidePanel::left("panel").default_width(300.0).show(ctx, |ui| {
-                        egui::ScrollArea::vertical().show(ui, |ui| held(ui, |ui| ui.allocate_space(egui::vec2(ui.available_width() + 9.0, 20.0))));
+                        egui::ScrollArea::vertical().show(ui, |ui| held(ui, |ui| ui.allocate_space(egui::vec2(ui.available_width() + 9.0, tall))));
                     });
                     w = panel.response.rect.width();
                 });
