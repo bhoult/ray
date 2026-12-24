@@ -46,10 +46,10 @@ smoke = {"name": "funnel smoke", "type": "emitter", "position": r(top), "rotatio
          "rate": 1.2, "lifespan": 10, "grow": 7, "fade": 3, "speed": 1.4, "spread": 10, "physics": False, "max": 14,
          "emit": {"type": "cloud", "scale": 0.24, "density": 3, "color": [0.5, 0.5, 0.52], "turbulence": 1.2, "softness": 1.5, "gravity": False}}
 
-# (the terrain's own material: grass, rock where it is steep or high, a sandy shore)
+# (the terrain's own material: grass over an olive ground that stands for its rock, and sand under the lake)
 objects = [
     {"name": "hills", "type": "terrain", "noise": "perlin", "size": 600, "resolution": 512, "height": 14, "base": -2, "frequency": 0.008, "octaves": 5, "seed": 7, "locked": True,
-     "grass": [0.15, 0.27, 0.065], "rock": [0.33, 0.29, 0.24], "sand_line": -0.45, "snow_line": 300},
+     "grass": [0.075, 0.16, 0.03], "rock": [0.12, 0.145, 0.055], "sand": [0.3, 0.25, 0.17], "sand_line": -1.4, "snow_line": 300},
     {"name": "lake", "type": "water", "level": LEVEL, "waves": 0.5},
     boat, smoke,
     balloon("red balloon", [4, 16, -6], 1.0, 20, "red stripes"),
