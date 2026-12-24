@@ -3206,7 +3206,9 @@ mod tests {
             let t0 = Instant::now();
             for frame in 0.. {
                 r.render(&sc, &cam, &s, 96, 54, 1, &View::default(), &still);
-                if r.gpu.as_ref().unwrap().special_ready() {
+                // (and the general one, built beside it, which may be the later
+                // of the two: the next mode is drawn by it)
+                if r.gpu.as_ref().unwrap().special_ready() && r.gpu.as_ref().unwrap().building() == 0 {
                     break;
                 }
                 // (the first mode waits for a kernel; then a new one is drawn
