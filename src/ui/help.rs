@@ -35,7 +35,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Q / E, arrows", "Turn left / right; ↑ / ↓ look up / down. While carrying, the arrows move and tip what you carry instead."),
     ("Shift, Alt", "Fly 4x faster, 4x slower."),
     ("[ and ]", "Fly speed down / up."),
-    ("Ctrl+K", "Find a command: type a few letters of any command, render mode, look or shape to add; the arrows choose, Enter runs it."),
+    ("Ctrl+K", "Find a command: type a few letters of any command, render mode, look, shape to add or object to select; the arrows choose, Enter runs it."),
     ("1 - 7", "Render modes: direct, path traced, normals, albedo, depth, search steps, object cost."),
     ("game mode: mouse, W A S D, Shift", "Look, walk, run (hold Shift, or tap it while moving: you run on until you stop). You hop onto ledges up to a third of your height."),
     ("game mode: Space", "Jump: a metre on Earth, higher where gravity is weaker (Environment > World). With W, A, S or D held, a leap that way."),

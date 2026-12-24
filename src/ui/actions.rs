@@ -23,6 +23,8 @@ pub enum Act {
     Cut,
     Paste,
     Deselect,
+    Next,
+    Previous,
     DropAll,
     Reset,
     Pause,
@@ -129,6 +131,8 @@ pub const ACTIONS: &[Action] = &[
         keys: &[cmd_shift(Key::A)],
         tip: "Select nothing: the outline and the handles go. Esc does the same once no window is open, and so does a click on empty sky; inside a room every click lands on something.",
     },
+    Action { act: Act::Next, name: "Select next", keys: &[key(Key::PageDown)], tip: "The next object in the list (with a part of one selected, the next part). The full stop key frames it; Ctrl+K and a name selects any object." },
+    Action { act: Act::Previous, name: "Select previous", keys: &[key(Key::PageUp)], tip: "The previous object in the list (with a part of one selected, the previous part)." },
     Action {
         act: Act::DropAll,
         name: "Drop all",
@@ -187,7 +191,7 @@ pub const ACTIONS: &[Action] = &[
     Action { act: Act::Modifiers, name: "Modifiers", keys: &[key(Key::K)], tip: "Twist, bend, ripples, bumps, bricks...: each on a sample block; click one to apply it to the selection." },
     Action { act: Act::Headlight, name: "Headlight", keys: &[key(Key::L)], tip: "A light at the camera, on or off: it lights whatever you look at (inside objects, a fractal's crevices). Its strength is in Render > Lighting." },
     Action { act: Act::Sound, name: "Sound", keys: &[key(Key::N)], tip: "Hear the scene, or not: blows, splashes, steps, the wind and the waves. How loud is in Preferences > Sound." },
-    Action { act: Act::Palette, name: "Find a command…", keys: &[cmd(Key::K)], tip: "Type a few letters of any command, render mode, look or shape to add; Enter runs the one that is lit, the arrows choose another." },
+    Action { act: Act::Palette, name: "Find a command…", keys: &[cmd(Key::K)], tip: "Type a few letters of any command, render mode, look, shape to add or object to select; Enter runs the one that is lit, the arrows choose another." },
     Action { act: Act::Help, name: "Help", keys: &[key(Key::F1)], tip: "Every shape, parameter, material setting and control." },
     Action {
         act: Act::Preferences,

@@ -228,7 +228,7 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
     // (no scene named and none of ray's own to be found: a new one)
     let none = browse && !path.exists();
     let new = fresh::path(std::path::Path::new(""));
-    let path = if none { &new } else { path };
+    let path = if none { new.as_path() } else { path };
     let (mut v, moment) = if none { (fresh::scene(), None) } else { crate::scene::read_doc(path).map_err(|e| format!("ray: {}: {e}", path.display()))? };
     crate::scene::json::migrate(&mut v);
     // (a screenshot: the file it came from is the one edited)
@@ -2720,7 +2720,7 @@ impl App {
             for (i, name) in views.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let keys = if i < 9 { ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9][i])) } else { String::new() };
-                    if ui.add(egui::Button::new(format!("{}  {name}", i + 1)).shortcut_text(keys)).on_hover_text("Go to this view.").clicked() {
+                    if ui.add(egui::Button::new(format!("{}  {name}", i + 1)).shortcut_text(style::keys(keys))).on_hover_text("Go to this view.").clicked() {
                         go = Some(i);
                     }
                     if icons::tool(ui, Icon::Close, "Remove", false, 20.0).on_hover_text("Take this view out of the list (Ctrl+Z brings it back).").clicked() {
@@ -4064,6 +4064,8 @@ impl App {
             }
             Act::Heat => self.heat = !self.heat,
             Act::Deselect => self.sel = Selection::None,
+            Act::Next => self.sel = self.doc.along(&self.sel, 1),
+            Act::Previous => self.sel = self.doc.along(&self.sel, -1),
             Act::Isolate => {
                 self.isolate = match (&self.isolate, &self.sel) {
                     (None, Selection::Node { top, .. }) => Some((*top, self.doc.objects().len())),
@@ -4208,7 +4210,7 @@ impl App {
     fn item(&mut self, ui: &mut egui::Ui, act: Act) {
         let a = actions::get(act);
         let keys = actions::keys_text(ui.ctx(), a);
-        let button = egui::Button::new(self.act_name(act)).shortcut_text(keys).selected(self.act_on(act));
+        let button = egui::Button::new(self.act_name(act)).shortcut_text(style::keys(keys)).selected(self.act_on(act));
         if ui.add_enabled(self.can(act), button).on_hover_text(a.tip).on_disabled_hover_text(why_not(act)).clicked() {
             self.run_act(act);
             // a Revert (or Recover) that only asked stays open for the second click
@@ -4300,6 +4302,9 @@ impl App {
         if back.scene {
             self.lost_bodies();
             self.placed.0.clear();
+        }
+        if std::env::var_os("RAY_TEST_INPUT").is_some() {
+            eprintln!("test: {how}: {}", back.what);
         }
         self.say(format!("{how}: {}", back.what));
     }
@@ -4561,6 +4566,8 @@ impl App {
                 self.item(ui, Act::Copy);
                 self.item(ui, Act::Cut);
                 self.item(ui, Act::Paste);
+                self.item(ui, Act::Next);
+                self.item(ui, Act::Previous);
                 self.item(ui, Act::Deselect);
                 ui.separator();
                 self.item(ui, Act::DropAll);
@@ -4593,7 +4600,7 @@ impl App {
                 ui.separator();
                 ui.menu_button("Render mode", |ui| {
                     for (k, m) in Mode::ALL.into_iter().enumerate() {
-                        if ui.add(egui::Button::selectable(self.settings.mode == m, m.label()).shortcut_text(format!("{}", k + 1))).clicked() {
+                        if ui.add(egui::Button::selectable(self.settings.mode == m, m.label()).shortcut_text(style::keys(format!("{}", k + 1)))).clicked() {
                             self.settings.mode = m;
                             ui.close();
                         }
@@ -4617,7 +4624,7 @@ impl App {
                     (help::Tab::Controls, "Controls", "Mouse and keyboard."),
                 ] {
                     let keys = actions::keys_text(ui.ctx(), actions::get(Act::Help));
-                    let b = egui::Button::new(name).shortcut_text(if tab == help::Tab::Shapes { keys } else { String::new() });
+                    let b = egui::Button::new(name).shortcut_text(style::keys(if tab == help::Tab::Shapes { keys } else { String::new() }));
                     if ui.add(b).on_hover_text(tip).clicked() {
                         help::show_tab(ui.ctx(), tab);
                         self.help = true;
@@ -4688,7 +4695,7 @@ impl App {
                     // (its folder beside it: two scenes may share a name)
                     let dir = p.parent().map(config::tilde).unwrap_or_default();
                     let tip = format!("{}\n{}", p.display(), if self.doc.dirty { "Unsaved edits to this scene would be lost: it asks a second time." } else { "Open this scene." });
-                    if ui.add(egui::Button::new(name).shortcut_text(dir)).on_hover_text(tip).clicked() {
+                    if ui.add(egui::Button::new(name).shortcut_text(style::keys(dir))).on_hover_text(tip).clicked() {
                         pick = Some(p.clone());
                         ui.close();
                     }
@@ -4742,7 +4749,7 @@ impl App {
             // text says it)
             let own = if self.self_moving() && (mw, mh) != (w, h) && ui.available_width() > 460.0 { " · the scene moves (Z holds it)" } else { "" };
             ui.label(egui::RichText::new(format!("{:.0} fps · {size}{own}", self.view_fps)).color(ui.visuals().text_color())).on_hover_text(
-                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off; it is not drawn at under a third of the resolution for long, but at fewer images a second.",
+                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > While moving > frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off; it is not drawn at under a third of the resolution for long, but at fewer images a second.",
             );
             return;
         }
@@ -5959,7 +5966,7 @@ impl App {
             });
         }
         if self.show_render {
-            egui::SidePanel::right("render").resizable(true).default_width(310.0).show(ctx, |ui| {
+            egui::SidePanel::right("render").resizable(true).default_width(332.0).show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| self.render_panel(ui));
             });
         }

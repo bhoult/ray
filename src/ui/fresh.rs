@@ -132,6 +132,17 @@ mod tests {
         }
     }
 
+    /// `ray` typed anywhere finds the scenes of the checkout it was built in.
+    #[test]
+    fn its_own_folder_is_found() {
+        let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // (not where the target folder is kept elsewhere)
+        if std::env::current_exe().is_ok_and(|e| e.starts_with(here)) {
+            assert_eq!(home().as_deref(), Some(here));
+            assert!(here.join("saves/showcase.json").exists());
+        }
+    }
+
     #[test]
     fn a_new_scene_takes_no_files_name() {
         let dir = std::env::temp_dir().join(format!("ray-fresh-{}", std::process::id()));

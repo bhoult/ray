@@ -37,6 +37,7 @@ impl App {
                 style::row(ui, "mode", "How the image is computed (keys 1-7).", |ui| {
                     egui::ComboBox::from_id_salt("mode")
                         .selected_text(s.mode.label())
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for m in Mode::ALL {
                                 ui.selectable_value(&mut s.mode, m, m.label()).on_hover_text(mode_tip(m));
@@ -59,6 +60,13 @@ impl App {
                 style::slider(ui, "samples / frame", "Samples per pixel traced each frame. More gives smoother results per frame (anti-aliasing, less noise) at proportional cost.", &mut s.spp, 1..=16, false);
                 style::check(ui, "accumulate", "Keep averaging new jittered samples while nothing changes: edges get anti-aliased and path-traced noise fades.", &mut s.accumulate);
                 style::slider_if(ui, s.accumulate, "max samples", "Stop accumulating after this many samples per pixel; the CPU then rests until something changes.", &mut s.max_samples, 1..=8192, true);
+            });
+        });
+
+        // (of their own, and closed: set once if ever, they stood seven rows
+        // deep between the picture's settings and its look)
+        style::section(ui, "render moving", "While moving", false, |ui| {
+            style::props(ui, "render moving", |ui| {
                 style::check(ui, "fast while moving", "While the camera, an object or a setting changes: one sample per frame, at fewer pixels if the two settings below say so, so motion stays smooth; full quality returns as soon as everything stops.", &mut s.fast_motion);
                 let held = s.motion_fps != MotionRate::Off;
                 let display = match display_hz {
@@ -72,10 +80,11 @@ impl App {
                     MotionRate::Off => "off".to_string(),
                 };
                 let tip = "Frames a second to hold while moving: the view is drawn at as small a fraction of its resolution as that takes (down to a fifth each way; in a large view down to a tenth, where a fifth would run at under half the rate), found from the frames' own times, and whole again when everything stops. The display's own rate shows every frame drawn; a lower one gives a sharper moving picture, a higher one only frames the display drops. Off: always the fixed fraction below.";
-                style::row(ui, "moving frame rate", tip, |ui| {
+                style::row(ui, "frame rate", tip, |ui| {
                     ui.add_enabled_ui(s.fast_motion, |ui| {
                         egui::ComboBox::from_id_salt("motion_fps")
                             .selected_text(name(s.motion_fps))
+                            .truncate()
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut s.motion_fps, MotionRate::Display, name(MotionRate::Display)).on_hover_text("The refresh rate of the display the window is on (asked of the desktop; 60 where it does not say). Above 90, half or a third of it.");
                                 for n in MotionRate::RATES {
@@ -88,25 +97,25 @@ impl App {
                     });
                 });
                 let tip = if held { "The largest fraction of the resolution used while moving (the frame rate above picks a smaller one when it has to): 0.5 renders a quarter of the pixels at most." } else { "Fraction of the resolution used while moving: 0.5 renders a quarter of the pixels." };
-                style::slider_if(ui, s.fast_motion, "moving resolution", tip, &mut s.motion_scale, 0.25..=1.0, false);
+                style::slider_if(ui, s.fast_motion, "resolution", tip, &mut s.motion_scale, 0.25..=1.0, false);
                 style::check_if(
                     ui,
                     s.fast_motion,
-                    "moving: gather frames",
+                    "gather frames",
                     "While the view or the scene changes, its frames, each drawn a fraction of a pixel aside, are gathered into a picture of the view's own size: what stands still turns sharp within a few frames, and edges are smooth. What moves, and its shadow and reflections, is held to the newest frame. Off: every frame is shown alone, stretched over the view.",
                     &mut s.motion_gather,
                 );
                 style::check_if(
                     ui,
                     s.mode == Mode::PathTrace,
-                    "moving: direct light",
+                    "direct light",
                     "While the view or the scene changes, a path-traced view is drawn with direct light only: a single path-traced sample a pixel is all speckle, direct light is clean and quicker. It is path traced again as soon as everything stops (Z holds a scene still that never does). Off: path traced while moving too. (Path-traced mode only.)",
                     &mut s.motion_direct,
                 );
                 style::slider(
                     ui,
-                    "moving: bounces",
-                    "While the view or the scene changes, a ray is followed through this many reflections and refractions at most (0: as many as bounces above). Deep glass is most of a moving frame's time, and little of what the later bounces add shows while the view moves: with fewer, it moves at more pixels. All of them again as soon as everything stops (a scene that never stops, with an emitter or bodies that never rest, is drawn with these for good: set 0 there to have them all). A recording of the window shows what the window shows.",
+                    "bounces",
+                    "While the view or the scene changes, a ray is followed through this many reflections and refractions at most (0: as many as Image > bounces). Deep glass is most of a moving frame's time, and little of what the later bounces add shows while the view moves: with fewer, it moves at more pixels. All of them again as soon as everything stops (a scene that never stops, with an emitter or bodies that never rest, is drawn with these for good: set 0 there to have them all). A recording of the window shows what the window shows.",
                     &mut s.motion_bounces,
                     0..=16,
                     false,
@@ -256,7 +265,7 @@ impl App {
                 stat(ui, "resolution", format!("{} x {}", self.render_size.0, self.render_size.1), "Pixels traced per frame (the view size times the resolution scale).");
                 if self.settings.fast_motion && self.motion_factor() < 0.999 {
                     let (w, h) = self.motion_size_of(self.render_size);
-                    let tip = "Pixels traced per frame while the view or the scene changes (Render > fast while moving): with a frame rate to hold, as many as fit in a frame's time, found from the frames' own times.";
+                    let tip = "Pixels traced per frame while the view or the scene changes (Render > While moving > fast while moving): with a frame rate to hold, as many as fit in a frame's time, found from the frames' own times.";
                     stat(ui, "while moving", format!("{w} x {h} ({:.0}%)", self.motion_factor() * 100.0), tip);
                 }
                 stat(ui, "samples", format!("{} / {}", st.samples, self.settings.max_samples), "Samples per pixel averaged so far. Accumulation restarts whenever the view or the scene changes.");

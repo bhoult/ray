@@ -505,6 +505,25 @@ impl Doc {
         Some(Selection::Node { top: top + 1, sub: vec![] })
     }
 
+    /// The object `by` places on from `sel` in the list, or for a part of
+    /// one, among the parts it stands with: round from the last to the first.
+    /// From nothing selected, the first or the last.
+    pub fn along(&self, sel: &Selection, by: isize) -> Selection {
+        let round = |i: usize, n: usize| (i as isize + by).rem_euclid(n.max(1) as isize) as usize;
+        let n = self.objects().len();
+        match sel {
+            _ if n == 0 => Selection::None,
+            Selection::None => Selection::Node { top: if by < 0 { n - 1 } else { 0 }, sub: vec![] },
+            Selection::Node { top, sub } => match sub.split_last() {
+                None => Selection::Node { top: round(*top, n), sub: vec![] },
+                Some((&k, parent)) => {
+                    let parts = self.node(*top, parent).map_or(0, |p| children(p).len());
+                    Selection::Node { top: *top, sub: [parent, &[round(k, parts)]].concat() }
+                }
+            },
+        }
+    }
+
     /// Saves to `path` (pretty JSON).
     pub fn save(&mut self, path: &std::path::Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.v).map_err(|e| e.to_string())?;
@@ -769,6 +788,16 @@ mod tests {
         d.undo(&bright(2.0)).unwrap();
         let b = d.undo(&bright(1.0)).unwrap();
         assert!(b.scene && b.picture.is_none() && b.what == "radius of ball");
+    }
+
+    #[test]
+    fn the_list_is_walked_by_keys() {
+        let at = |top: usize, sub: &[usize]| Selection::Node { top, sub: sub.to_vec() };
+        let d = Doc::new(json!({ "objects": [{ "type": "sphere" }, { "type": "union", "children": [{ "type": "box" }, { "type": "cone" }, { "type": "torus" }] }] }));
+        assert_eq!((d.along(&Selection::None, 1), d.along(&Selection::None, -1)), (at(0, &[]), at(1, &[])));
+        assert_eq!((d.along(&at(0, &[]), 1), d.along(&at(1, &[]), 1), d.along(&at(0, &[]), -1)), (at(1, &[]), at(0, &[]), at(1, &[])));
+        assert_eq!((d.along(&at(1, &[2]), 1), d.along(&at(1, &[1]), -1)), (at(1, &[0]), at(1, &[0])));
+        assert_eq!(Doc::new(json!({})).along(&Selection::None, 1), Selection::None);
     }
 
     /// Undo of what added or took out an object selects what was selected
