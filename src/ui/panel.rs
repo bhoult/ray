@@ -117,6 +117,7 @@ impl App {
         style::section(ui, "post", "Look", true, |ui| {
             self.look_tiles(ui);
             ui.add_space(4.0);
+            let was = self.settings;
             let s = &mut self.settings;
             style::props(ui, "post", |ui| {
                 style::slider(ui, "exposure", "Overall brightness, like a camera's exposure.", &mut s.exposure, 0.05..=16.0, true);
@@ -131,6 +132,9 @@ impl App {
                 style::check(ui, "edge smoothing", "Smooth jagged edges in a single frame; accumulation takes over once 4 samples are in.", &mut s.edge_aa);
                 style::check(ui, "vignette", "Darken the corners slightly.", &mut s.vignette);
             });
+            if let Some(what) = super::looks::changed(&was, &self.settings) {
+                self.doc.picture(what, was);
+            }
         });
 
         let s = &mut self.settings;

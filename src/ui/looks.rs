@@ -91,6 +91,44 @@ fn same_picture(a: &Settings, b: &Settings) -> bool {
     LOOKS[0].is_on(a, b)
 }
 
+/// Which of the picture's settings the Look section's sliders changed, as
+/// the panel calls it (the first, of several).
+pub fn changed(a: &Settings, b: &Settings) -> Option<&'static str> {
+    [
+        ("exposure", a.exposure != b.exposure),
+        ("tone map", a.tonemap != b.tonemap),
+        ("highlight colour", a.highlight_hue != b.highlight_hue),
+        ("saturation", a.saturation != b.saturation),
+        ("contrast", a.contrast != b.contrast),
+        ("warmth", a.warmth != b.warmth),
+        ("bloom", a.bloom != b.bloom),
+        ("bloom strength", a.bloom_strength != b.bloom_strength),
+        ("bloom threshold", a.bloom_threshold != b.bloom_threshold),
+        ("edge smoothing", a.edge_aa != b.edge_aa),
+        ("vignette", a.vignette != b.vignette),
+    ]
+    .into_iter()
+    .find_map(|(name, is)| is.then_some(name))
+}
+
+/// What is kept with a copy of a scene's unsaved edits (recover.rs), whose
+/// file has the picture's settings as they were and no word of what they
+/// were before: the look under them, and the settings made by hand before a
+/// look. Without it, a look put on and not saved was all there was to go
+/// back to after a recovery.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Aside {
+    under: Option<Under>,
+    before: Option<Settings>,
+}
+
+impl Aside {
+    /// Of a copy kept at `copy`, if anything was.
+    pub fn read(copy: &Path) -> Option<Aside> {
+        serde_json::from_str(&std::fs::read_to_string(super::recover::beside(copy)).ok()?).ok()
+    }
+}
+
 /// Where the pairs are, by the scenes' whole paths.
 pub fn file() -> PathBuf {
     super::config::Config::path().with_file_name("looks.json")
@@ -185,14 +223,38 @@ impl App {
         (LOOKS.iter().position(|l| l.is_on(&own, &self.settings))? > 0).then_some(Under { saved: self.settings, own })
     }
 
+    /// What is to be kept with a copy of the unsaved edits, if there is
+    /// anything to go back to: the scene's own look under the one it has
+    /// now, however that was made, and what was set by hand before it.
+    pub(super) fn aside(&self) -> Option<Aside> {
+        let own = self.own_settings();
+        let under = (!same_picture(&own, &self.settings)).then_some(Under { saved: self.settings, own });
+        (under.is_some() || self.desk.before.is_some()).then_some(Aside { under, before: self.desk.before })
+    }
+
+    /// A copy of the scene's unsaved edits is recovered: what was kept with
+    /// it (none, by an older build or with no look on: what is known of the
+    /// scene's file).
+    pub(super) fn take_aside(&mut self, aside: Option<Aside>) {
+        (self.desk.under, self.desk.before) = match aside {
+            Some(a) => (a.under, a.before),
+            None => (recall(&file(), &self.path), None),
+        };
+    }
+
     pub(super) fn set_look(&mut self, i: usize) {
         let own = self.own_settings();
         // (settings made by hand: the tile "Before" brings them back)
         if !LOOKS.iter().any(|l| l.is_on(&own, &self.settings)) {
             self.desk.before = Some(self.settings);
         }
+        let was = self.settings;
         LOOKS[i].apply(&own, &mut self.settings);
-        self.say(format!("look: {}", LOOKS[i].name.to_lowercase()));
+        let name = LOOKS[i].name.to_lowercase();
+        if !same_picture(&was, &self.settings) {
+            self.doc.picture(&if i == 0 { "back to the scene's own look".into() } else { format!("the {name} look") }, was);
+        }
+        self.say(format!("look: {name}"));
     }
 
     /// The looks as tiles, three to a row.
@@ -265,6 +327,7 @@ impl App {
             let r = ui.button("Back to before the look").on_hover_text("The picture as you had set it by hand, before a look took its place.");
             super::script::mark(ui.ctx(), "Before", r.rect);
             if r.clicked() {
+                self.doc.picture("back to before the look", self.settings);
                 LOOKS[0].apply(&b, &mut self.settings);
                 self.say("look: as you had it before");
             }
@@ -312,6 +375,40 @@ mod tests {
         remember(&file, &scene, None);
         assert_eq!(recall(&file, &scene), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A look put on and never saved, kept with the unsaved edits: read
+    /// back, the scene's own is under it, and what was set by hand before it.
+    #[test]
+    fn a_look_not_saved_is_kept_with_the_edits() {
+        let dir = std::env::temp_dir().join(format!("ray-aside-{}", std::process::id()));
+        let (scene, own) = (Path::new("/somewhere/a.json"), Settings { exposure: 1.7, ..Settings::default() });
+        let by_hand = Settings { exposure: 0.4, ..own };
+        let mut on = own;
+        LOOKS[5].apply(&own, &mut on);
+        let a = Aside { under: Some(Under { saved: on, own }), before: Some(by_hand) };
+        super::super::recover::write(&dir, scene, "{}", serde_json::to_string(&a).ok().as_deref()).unwrap();
+        let (copy, _) = super::super::recover::take(&dir, scene).unwrap();
+        let back = Aside::read(&copy).unwrap();
+        assert!(same_picture(&back.under.unwrap().own, &own) && same_picture(&back.under.unwrap().saved, &on) && same_picture(&back.before.unwrap(), &by_hand));
+        assert_eq!(Aside::read(Path::new("/nowhere/b.json")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every setting a look changes has its name in the undo history.
+    #[test]
+    fn what_a_slider_changed_is_named() {
+        let own = Settings::default();
+        assert_eq!(changed(&own, &own), None);
+        assert_eq!(changed(&own, &Settings { warmth: 0.3, ..own }), Some("warmth"));
+        for l in &LOOKS[1..] {
+            let mut s = own;
+            l.apply(&own, &mut s);
+            assert!(changed(&own, &s).is_some(), "{}", l.name);
+        }
+        for s in [Settings { edge_aa: !own.edge_aa, ..own }, Settings { bloom_threshold: 9.0, ..own }, Settings { highlight_hue: 0.123, ..own }] {
+            assert!(!same_picture(&own, &s) && changed(&own, &s).is_some());
+        }
     }
 
     #[test]

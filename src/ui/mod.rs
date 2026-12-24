@@ -19,6 +19,7 @@ mod palette;
 mod record;
 mod recover;
 mod help;
+mod history;
 mod inspector;
 mod library;
 mod materials;
@@ -1128,6 +1129,10 @@ struct Desk {
     before: Option<crate::settings::Settings>,
     /// a look saved into the file: its settings, and the scene's own under it
     under: Option<looks::Under>,
+    /// whether this run has a copy of the unsaved edits (recover.rs), and
+    /// what was kept with it
+    kept: bool,
+    kept_look: Option<looks::Aside>,
     /// how far each step of RAY_TEST_INPUT is (tests)
     script: Vec<u8>,
     /// the scene browser's pictures (from when it is first opened)
@@ -1717,6 +1722,9 @@ impl App {
         }
         let under = self.under_look();
         self.store_view();
+        // (no edit of the scene: a step back would have taken the camera and
+        // the look saved out of the file's picture of them)
+        self.doc.everywhere(&["camera", "render"]);
         match self.doc.save(&path) {
             Ok(()) => {
                 looks::remember(&looks::file(), &path, under);
@@ -1912,12 +1920,22 @@ impl App {
         if self.keep_failed.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.kept_version = 0;
         }
-        if !self.config.keep_edits || !self.doc.dirty || self.doc.version == self.kept_version {
+        // (undone back to what the file has: there is nothing to recover)
+        if !self.doc.dirty && std::mem::take(&mut self.desk.kept) {
+            recover::forget(&recover::dir(), &self.path);
+            self.kept_version = 0;
+        }
+        if !self.config.keep_edits || !self.doc.dirty {
             return;
         }
         // (RAY_TEST_KEEP_EVERY=seconds: sooner, and said, for tests)
         let test = std::env::var("RAY_TEST_KEEP_EVERY").ok().and_then(|v| v.parse::<f32>().ok());
         if !now && self.last_keep.elapsed().as_secs_f32() < test.unwrap_or(recover::EVERY) {
+            return;
+        }
+        // (a look put on since is as much to keep as an edit)
+        let look = self.aside();
+        if self.doc.version == self.kept_version && look == self.desk.kept_look {
             return;
         }
         if !now && test.is_some() {
@@ -1931,9 +1949,11 @@ impl App {
         self.last_keep = Instant::now();
         let mut v = self.doc.v.clone();
         self.view_into(&mut v);
+        (self.desk.kept, self.desk.kept_look) = (true, look);
+        let look = look.and_then(|a| serde_json::to_string(&a).ok());
         let (dir, scene, failed) = (recover::dir(), self.path.clone(), self.keep_failed.clone());
         let write = move || {
-            let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| recover::write(&dir, &scene, &(t + "\n")).map_err(|e| e.to_string()));
+            let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| recover::write(&dir, &scene, &(t + "\n"), look.as_deref()).map_err(|e| e.to_string()));
             if let Err(e) = r {
                 eprintln!("ray: unsaved edits could not be kept in {}: {e}", dir.display());
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1986,7 +2006,7 @@ impl App {
         self.path = scene;
         // (opened as the copy, which has no look of its own on record: the
         // next save would have forgotten what is under the scene's)
-        self.desk.under = looks::recall(&looks::file(), &self.path);
+        self.take_aside(looks::Aside::read(&kept));
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
         let on_disk = crate::scene::read_doc(&self.path).ok().map(|(mut v, _)| {
@@ -1995,7 +2015,7 @@ impl App {
         });
         let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
         self.original_on_disk = !unsaved;
-        self.doc.dirty = unsaved;
+        self.doc.set_unsaved(unsaved);
         self.recovery = Some((kept, when));
         // (this run has no copy of its own of what it recovered: the next
         // write, or the window closing, makes one)
@@ -2041,7 +2061,7 @@ impl App {
         });
         let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
         self.original_on_disk = !unsaved;
-        self.doc.dirty = unsaved;
+        self.doc.set_unsaved(unsaved);
         (self.game, self.gun) = (None, None);
         let walker = moment.get("game").and_then(|g| Some((serde_json::from_value::<[f64; 3]>(g.get("feet")?.clone()).ok()?, g.get("height")?.as_f64()?, g.get("frame").and_then(|f| serde_json::from_value::<[[f64; 3]; 3]>(f.clone()).ok()))));
         self.cam.frame = None;
@@ -3041,6 +3061,8 @@ impl App {
     fn drop_all(&mut self) {
         // (held still, nothing would fall)
         self.pause(false);
+        // (one undo step back to where everything stood)
+        self.doc.step("drop all");
         self.placed.0.clear();
         for o in 0..self.scene.objects.len() {
             let ob = &self.scene.objects[o];
@@ -4081,6 +4103,8 @@ impl App {
         match act {
             Act::Panels if !(self.show_scene || self.show_render || self.show_perf) => "Show panels".into(),
             Act::Pause if self.paused.is_some() => "Resume".into(),
+            Act::Undo => self.doc.undo_name().map_or("Undo".into(), |n| format!("Undo {n}")),
+            Act::Redo => self.doc.redo_name().map_or("Redo".into(), |n| format!("Redo {n}")),
             Act::Frame if !matches!(self.sel, Selection::Node { .. }) => "Frame everything".into(),
             Act::Recover => match &self.recovery {
                 Some((_, when)) => format!("Recover unsaved edits ({})", recover::ago(*when)),
@@ -4173,10 +4197,10 @@ impl App {
     /// Puts the scene back as it was opened: every edit and everything the
     /// physics moved (one undo step), the start view.
     fn reset_scene(&mut self) {
-        self.doc.checkpoint(true);
+        self.doc.step("reset scene");
         self.doc.v = self.original.clone();
         self.doc.touch();
-        self.doc.dirty = !self.original_on_disk;
+        self.doc.set_unsaved(!self.original_on_disk);
         self.emitters.clear();
         self.world.bodies.clear();
         self.world.ripples.clear();
@@ -4208,19 +4232,31 @@ impl App {
     }
 
     fn undo(&mut self) {
-        if self.doc.undo() {
-            self.lost_bodies();
-            self.placed.0.clear();
-            self.say("undone");
+        if let Some(back) = self.doc.undo(&self.settings) {
+            self.gone_back("undone", back);
         }
     }
 
     fn redo(&mut self) {
-        if self.doc.redo() {
+        if let Some(back) = self.doc.redo(&self.settings) {
+            self.gone_back("redone", back);
+        }
+    }
+
+    /// The document went a step back (or on again): the rest follows it, and
+    /// what the step was is said.
+    fn gone_back(&mut self, how: &str, back: doc::Back) {
+        if let Some(p) = &back.picture {
+            looks::LOOKS[0].apply(p, &mut self.settings);
+        }
+        if let Some(sel) = back.sel {
+            self.sel = sel;
+        }
+        if back.scene {
             self.lost_bodies();
             self.placed.0.clear();
-            self.say("redone");
         }
+        self.say(format!("{how}: {}", back.what));
     }
 
     fn delete(&mut self) {
@@ -5116,6 +5152,10 @@ impl eframe::App for App {
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
         self.frames += 1;
         self.pointer_at_work = ctx.is_using_pointer() || self.test_draft;
+        // (what the user has hold of: a press of the pointer, or the field
+        // typed in. All it changes until it is let go is one undo step)
+        let press = ctx.input(|i| if i.pointer.any_down() { i.pointer.press_start_time().map(f64::to_bits) } else { None });
+        self.doc.frame(press.or_else(|| ctx.memory(|m| m.focused()).map(|id| id.value())), &self.sel);
         // (here, not in the browser's window: that is not drawn in game mode)
         if let Some(t) = &self.desk.thumbs {
             t.rest(self.file_dialog.is_none() || self.view_in_use());

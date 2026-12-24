@@ -5,10 +5,12 @@
 //! the scene is opened, what was kept is offered (File > Recover unsaved
 //! edits); saving the scene, or giving its edits up, removes it.
 //!
-//! Two files a scene at most, in `dir`: `NAME-HASH.json`, this run's, and
+//! Two copies a scene at most, in `dir`: `NAME-HASH.json`, this run's, and
 //! `NAME-HASH.kept.json`, what an earlier run left, set aside when the scene
 //! is opened so that this run's own writes do not go over it before it has
-//! been looked at.
+//! been looked at. With a look on that the scene's file does not have, each
+//! has a file beside it that ends in `.look` (looks.rs): what was under it,
+//! which a scene's file has no field for.
 
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -48,16 +50,33 @@ pub fn kept(dir: &Path, scene: &Path) -> PathBuf {
     dir.join(format!("{}.kept.json", name(scene)))
 }
 
+/// What is kept with the copy at `copy` and has no place in it.
+pub fn beside(copy: &Path) -> PathBuf {
+    copy.with_extension("look")
+}
+
 /// Keeps `text` (the scene as it is, with its unsaved edits) for the scene
-/// at `scene`: whole or not at all (written beside the file, then renamed).
-pub fn write(dir: &Path, scene: &Path, text: &str) -> std::io::Result<()> {
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// at `scene`, and `look` beside it: each whole or not at all.
+pub fn write(dir: &Path, scene: &Path, text: &str, look: Option<&str>) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let to = file(dir, scene);
+    // (the look first: a copy is never without the one it had)
+    match look {
+        Some(look) => put(&beside(&to), look)?,
+        None => remove(&beside(&to)),
+    }
+    put(&to, text)
+}
+
+fn remove(file: &Path) {
+    let _ = std::fs::remove_file(file);
+}
+
+/// Writes `text` beside the file `to`, then renames it to that.
+fn put(to: &Path, text: &str) -> std::io::Result<()> {
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let part = to.with_extension(format!("part-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-    std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, &to)).inspect_err(|_| {
-        let _ = std::fs::remove_file(&part);
-    })
+    std::fs::write(&part, text).and_then(|_| std::fs::rename(&part, to)).inspect_err(|_| remove(&part))
 }
 
 /// The scene at `scene` is opened: what an earlier run kept of its unsaved
@@ -65,8 +84,9 @@ pub fn write(dir: &Path, scene: &Path, text: &str) -> std::io::Result<()> {
 /// and what is set aside is returned with when it was written.
 pub fn take(dir: &Path, scene: &Path) -> Option<(PathBuf, SystemTime)> {
     let (from, to) = (file(dir, scene), kept(dir, scene));
-    if from.exists() {
-        let _ = std::fs::rename(&from, &to);
+    if from.exists() && std::fs::rename(&from, &to).is_ok() && std::fs::rename(beside(&from), beside(&to)).is_err() {
+        // (it had none: what is there was the last one's)
+        remove(&beside(&to));
     }
     let when = std::fs::metadata(&to).and_then(|m| m.modified()).ok()?;
     Some((to, when))
@@ -75,12 +95,16 @@ pub fn take(dir: &Path, scene: &Path) -> Option<(PathBuf, SystemTime)> {
 /// This run's edits to the scene are saved or given up: its file goes
 /// (what an earlier run left stays until `clear`).
 pub fn forget(dir: &Path, scene: &Path) {
-    let _ = std::fs::remove_file(file(dir, scene));
+    let copy = file(dir, scene);
+    remove(&copy);
+    remove(&beside(&copy));
 }
 
 /// What an earlier run left is not wanted: it goes (this run's stays).
 pub fn discard(dir: &Path, scene: &Path) {
-    let _ = std::fs::remove_file(kept(dir, scene));
+    let copy = kept(dir, scene);
+    remove(&copy);
+    remove(&beside(&copy));
 }
 
 /// The scene is saved as it is now: nothing is kept of its edits, this
@@ -100,7 +124,7 @@ pub fn prune(dir: &Path, age: std::time::Duration) -> usize {
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let ours = name.ends_with(".json") || name.contains(".part-");
+            let ours = name.ends_with(".json") || name.ends_with(".look") || name.contains(".part-");
             let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > age));
             ours && old && e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(e.path()).is_ok()
         })
@@ -136,32 +160,59 @@ mod tests {
         // nothing kept: nothing offered
         assert!(take(&dir, a).is_none());
         // kept twice: the later
-        write(&dir, a, "one").unwrap();
-        write(&dir, a, "two").unwrap();
+        write(&dir, a, "one", None).unwrap();
+        write(&dir, a, "two", None).unwrap();
         assert_eq!(std::fs::read_to_string(file(&dir, a)).unwrap(), "two");
         assert!(take(&dir, b).is_none(), "the other scene has none");
         // opened again: set aside and offered; this run's own go beside it
         let (offered, when) = take(&dir, a).unwrap();
         assert_eq!((offered.clone(), std::fs::read_to_string(&offered).unwrap().as_str()), (kept(&dir, a), "two"));
         assert!(when <= SystemTime::now() && !file(&dir, a).exists());
-        write(&dir, a, "three").unwrap();
+        write(&dir, a, "three", None).unwrap();
         assert_eq!(std::fs::read_to_string(&offered).unwrap(), "two", "what was offered is not written over");
         // given up: this run's goes, the offer stays; and still offered next time
         forget(&dir, a);
         assert!(!file(&dir, a).exists() && offered.exists());
         assert_eq!(take(&dir, a).map(|t| t.0), Some(offered.clone()));
         // a later run's replaces the offer
-        write(&dir, a, "four").unwrap();
+        write(&dir, a, "four", None).unwrap();
         assert_eq!(std::fs::read_to_string(take(&dir, a).unwrap().0).unwrap(), "four");
         // not wanted: the offer goes, this run's own stay
-        write(&dir, a, "mine").unwrap();
+        write(&dir, a, "mine", None).unwrap();
         discard(&dir, a);
         assert!(!kept(&dir, a).exists() && file(&dir, a).exists());
         // saved: nothing left
-        write(&dir, a, "five").unwrap();
+        write(&dir, a, "five", None).unwrap();
         clear(&dir, a);
         assert!(take(&dir, a).is_none());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no parts left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What was under a look goes wherever its copy goes: set aside with it,
+    /// gone with it, and never left for a copy that had no look.
+    #[test]
+    fn a_look_goes_with_its_copy() {
+        let dir = std::env::temp_dir().join(format!("ray-test-{}-beside", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = Path::new("/somewhere/a.json");
+        let look = |copy: &Path| std::fs::read_to_string(beside(copy)).ok();
+        write(&dir, a, "one", Some("noir")).unwrap();
+        let (offered, _) = take(&dir, a).unwrap();
+        assert_eq!((look(&offered).as_deref(), look(&file(&dir, a))), (Some("noir"), None));
+        // this run's own, beside what is offered
+        write(&dir, a, "two", Some("golden")).unwrap();
+        assert_eq!(look(&offered).as_deref(), Some("noir"));
+        // the look taken off again before the next write
+        write(&dir, a, "two", None).unwrap();
+        assert_eq!(look(&file(&dir, a)), None);
+        assert_eq!(take(&dir, a).map(|t| look(&t.0)), Some(None), "the last copy's look is not this one's");
+        write(&dir, a, "three", Some("cold")).unwrap();
+        forget(&dir, a);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the copy offered");
+        write(&dir, a, "four", Some("cold")).unwrap();
+        clear(&dir, a);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -172,10 +223,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ray-test-{}-prune", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let scene = Path::new("/somewhere/old scene.json");
-        write(&dir, scene, "old").unwrap();
+        write(&dir, scene, "old", None).unwrap();
         let _ = take(&dir, scene);
-        write(&dir, scene, "old too").unwrap();
-        write(&dir, Path::new("/somewhere/new scene.json"), "new").unwrap();
+        write(&dir, scene, "old too", None).unwrap();
+        write(&dir, Path::new("/somewhere/new scene.json"), "new", None).unwrap();
         std::fs::write(dir.join("notes.txt"), "not a copy").unwrap();
         let long_ago = SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 3600);
         for f in [file(&dir, scene), kept(&dir, scene), dir.join("notes.txt")] {
