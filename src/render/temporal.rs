@@ -202,6 +202,8 @@ pub struct Room {
     /// gathered frames of the count under way, and those of them over their beat
     seen: u32,
     late: u32,
+    /// frames until they are counted (SETTLE)
+    settle: u32,
 }
 
 /// Milliseconds a frame for gathering and post; and how far over is too far.
@@ -220,13 +222,16 @@ const ALONE: u32 = 120;
 /// megapixel on six busy threads it was in time, and one in ten was not.)
 const COUNT: u32 = 60;
 const MISSED: u32 = 3;
+/// Not counted: so many frames after gathering began, or at other pixels. A
+/// scene's first frames, and the first into new buffers, are late anyway.
+const SETTLE: u32 = 30;
 /// Fewer pixels than this are not worth gathering.
 const LEAST_PIXELS: f32 = 250_000.0;
 
 impl Room {
     pub fn new(threads: usize) -> Room {
         let whole = if threads >= 4 { (threads as f32 * 100_000.0).min(MOST_PIXELS) } else { 0.0 };
-        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600, trace: 0.0, pass: 0.0, worse: 0, alone: 0, post: 1.05e-5 / threads.max(1) as f32, seen: 0, late: 0 }
+        Room { whole, pixels: whole, cost: 0.0, timed: 0, since: 0, wait: 600, trace: 0.0, pass: 0.0, worse: 0, alone: 0, post: 1.05e-5 / threads.max(1) as f32, seen: 0, late: 0, settle: SETTLE }
     }
 
     /// The size to gather a view of `view` pixels at. None: not at all.
@@ -245,8 +250,12 @@ impl Room {
     pub fn drawn(&mut self, traced: usize, ms: f32, pixels: usize, post: f32, beat: Option<f32>) {
         self.frame(pixels, post);
         if pixels > 0 && let Some(beat) = beat {
-            self.seen += 1;
-            self.late += (ms + post > beat) as u32;
+            if self.settle > 0 {
+                self.settle -= 1;
+            } else {
+                self.seen += 1;
+                self.late += (ms + post > beat) as u32;
+            }
             if self.late >= MISSED {
                 let fit = pixels as f32 * 0.5;
                 self.less(if fit >= LEAST_PIXELS { fit } else { 0.0 });
@@ -278,7 +287,8 @@ impl Room {
         if self.pixels < self.whole {
             self.wait = (self.wait * 2).min(20_000);
         }
-        (self.pixels, self.timed, self.since, self.seen, self.late) = (pixels, 0, 0, 0, 0);
+        (self.pixels, self.timed, self.since) = (pixels, 0, 0);
+        (self.seen, self.late, self.settle) = (0, 0, SETTLE);
     }
 
     /// A moving frame was drawn: `ms` it took to gather `pixels` and make the
@@ -305,6 +315,7 @@ impl Room {
             if fit > self.pixels * 1.3 {
                 self.pixels = fit;
                 self.timed = 0;
+                (self.seen, self.late, self.settle) = (0, 0, SETTLE);
                 self.wait = (self.wait * 2).min(20_000);
             }
             self.since = 0;
@@ -1017,7 +1028,8 @@ mod tests {
             let mut room = Room::new(22);
             for i in 1..=300 {
                 let n = room.of(view).map_or(0, |(w, h)| w * h);
-                let slow = i % every == 0 && (n > 600_000 || !helps);
+                // (and the scene's first frames, all of them)
+                let slow = i <= 20 || (i % every == 0 && (n > 600_000 || !helps));
                 room.drawn(127_000, if slow { 18.0 } else { 8.0 }, n, n as f32 * 3.5e-6, Some(16.7));
             }
             room.of(view).map_or(0, |(w, h)| w * h)
