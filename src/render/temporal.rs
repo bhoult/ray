@@ -148,9 +148,10 @@ pub struct Temporal {
 const KEEP: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The history's size for a view of `view` pixels drawn at `w` x `h`: the
-/// view's own up to MOST_PIXELS. None: the frame has about as many already
-/// (`on`, frames are being gathered: they go on being until it has as many,
-/// so that a frame near the limit does not go from one to the other).
+/// view's own up to MOST_PIXELS. None: that is not enough more than the
+/// frame's own (`on`, frames are being gathered: they go on being until it is
+/// no more, so that a frame near the limit does not go from one to the other;
+/// Room judges whether that is worth it).
 pub fn size(view: (usize, usize), (w, h): (usize, usize), on: bool) -> Option<(usize, usize)> {
     let area = (view.0 * view.1) as f32;
     let k = (MOST_PIXELS / area.max(1.0)).sqrt().min(1.0);
