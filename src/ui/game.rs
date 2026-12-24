@@ -25,11 +25,11 @@ use std::time::Instant;
 
 type D3 = [f64; 3];
 /// A rotation, rows: the walker's frame (its x, up and z) into the world.
-type M3 = [D3; 3];
+pub type M3 = [D3; 3];
 
 /// The eye's height and the body spheres' radius, as fractions of its height.
 pub const EYE: f64 = 0.92;
-const RADIUS: f64 = 0.2;
+pub const RADIUS: f64 = 0.2;
 /// A person's height (m): speeds, gravity and thrust are a person's per this.
 pub const HUMAN: f64 = 1.8;
 /// Heights it can take (m): an anchored sponge's finest holes are 0.4 nm
@@ -159,6 +159,13 @@ pub struct Game {
     /// (`REST_BALL`): held where it is
     still: Option<(D3, f64)>,
     pub resting: bool,
+    /// the compiled object it stands on, and how fast that carries it along
+    /// (its frame, m/s; `vel` is against it while it stands)
+    pub on: Option<u32>,
+    pub carried: D3,
+    /// what stood in its way in the last step: the compiled object, and the
+    /// way out of it (its frame)
+    pub against: Vec<(u32, D3)>,
 }
 
 /// A new floor (the middle button): the walker's frame turning from `from`
@@ -186,11 +193,35 @@ pub struct Probe<'a, 'c> {
     regs: &'a mut Regs,
     /// the frame the points it is asked about are in (None: the world's)
     frame: Option<M3>,
+    /// the compiled objects the last eight distances were to (-1: none)
+    who: [i32; 8],
+    /// what is moving about by itself: how fast at a point (world, m/s), and
+    /// whether it gives way when it is walked into (None: it stands still)
+    loose: Option<Loose<'a>>,
 }
+
+pub type Loose<'a> = &'a dyn Fn(u32, D3) -> Option<(D3, bool)>;
 
 impl<'a, 'c> Probe<'a, 'c> {
     pub fn new(ctx: &'a Ctx<'c>, regs: &'a mut Regs) -> Self {
-        Probe { ctx, regs, frame: None }
+        Probe { ctx, regs, frame: None, who: [-1; 8], loose: None }
+    }
+
+    /// The same, asked in a walker's frame.
+    pub fn framed(self, frame: Option<M3>) -> Self {
+        Probe { frame, ..self }
+    }
+
+    /// The same among things that move (`loose`).
+    pub fn among(self, loose: Loose<'a>) -> Self {
+        Probe { loose: Some(loose), ..self }
+    }
+
+    /// How fast object `who` moves at `p`, both in the probe's frame, and
+    /// whether it gives way (None: it stands still).
+    fn moving(&self, who: i32, p: D3) -> Option<(D3, bool)> {
+        let (v, yields) = self.loose?(u32::try_from(who).ok()?, self.frame.map_or(p, |m| turn(m, p)))?;
+        Some((self.frame.map_or(v, |m| unturn(m, v)), yields))
     }
 
     /// The distance at up to eight points (at most `radius`): as world
@@ -217,7 +248,8 @@ impl<'a, 'c> Probe<'a, 'c> {
         };
         let p = V8::new(lanes(0, false), lanes(1, false), lanes(2, false));
         let dp = V8::new(lanes(0, true), lanes(1, true), lanes(2, true));
-        let (d, _) = dist_query_at(self.ctx, self.regs, p, dp, radius as f32, M8::none_set(), &[]);
+        let (d, who) = dist_query_at(self.ctx, self.regs, p, dp, radius as f32, M8::none_set(), &[]);
+        self.who = who.to_array();
         d.to_array().map(f64::from)
     }
 
@@ -285,7 +317,7 @@ impl Game {
     pub fn stand(probe: &mut Probe, feet: D3, height: f64) -> Game {
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let grounded = ground(probe, feet, height);
-        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false }
+        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], against: Vec::new() }
     }
 
     /// The world changed under it (the scene: an edit, something moving;
@@ -293,6 +325,43 @@ impl Game {
     /// rest, until it has kept still again.
     pub fn stir(&mut self) {
         (self.still, self.resting) = (None, false);
+    }
+
+    /// Where the keys take it, standing, looking along `yaw`: across, m/s in
+    /// its frame (wading is slower, the deeper the slower).
+    pub fn heading(&self, yaw: f32, input: &Input) -> D3 {
+        let speed = if input.run { RUN } else { WALK } * self.height / HUMAN * (1.0 - 0.6 * self.wet);
+        scale(wish(yaw, input), speed)
+    }
+
+    /// How hard it can push now, of what it can standing: swimming or in the
+    /// air it has nothing to push off, and climbing out of the water onto
+    /// something it pulls itself up on that, not pushes it away.
+    pub fn footing(&self) -> f64 {
+        if self.climbing || self.turn.is_some() {
+            0.0
+        } else if self.grounded {
+            1.0
+        } else if self.wet > 0.2 {
+            0.1
+        } else {
+            0.35
+        }
+    }
+
+    /// What it stands on took it along by `by` (world).
+    pub fn carry(&mut self, by: D3) {
+        let by = self.frame.map_or(by, |m| unturn(m, by));
+        self.feet = add(self.feet, by);
+    }
+
+    /// A direction of its frame, in the world, and back.
+    pub fn to_world(&self, v: D3) -> D3 {
+        self.world(v)
+    }
+
+    pub fn to_own(&self, v: D3) -> D3 {
+        self.frame.map_or(v, |m| unturn(m, v))
     }
 
     /// One standing at `feet` (world) in `frame` (a screenshot's walker on a
@@ -363,6 +432,7 @@ impl Game {
         let vel = scale(sub(rel, scale(fall, 0.5 * land * land)), 1.0 / land);
         self.turn = Some(Turn { from, axis: unit(axis), angle, secs, t: 0.0, start: eye, vel, fall, land, flying: true });
         self.grounded = false;
+        (self.on, self.carried) = (None, [0.0; 3]);
         self.climbing = false;
         self.diving = false;
     }
@@ -492,11 +562,7 @@ impl Game {
         let g = gravity.max(0.0) * s;
         let (sy, cy) = (yaw as f64).sin_cos();
         let ahead = [-sy, 0.0, -cy];
-        let mut wish = add(scale(ahead, input.forward), scale([cy, 0.0, -sy], input.right));
-        let l = len(wish);
-        if l > 1.0 {
-            wish = scale(wish, 1.0 / l);
-        }
+        let wish = wish(yaw, input);
         // how much of it is under water (from the feet up), and whether its
         // eye is, by more than `by` of its height
         let wet_at = |f: D3| water.map_or(0.0, |w| ((w(f[0], f[2]) - f[1]) / h).clamp(0.0, 1.0));
@@ -509,9 +575,8 @@ impl Game {
         if len(dive_wish) > 1.0 {
             dive_wish = unit(dive_wish);
         }
-        // wading is slower, the deeper the slower
+        let target = self.heading(yaw, input);
         let speed = if input.run { RUN } else { WALK } * s * (1.0 - 0.6 * self.wet);
-        let target = scale(wish, speed);
         let swim = if input.run { SWIM_RUN } else { SWIM } * s;
         // the rocket is on its back: looking down it leans forward and the
         // push tips forward, looking up back; never past LEAN
@@ -542,8 +607,9 @@ impl Game {
                     self.vel = add(self.vel, scale(d, want - along));
                 }
             }
-            self.grounded = false;
+            self.leave();
         }
+        self.against.clear();
         // in steps of at most half a sphere's radius: a wall or a floor
         // thinner than that is never passed through
         let most = len(self.vel) + speed.max(swim) + (CLIMB + JUMP + LEAP + (G + g / s.max(1e-300)) * dt) * s;
@@ -620,12 +686,14 @@ impl Game {
             let blocked = self.walk(probe, scale(self.vel, ds));
             // walked into a ledge no higher than STEP: a hop just onto it, at
             // walking speed, so it clears the edge
-            if was && blocked && len(wish) > 0.1
+            // (not onto what is giving way: that it shoves along)
+            if was && blocked == Blocked::Fast && len(wish) > 0.1
                 && let Some(rise) = ledge(probe, self.feet, h, unit(wish))
             {
                 self.vel = [target[0], (2.0 * g * (rise + 0.15 * r)).sqrt(), target[2]];
-                self.grounded = false;
+                self.leave();
             }
+            let blocked = blocked != Blocked::Not;
             if self.climbing && (self.grounded || self.vel[1] <= 0.0) {
                 // (ended without standing: spent, whatever stopped it)
                 self.climb_spent = !self.grounded;
@@ -663,9 +731,18 @@ impl Game {
         }
     }
 
+    /// Off what it stands on: what that carried it along at is its own now
+    /// (as much as it can run at twice over: it is not flung off).
+    fn leave(&mut self) {
+        self.grounded = false;
+        let (v, most) = (len(self.carried), 2.0 * RUN * self.height / HUMAN);
+        self.vel = add(self.vel, scale(self.carried, if v > most { most / v } else { 1.0 }));
+        self.carried = [0.0; 3];
+    }
+
     /// Moves the body by `delta`, sliding along what it meets; whether
     /// something stopped most of its move across.
-    fn walk(&mut self, probe: &mut Probe, delta: D3) -> bool {
+    fn walk(&mut self, probe: &mut Probe, delta: D3) -> Blocked {
         let h = self.height;
         let r = RADIUS * h;
         let start = self.feet;
@@ -675,11 +752,21 @@ impl Game {
         let want = len(across);
         let blocked = want > 1e-3 * r && dot(sub(end, start), across) / want < 0.5 * want;
         self.feet = end;
+        let mut way = Blocked::Not;
         // nothing of the velocity goes on into what it pushed against: a
         // floor stops the fall, a ceiling the rise, a wall the walk into it
         // (across only: where a floor meets a wall the normal leans, and the
         // walk into the corner turned into a leap up)
-        for n in met {
+        for (n, who) in met {
+            let moves = probe.moving(who, end);
+            if n[1] <= 0.7 && let Ok(o) = u32::try_from(who) {
+                if blocked && way != Blocked::Fast {
+                    way = if moves.is_some_and(|m| m.1) { Blocked::Yields } else { Blocked::Fast };
+                }
+                if !self.against.iter().any(|(a, m)| *a == o && dot(*m, n) > 0.99) && self.against.len() < 16 {
+                    self.against.push((o, n));
+                }
+            }
             if n[1] > 0.7 {
                 self.vel[1] = self.vel[1].max(0.0);
             } else if n[1] < -0.7 {
@@ -695,16 +782,30 @@ impl Game {
                 self.vel[1] = self.vel[1].min(0.0);
             } else {
                 let w = unit([n[0], 0.0, n[2]]);
+                // (behind what gives way it goes on as fast as that: stopped
+                // at it, it started anew at every step, and what it shoved
+                // went by fits. What comes at it gives it no speed)
+                let goes = moves.map_or(0.0, |(v, _)| dot(v, w).min(0.0));
                 let vn = dot(self.vel, w);
-                if vn < 0.0 {
-                    self.vel = sub(self.vel, scale(w, vn));
+                if vn < goes {
+                    self.vel = add(self.vel, scale(w, goes - vn));
                 }
             }
         }
         // (rising off it, as a jump starts, it is not standing: the ground's
         // grip took a leap's push away)
-        self.grounded = self.vel[1] <= 0.0 && ground(probe, self.feet, h);
+        let stood = std::mem::replace(&mut self.grounded, self.vel[1] <= 0.0 && ground(probe, self.feet, h));
+        if stood && !self.grounded {
+            self.leave();
+        }
         if self.grounded {
+            self.on = u32::try_from(probe.who[0]).ok();
+            self.carried = probe.moving(probe.who[0], self.feet).map_or([0.0; 3], |m| m.0);
+            if !stood {
+                // (come down on something moving: from here on its speed is
+                // against that)
+                self.vel = sub(self.vel, self.carried);
+            }
             self.vel[1] = 0.0;
             // down to the ground it stands on (walking down a slope or off a
             // low step, without gravity it would float off it): the gap
@@ -714,8 +815,11 @@ impl Game {
             if gap > 2e-3 * r && gap < 0.5 * r {
                 self.feet[1] -= gap - 1e-3 * r;
             }
+        } else {
+            self.on = None;
         }
-        blocked
+        // (blocked by nothing that says what it is: fast)
+        if blocked && way == Blocked::Not { Blocked::Fast } else { way }
     }
 
     /// R / F: grows or shrinks the body with its feet where they are; it
@@ -748,12 +852,29 @@ impl Game {
     }
 }
 
+/// Whether something stopped most of a move: something that stands fast, or
+/// something that is giving way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Blocked {
+    Not,
+    Yields,
+    Fast,
+}
+
+/// The way the keys point, looking along `yaw`: across, at most 1 long.
+fn wish(yaw: f32, input: &Input) -> D3 {
+    let (sy, cy) = (yaw as f64).sin_cos();
+    let w = add(scale([-sy, 0.0, -cy], input.forward), scale([cy, 0.0, -sy], input.right));
+    let l = len(w);
+    if l > 1.0 { scale(w, 1.0 / l) } else { w }
+}
+
 /// How high a ledge is just past the front of a body (feet `f`, `h` tall,
 /// walking along `dir`), when it is one to hop onto: higher than a crumb,
 /// no higher than STEP, with the space above it open and room for the body
 /// on it. Traced down from STEP above the feet, half a radius past the
 /// body's front.
-fn ledge(probe: &mut Probe, f: D3, h: f64, dir: D3) -> Option<f64> {
+pub fn ledge(probe: &mut Probe, f: D3, h: f64, dir: D3) -> Option<f64> {
     let r = RADIUS * h;
     let top = STEP * h + 0.1 * r;
     let p = add(add(f, scale(dir, 1.5 * r)), [0.0, top, 0.0]);
@@ -799,8 +920,9 @@ fn centres(f: D3, h: f64) -> [D3; 3] {
 }
 
 /// The feet once the body (`h` tall) is pushed out of what it overlaps,
-/// deepest overlap first; the directions it was pushed in go into `met`.
-fn resolve(probe: &mut Probe, mut f: D3, h: f64, met: &mut Vec<D3>) -> D3 {
+/// deepest overlap first; the directions it was pushed in go into `met`,
+/// and which compiled objects those were out of.
+fn resolve(probe: &mut Probe, mut f: D3, h: f64, met: &mut Vec<(D3, i32)>) -> D3 {
     let r = RADIUS * h;
     for _ in 0..6 {
         let c = centres(f, h);
@@ -809,6 +931,7 @@ fn resolve(probe: &mut Probe, mut f: D3, h: f64, met: &mut Vec<D3>) -> D3 {
         if di >= r {
             break;
         }
+        let who = probe.who[i];
         let n = probe.normal(c[i], 0.05 * r, 4.0 * r);
         if !n.iter().all(|c| c.is_finite()) || len(n) < 0.5 {
             break;
@@ -817,7 +940,7 @@ fn resolve(probe: &mut Probe, mut f: D3, h: f64, met: &mut Vec<D3>) -> D3 {
         // creep down a gentle slope, or sideways off an uneven floor)
         let push = if i == 0 && n[1] > 0.7 { [0.0, (r - di + 1e-3 * r) / n[1], 0.0] } else { scale(n, r - di + 1e-3 * r) };
         f = add(f, push);
-        met.push(n);
+        met.push((n, who));
     }
     f
 }
@@ -1532,6 +1655,106 @@ mod tests {
         let r = RADIUS * g.height;
         assert!(moved > 1e-3 && moved < 2.0 && g.height == MIN_HEIGHT, "moved {moved} m, {} tall", g.height);
         assert!(body(&g)[..3].iter().all(|&d| d >= 0.98 * r * (1.0 - 1e-3)), "still stuck: {:?} (radius {r:e})", &body(&g)[..3]);
+    }
+
+    /// Scripted walks, a frame a line, to measure how the walker moves:
+    /// RAY_WALK_DIR=dir cargo test --release measure_walks -- --ignored
+    #[test]
+    #[ignore = "a helper: writes files"]
+    fn measure_walks() {
+        let dir = std::path::PathBuf::from(std::env::var("RAY_WALK_DIR").expect("RAY_WALK_DIR"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let go = Input { forward: 1.0, ..IDLE };
+        let fast = Input { run: true, ..go };
+        let jump = Input { jump: true, ..go };
+        // twelve steps of 17 cm, 28 cm deep, up from z -2 to a landing
+        let mut stairs = vec![serde_json::json!({ "type": "plane" })];
+        for k in 0..12 {
+            let top = 0.17 * (k + 1) as f64;
+            stairs.push(serde_json::json!({ "type": "box", "size": [4, top, 0.28], "position": [0, 0.5 * top, -2.14 - 0.28 * k as f64] }));
+        }
+        stairs.push(serde_json::json!({ "type": "box", "size": [4, 2.04, 6], "position": [0, 1.02, -8.36] }));
+        let stairs = serde_json::Value::Array(stairs);
+        let step = |h: f64| serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, h, 6], "position": [0, 0.5 * h, -5] }]);
+        // a ramp of 25 degrees, its foot at z -2, onto nothing
+        let ramp = serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [6, 4, 20], "position": [0, 1.9, -11.4], "rotation": [25, 0, 0] }]);
+        type Walk<'a> = (&'a str, &'a serde_json::Value, D3, f32, f64, Box<dyn Fn(usize) -> Input + 'a>);
+        let back = std::f32::consts::PI;
+        let (kerb, ledge) = (step(0.12), step(0.4));
+        let flat = serde_json::json!([{ "type": "plane" }]);
+        let walks: Vec<Walk> = vec![
+            ("flat", &flat, [0.0, 1.656, 0.0], 0.0, 3.0, Box::new(move |f| if f < 90 { go } else { IDLE })),
+            ("flat-run", &flat, [0.0, 1.656, 0.0], 0.0, 3.0, Box::new(move |f| if f < 90 { fast } else { IDLE })),
+            ("turn-back", &flat, [0.0, 1.656, 0.0], 0.0, 3.0, Box::new(move |f| if f < 90 { fast } else { Input { forward: -1.0, ..fast } })),
+            ("stairs-up", &stairs, [0.0, 1.656, 0.0], 0.0, 5.0, Box::new(move |_| go)),
+            ("stairs-up-run", &stairs, [0.0, 1.656, 0.0], 0.0, 3.0, Box::new(move |_| fast)),
+            ("stairs-down", &stairs, [0.0, 2.04 + 1.656, -7.5], back, 5.0, Box::new(move |_| go)),
+            ("stairs-down-run", &stairs, [0.0, 2.04 + 1.656, -7.5], back, 3.0, Box::new(move |_| fast)),
+            ("kerb-up", &kerb, [0.0, 1.656, 0.0], 0.0, 2.0, Box::new(move |_| go)),
+            ("kerb-down", &kerb, [0.0, 0.12 + 1.656, -4.0], back, 2.0, Box::new(move |_| go)),
+            ("ledge-up", &ledge, [0.0, 1.656, 0.0], 0.0, 2.0, Box::new(move |_| go)),
+            ("ledge-down", &ledge, [0.0, 0.4 + 1.656, -4.0], back, 2.0, Box::new(move |_| go)),
+            ("ramp-up", &ramp, [0.0, 1.656, 0.0], 0.0, 3.0, Box::new(move |_| go)),
+            ("jump", &flat, [0.0, 1.656, 0.0], 0.0, 3.0, Box::new(move |f| if f == 60 { jump } else { go })),
+        ];
+        for (name, objects, eye, yaw, secs, keys) in walks {
+            let sc = scene(objects.clone());
+            let mut g = spawn(&sc, eye);
+            run(&sc, &mut g, yaw, IDLE, 0.5);
+            let mut out = String::from("t,x,y,z,feet,vx,vy,vz,grounded\n");
+            for f in 0..(secs * 60.0) as usize {
+                run(&sc, &mut g, yaw, keys(f), 1.0 / 60.0);
+                let e = g.eye();
+                out += &format!("{:.4},{:.6},{:.6},{:.6},{:.6},{:.5},{:.5},{:.5},{}\n", (f + 1) as f64 / 60.0, e[0], e[1], e[2], g.feet[1], g.vel[0], g.vel[1], g.vel[2], g.grounded as u8);
+            }
+            std::fs::write(dir.join(format!("{name}.csv")), out).unwrap();
+        }
+        // a jump pressed so many frames before landing, or after walking off
+        // an edge 40 cm high: does it come?
+        let mut out = String::from("what,frames,jumped\n");
+        for early in 1..=12 {
+            let sc = scene(flat.clone());
+            let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+            run(&sc, &mut g, 0.0, IDLE, 0.5);
+            run(&sc, &mut g, 0.0, jump, 1.0 / 60.0);
+            let mut air = 0;
+            let mut twin = 0;
+            while !g.grounded {
+                run(&sc, &mut g, 0.0, go, 1.0 / 60.0);
+                twin += 1;
+            }
+            let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+            run(&sc, &mut g, 0.0, IDLE, 0.5);
+            run(&sc, &mut g, 0.0, jump, 1.0 / 60.0);
+            let mut top = 0.0f64;
+            for f in 0..twin + 30 {
+                run(&sc, &mut g, 0.0, if f + early == twin { jump } else { go }, 1.0 / 60.0);
+                air += !g.grounded as usize;
+                if f > twin {
+                    top = top.max(g.feet[1]);
+                }
+            }
+            out += &format!("before-landing,{early},{}\n", (top > 0.3) as u8);
+            let _ = air;
+        }
+        for late in 1..=12 {
+            let sc = scene(ledge.clone());
+            let mut g = spawn(&sc, [0.0, 0.4 + 1.656, -4.0]);
+            run(&sc, &mut g, back, IDLE, 0.5);
+            let (mut off, mut top) = (None, 0.0f64);
+            for f in 0..240 {
+                let now = off.is_some_and(|o| f == o + late);
+                run(&sc, &mut g, back, if now { jump } else { go }, 1.0 / 60.0);
+                if off.is_none() && !g.grounded {
+                    off = Some(f);
+                }
+                if off.is_some_and(|o| f > o + late) {
+                    top = top.max(g.feet[1]);
+                }
+            }
+            out += &format!("after-edge,{late},{}\n", (top > 0.6) as u8);
+        }
+        std::fs::write(dir.join("jumps.csv"), out).unwrap();
     }
 }
 

@@ -13,7 +13,9 @@
 //! surface into one point each and are resolved with sequential impulses,
 //! Coulomb friction, restitution, friction against spinning in place, and
 //! positional correction. A carried body moves with the mouse and is
-//! infinitely heavy: it shoves what it touches.
+//! infinitely heavy: it shoves what it touches. Game mode's walker is no
+//! body: it is a post the bodies meet (`Walker`) that pushes those in its
+//! way with a force of its own, as much as its size gives it.
 
 use crate::math::{Aabb, Mat3, Vec3};
 use crate::render::trace::{dist_query, sdf_normal};
@@ -227,6 +229,16 @@ pub struct Body {
     pub wet: f32,
     /// when it last set off a ripple
     last_ripple: f32,
+    /// game mode's walker set it moving, or what the walker shoves did: what
+    /// rests on it wakes as it slides out from under
+    pub shoved: bool,
+    /// how the walker urged it on in the last step (m/s, where to), and what
+    /// was left of its push after this one's own friction (N): it is handed
+    /// on to what this one is pushed against
+    urge: Vec3,
+    left: f32,
+    /// when the walker last touched it (the first touch of a while is heard)
+    felt: f32,
 }
 
 /// A body's shape in its own frame: a distance program, or a NURBS surface
@@ -335,6 +347,10 @@ impl Body {
             cell,
             wet: 0.0,
             last_ripple: f32::NEG_INFINITY,
+            shoved: false,
+            urge: Vec3::ZERO,
+            left: 0.0,
+            felt: f32::NEG_INFINITY,
         })
     }
 
@@ -516,6 +532,36 @@ impl Body {
         self.v + self.w.cross(lever)
     }
 
+    /// How fast the part of it at world point `p` moves.
+    pub fn velocity_of(&self, p: Vec3) -> Vec3 {
+        self.velocity_at(p - self.x)
+    }
+
+    /// The push (N) it takes to keep it sliding on a floor under `gravity`:
+    /// its friction, a ball's a tenth of it (it rolls).
+    pub fn drag(&self, gravity: f32) -> f32 {
+        if !self.gravity {
+            return 0.0;
+        }
+        let nearest = self.points.iter().map(|p| p.length()).fold(f32::INFINITY, f32::min);
+        self.friction * self.mass * gravity.abs() * if nearest > 0.9 * self.radius { 0.1 } else { 1.0 }
+    }
+
+    /// The walker sets it moving, with so much push (N) to spare.
+    pub fn set_off(&mut self, left: f32) {
+        (self.shoved, self.left) = (true, left);
+    }
+
+    /// Whether it gives way to the walker, who is pushing it.
+    pub fn yields(&self) -> bool {
+        self.left > 0.0
+    }
+
+    /// How far it reaches along `up` past `from`.
+    fn top(&self, r: Mat3, from: Vec3, up: Vec3) -> f32 {
+        self.points.iter().map(|&p| (self.x + r.apply(p) - from).dot(up)).fold(f32::NEG_INFINITY, f32::max)
+    }
+
     /// World points to the node frame of the program.
     fn to_program(&self, r: Mat3, p: V8) -> V8 {
         let d = p - self.x;
@@ -544,6 +590,103 @@ pub fn punt_speed(mass: f32, charge: f32) -> f32 {
 /// full charge for 5 kg or less, slower for heavier bodies.
 pub fn throw_speed(mass: f32, charge: f32) -> f32 {
     300.0 * charge.clamp(0.0, 1.0) * (5.0 / mass.max(1e-3)).powf(0.3).min(1.0)
+}
+
+/// The heights at which the walker feels for what is in its way, as shares
+/// of its own: its body there is as wide as its spheres (a post with a flat
+/// foot and a round head; a foot as round as its lowest sphere rode up on a
+/// ball instead of kicking it).
+pub const FEEL: [f32; 8] = [0.01, 0.06, 0.17, 0.3, 0.43, 0.56, 0.68, 0.8];
+/// What is no higher than this (of its height) it steps on instead, unless
+/// it is small: a plank or a rug, not a ball; and what hardly rises above
+/// its feet is always underfoot.
+const UNDERFOOT: f32 = 0.06;
+const FLUSH: f32 = 0.015;
+/// The room it leaves between itself and what it shoves, of its radius: it
+/// pushes before it touches, and does not run into what gives way.
+const ROOM: f32 = 0.02;
+/// How much harder it holds against what comes at it than it pushes.
+const BRACE: f32 = 10.0;
+
+/// Game mode's walker, as the bodies meet it for a step.
+#[derive(Clone, Copy, Debug)]
+pub struct Walker {
+    pub feet: Vec3,
+    pub up: Vec3,
+    pub tall: f32,
+    /// its breadth, a radius
+    pub r: f32,
+    /// where the keys take it, m/s: the room it is about to need is made
+    /// during the step, so it is there when it gets there
+    pub want: Vec3,
+    /// what it can push with (N)
+    pub force: f32,
+}
+
+/// Where the walker meets something: the point, which way it pushes that
+/// (unit), and the gap still between them.
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    /// the point of its axis that is nearest to it
+    pub from: Vec3,
+    pub at: Vec3,
+    pub push: Vec3,
+    pub gap: f32,
+}
+
+impl Walker {
+    /// The points it feels from, `t` seconds on its way.
+    pub fn axis(&self, t: f32) -> [Vec3; 8] {
+        FEEL.map(|k| self.feet + self.want * t + self.up * (k * self.tall))
+    }
+
+    /// The same, eight at once.
+    pub fn axis8(&self, t: f32) -> V8 {
+        let a = self.axis(t);
+        let lanes = |f: fn(&Vec3) -> f32| F8::from_array(std::array::from_fn(|i| f(&a[i])));
+        V8::new(lanes(|p| p.x), lanes(|p| p.y), lanes(|p| p.z))
+    }
+
+    /// Whether and where it meets a thing as far as `d` from those points,
+    /// whose top is `top` above its feet and middle `middle`, and which is
+    /// `size` across (a radius); `normal` is that thing's at a point: away
+    /// from it. Not what it stands on, nor what it can step on.
+    pub fn meets(&self, t: f32, d: [f32; 8], (top, middle, size): (f32, f32, f32), normal: &mut dyn FnMut(Vec3) -> Vec3) -> Option<Press> {
+        let over = if size > 0.75 * self.r { UNDERFOOT } else { FLUSH };
+        if top <= over * self.tall {
+            return None;
+        }
+        // (the nearest; of those as near, the one at its middle: pushed
+        // there it slides more than it topples)
+        let cost = |i: usize| d[i] + 0.02 * (FEEL[i] * self.tall - middle).abs();
+        let i = (0..8).filter(|&i| i == 0 || FEEL[i] * self.tall <= top).min_by(|&a, &b| cost(a).total_cmp(&cost(b)))?;
+        if d[i].is_nan() || d[i] > self.r * (1.0 + ROOM) {
+            return None;
+        }
+        let p = self.axis(t)[i];
+        let n = normal(p);
+        let rise = n.dot(self.up);
+        let level = n - self.up * rise;
+        let push = if rise < -0.7 {
+            // (over its head: it holds it up)
+            -n
+        } else if level.length() > 0.5 {
+            -level.normalize()
+        } else {
+            return None;
+        };
+        push.is_finite().then_some(Press { from: p, at: p - n * d[i], push, gap: d[i] - self.r })
+    }
+}
+
+/// The walker against a body for a substep: how fast that is to get out of
+/// its way, and the impulse it has for it, of which so much is given.
+struct Shove {
+    b: usize,
+    on: Press,
+    speed: f32,
+    most: f32,
+    given: f32,
 }
 
 /// A raw contact: body `a` touches body `b` (or the fixed scene) at world
@@ -594,6 +737,12 @@ pub struct World {
     pub let_go: f32,
     /// what can be heard of the last step, when somebody listens (sound.rs)
     pub heard: Option<Heard>,
+    /// game mode's walker (None: editing), and the resting objects its push
+    /// was handed on to and was too weak for (until it pushes elsewhere)
+    pub walker: Option<Walker>,
+    pub stubborn: Vec<usize>,
+    /// how far into the step it is, seconds
+    into: f32,
 }
 
 /// What can be heard of a step (`World::step`): things striking each other,
@@ -614,6 +763,8 @@ pub struct Heard {
 pub enum Other {
     Body(usize),
     Fixed(u32),
+    /// game mode's walker
+    Walker,
 }
 
 /// Body `a` (its place among the document's objects) struck something at
@@ -755,6 +906,7 @@ impl World {
             }
         }
         let began = std::time::Instant::now();
+        self.into = 0.0;
         crate::render::query(scene, s, |ctx, regs| {
             let mut steps = 0;
             // (many small bodies thrown apart, copies of an emitter born
@@ -841,7 +993,9 @@ impl World {
             touches.clear();
             let moving: Vec<u32> = self.bodies.iter().flat_map(|b| self.parts.get(&b.top).cloned().unwrap_or_else(|| b.obj.into_iter().collect())).collect();
             // (object, impact, and whose: a group's members wake one body)
-            let mut woken: Vec<(u32, f32, usize)> = Vec::new();
+            // (and what the walker's push has left for it, where it is that
+            // push, handed on, that wakes it)
+            let mut woken: Vec<(u32, f32, usize, Option<(f32, Vec3)>)> = Vec::new();
             for (i, b) in self.bodies.iter().enumerate() {
                 let r = b.q.to_mat();
                 let search = (b.v.length() * h * 2.0 + 0.05).max(CONTACT * 2.0);
@@ -864,7 +1018,17 @@ impl World {
                         let approach = -b.velocity_at(pw.lane(k) - b.x).dot(g.lane(k));
                         let jolt = approach.max(b.jolt * 0.8);
                         if !o.locked && (approach > 0.2 || b.jolt > 1.0) && !woken.iter().any(|w| w.2 == o.doc_index) {
-                            woken.push((ww[k] as u32, jolt, o.doc_index));
+                            woken.push((ww[k] as u32, jolt, o.doc_index, None));
+                        }
+                        // what the walker shoves hands the push on to what
+                        // it is shoved against; and what rests on it does
+                        // not stay behind in the air
+                        if b.shoved && !o.locked && !woken.iter().any(|w| w.2 == o.doc_index) && !self.stubborn.contains(&o.doc_index) {
+                            let n = g.lane(k);
+                            let on_it = n.y < -0.5 && b.v.x.hypot(b.v.z) > 0.05;
+                            if on_it || (b.left > 0.0 && -b.urge.dot(n) > 0.2) {
+                                woken.push((ww[k] as u32, 0.0, o.doc_index, Some(if on_it { (f32::INFINITY, Vec3::ZERO) } else { (b.left, b.urge) })));
+                            }
                         }
                         if !b.held {
                             touches.push(Touch {
@@ -883,13 +1047,25 @@ impl World {
             }
             let before = self.bodies.len();
             if pass < 3 {
-                for (o, jolt, top) in woken {
+                for (o, jolt, top, left) in woken {
                     if self.bodies.iter().any(|b| b.top == top) {
                         continue;
                     }
                     if let Some(mut b) = wake(o) {
                         b.obj = Some(o);
                         b.jolt = jolt;
+                        if let Some((left, urge)) = left {
+                            b.left = left - b.drag(ctx.scene.gravity);
+                            if b.left <= 0.0 {
+                                // (too much for it: it stays as it is, and
+                                // is not asked again at every step)
+                                self.stubborn.push(top);
+                                continue;
+                            }
+                            // (and on through a row, within the step)
+                            b.urge = urge;
+                            b.shoved = true;
+                        }
                         self.bodies.push(b);
                     }
                 }
@@ -943,6 +1119,7 @@ impl World {
             }
         }
         let contacts = merge(&touches);
+        let mut shoves = self.shoves(regs, h);
         if let Some(heard) = &mut self.heard {
             heard.contacts(&self.bodies, &contacts, ctx.scene.gravity.abs() * h);
         }
@@ -954,10 +1131,14 @@ impl World {
             }
         }
         for _ in 0..6 {
+            for s in &mut shoves {
+                self.shove(s);
+            }
             for c in &contacts {
                 self.solve(c);
             }
         }
+        self.shoved(&shoves, &contacts, ctx.scene.gravity, h);
         // push out of penetration (once per patch), split by inverse mass
         for c in contacts.iter().filter(|c| c.push) {
             let pen = -c.t.depth - SLOP;
@@ -993,6 +1174,96 @@ impl World {
             }
             b.x += b.v * h;
             b.q = b.q.integrate(b.w, h);
+        }
+    }
+
+    /// The bodies the walker meets now, on its way through the step.
+    fn shoves(&mut self, regs: &mut Regs, h: f32) -> Vec<Shove> {
+        let t = self.into;
+        self.into += h;
+        let Some(w) = self.walker else { return Vec::new() };
+        let points = w.axis8(t);
+        let middle = w.feet + w.want * t + w.up * (0.5 * w.tall);
+        let mut out = Vec::new();
+        for (i, b) in self.bodies.iter_mut().enumerate() {
+            if b.held || (b.x - middle).length() > b.radius + 0.5 * w.tall + 2.0 * w.r {
+                continue;
+            }
+            let m = b.q.to_mat();
+            let d = b.form.dist(b.to_program(m, points), regs).to_array();
+            let feet = w.feet + w.want * t;
+            let size = (b.top(m, feet, w.up), (b.x - feet).dot(w.up), b.radius);
+            let on = w.meets(t, d, size, &mut |p| {
+                let n = b.form.normal(b.to_program(m, V8::splat(p)), regs, F8::splat((0.02 * w.r).max(1e-4))).lane(0);
+                m.apply(n)
+            });
+            let Some(on) = on else { continue };
+            let was = b.velocity_at(on.at - b.x).dot(on.push);
+            let want = w.want.dot(on.push);
+            // (what has got into it is let out again)
+            let speed = want + (-on.gap / 0.1).clamp(0.0, 5.0 * w.r);
+            let most = w.force * h * if was < -0.1 { BRACE } else if speed > 1e-3 { (1.0 - was / speed).clamp(0.0, 1.0) } else { 1.0 };
+            // its touch is heard as it begins: a soft one, of all of it
+            if let Some(heard) = &mut self.heard
+                && self.time - b.felt > 0.25
+                && want - was > HEARD
+            {
+                hear(&mut heard.blows, Blow { a: b.top, b: Other::Walker, at: on.at, v: want - was, m: b.mass.min(w.force / 9.81), t: heard.t }, |b| b.v);
+            }
+            b.felt = self.time;
+            out.push(Shove { b: i, on, speed, most, given: 0.0 });
+        }
+        out
+    }
+
+    /// The walker's push on a body: as much as gets it out of the way, or as
+    /// much as the walker has.
+    fn shove(&mut self, s: &mut Shove) {
+        let b = &mut self.bodies[s.b];
+        let (m, lever) = (b.q.to_mat(), s.on.at - b.x);
+        let need = s.speed - b.velocity_at(lever).dot(s.on.push);
+        let k = b.k(m, lever, s.on.push);
+        let j = (need / k.max(1e-9)).min(s.most - s.given);
+        if j > 0.0 {
+            s.given += j;
+            b.apply(m, lever, s.on.push * j);
+        }
+    }
+
+    /// What the shoves of a substep leave behind: what is urged on, how much
+    /// of the push there is for what that meets, handed on through `contacts`
+    /// (a row of crates goes as one, or not at all); and what leans on the
+    /// walker stays awake (asleep, it hung there when the walker had gone).
+    fn shoved(&mut self, shoves: &[Shove], contacts: &[Contact], gravity: f32, h: f32) {
+        let Some(w) = self.walker else { return };
+        for b in &mut self.bodies {
+            (b.urge, b.left) = (Vec3::ZERO, 0.0);
+        }
+        for s in shoves {
+            let b = &mut self.bodies[s.b];
+            let want = w.want.dot(s.on.push);
+            if want > 0.05 {
+                b.age = 0.0;
+                b.shoved = true;
+                b.urge = s.on.push * want;
+                b.left = w.force - b.drag(gravity);
+            } else if s.given > 0.02 * b.mass * gravity.abs() * h {
+                (b.age, b.rest) = (0.0, 0.0);
+            }
+        }
+        for _ in 0..if shoves.is_empty() { 0 } else { 3 } {
+            for c in contacts {
+                let Some(j) = c.t.b else { continue };
+                // (the normal points out of b into a)
+                for (from, to, n) in [(c.t.a, j, -c.t.n), (j, c.t.a, c.t.n)] {
+                    let (urge, left) = (self.bodies[from].urge, self.bodies[from].left);
+                    let to = &mut self.bodies[to];
+                    let left = left - to.drag(gravity);
+                    if left > to.left && urge.dot(n) > 0.2 {
+                        (to.urge, to.left, to.shoved, to.age) = (urge, left, true, 0.0);
+                    }
+                }
+            }
         }
     }
 

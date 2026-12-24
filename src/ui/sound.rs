@@ -113,7 +113,9 @@ impl Score {
         if self.last.len() > 512 {
             self.last.retain(|_, (t, _)| (now - *t).abs() < 1.0);
         }
-        let mut blows: Vec<_> = heard.blows.iter().map(|b| (b, force(b.v, b.m), ears.place(b.at))).collect();
+        // (the walker is soft: what it bumps into thuds rather than rings)
+        let soft = |b: Other| if b == Other::Walker { 0.5 } else { 1.0 };
+        let mut blows: Vec<_> = heard.blows.iter().map(|b| (b, force(b.v, b.m) * soft(b.b), ears.place(b.at))).collect();
         blows.sort_by(|a, b| (b.1 * b.2.gain).total_cmp(&(a.1 * a.2.gain)));
         let mut left = BLOWS_A_FRAME;
         for (b, f, place) in blows {
@@ -150,6 +152,7 @@ impl Score {
             let (other, planted) = match b.b {
                 Other::Body(top) => (part_of(scene, top, b.at), false),
                 Other::Fixed(i) => (scene.objects.get(i as usize), true),
+                Other::Walker => (None, false),
             };
             if let Some(o) = other {
                 let place = if planted { Place { gain: place.gain * 0.7, ..place } } else { place };
