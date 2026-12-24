@@ -2275,7 +2275,7 @@ mod tests {
             assert!(sc.problems.is_empty(), "{:?}", sc.problems);
             let a = image(&mut kept, &sc, id as u64 + 1);
             // (a renderer whose GPU has seen nothing of the scene's)
-            let mut fresh = Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+            let mut fresh = Renderer { gpu: Some(another_gpu()), ..Renderer::new() };
             let b = image(&mut fresh, &sc, 100);
             assert!(a == b, "edit {id}: drawn through the kept buffer it differs from a fresh upload");
             assert!(id == 0 || a != last, "edit {id} changed nothing in the picture");
@@ -2331,7 +2331,7 @@ mod tests {
             let pic = image(&mut kept, &sc, id as u64 + 1);
             assert_eq!(kept.gpu.as_ref().unwrap().surface_uploads, uploads, "edit {id}: the part sent whole and surfaces sent alone");
             // (a renderer whose GPU has seen nothing of the scene's)
-            let mut fresh = Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+            let mut fresh = Renderer { gpu: Some(another_gpu()), ..Renderer::new() };
             let whole = image(&mut fresh, &sc, 100);
             assert!(pic == whole, "edit {id}: drawn through the kept buffer it differs from a fresh upload");
             assert!(id == 0 || pic != last, "edit {id} changed nothing in the picture");
@@ -2383,12 +2383,18 @@ mod tests {
             let a = image(&mut kept, &sc, id as u64 + 1);
             assert_eq!(kept.gpu.as_ref().unwrap().terrain_uploads, uploads, "edit {id}: the buffer made and the grids written");
             // (a renderer whose GPU has seen nothing of the scene's)
-            let mut fresh = Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+            let mut fresh = Renderer { gpu: Some(another_gpu()), ..Renderer::new() };
             let b = image(&mut fresh, &sc, 100);
             assert!(a == b, "edit {id}: drawn through the kept buffer it differs from a fresh upload");
             assert!(id == 0 || a != last, "edit {id} changed nothing in the picture");
             last = a;
         }
+    }
+
+    /// One more GPU device, in a test that has had one. The driver refuses it
+    /// when too many programs are on the GPU: that is no wrong picture.
+    fn another_gpu() -> Gpu {
+        Gpu::headless().unwrap_or_else(|e| panic!("the GPU was lost or refused, and nothing was compared (not a wrong picture): {e}"))
     }
 
     /// A scene of `balls` balls in one union on a floor: every count is
@@ -2429,7 +2435,7 @@ mod tests {
             return;
         };
         let mut kept = Renderer { gpu: Some(g), ..Renderer::new() };
-        let fresh = |balls: usize| balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, balls, 100);
+        let fresh = |balls: usize| balls_picture(&mut Renderer { gpu: Some(another_gpu()), ..Renderer::new() }, balls, 100);
         let builds = |r: &Renderer| r.gpu.as_ref().unwrap().kernel_builds;
         let (one, two) = (fresh(1), fresh(2));
         assert!(one != two, "another ball changed nothing in the picture");
@@ -2491,7 +2497,7 @@ mod tests {
         balls_pass(&mut kept, &four, 3);
         assert!(kept.stats.gpu_share > 0.99, "the GPU should draw the scene come back to at once");
         assert_eq!(gpu(&kept), (4, 0));
-        let fresh = |balls: usize| balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, balls, 100);
+        let fresh = |balls: usize| balls_picture(&mut Renderer { gpu: Some(another_gpu()), ..Renderer::new() }, balls, 100);
         assert!(balls_picture(&mut kept, 4, 4) == fresh(4), "four balls drawn by the kept kernel differ from a fresh GPU's");
         assert!(balls_picture(&mut kept, 5, 5) == fresh(5), "five balls drawn after them differ from a fresh GPU's");
         assert_eq!(gpu(&kept), (4, 0));
@@ -2580,7 +2586,7 @@ mod tests {
         balls_pass(&mut r, &three, 3);
         assert!(r.stats.gpu_share > 0.99 && r.gpu.as_ref().unwrap().error.is_none());
         assert_eq!(gpu(&r), (2, 0));
-        let fresh = balls_picture(&mut Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() }, 3, 100);
+        let fresh = balls_picture(&mut Renderer { gpu: Some(another_gpu()), ..Renderer::new() }, 3, 100);
         assert!(balls_picture(&mut r, 3, 4) == fresh, "three balls after the scene refused differ from a fresh GPU's");
     }
 
@@ -2679,7 +2685,7 @@ mod tests {
         let cam = Camera::new(Vec3::new(0.0, 1.2, 5.0), 0.0, -0.15, 55.0);
         let s = Settings { device: Device::Gpu, ..Settings::default() };
         assert!(s.accumulate && s.spp == 1);
-        let renderer = || Renderer { gpu: Some(Gpu::headless().unwrap()), ..Renderer::new() };
+        let renderer = || Renderer { gpu: Some(another_gpu()), ..Renderer::new() };
         // (one pass, of a moving view or a still one, at a size; the samples after it)
         let pass = |r: &mut Renderer, live: bool, (w, h): (usize, usize)| {
             r.view_kind(live, w, h);
@@ -2919,7 +2925,7 @@ mod tests {
                 let mut start = Camera::new(now.camera.pos, now.camera.yaw + env("RAY_GATHER_YAW", 0.0), now.camera.pitch, now.camera.fov);
                 start.setup(w as u32, h as u32);
                 let mut rs: [Renderer; 3] = std::array::from_fn(|_| Renderer::new());
-                rs.iter_mut().for_each(|r| r.gpu = Some(Gpu::headless().unwrap()));
+                rs.iter_mut().for_each(|r| r.gpu = Some(another_gpu()));
                 let mut errors: [Vec<Vec<f32>>; 2] = Default::default();
                 for f in 0..24 {
                     let mut cam = start;
@@ -3031,7 +3037,7 @@ mod tests {
             let mover = doc["objects"].as_array().unwrap().iter().position(|o| o["type"] == "sphere" && o.get("position").is_some());
             for case in ["still", "turning", "sliding", "object"] {
                 let mut live = Renderer::new();
-                live.gpu = Some(Gpu::headless().unwrap());
+                live.gpu = Some(another_gpu());
                 let sc = Scene::from_value(&doc, &mut cache).unwrap();
                 let start = Camera::new(sc.camera.pos, sc.camera.yaw, sc.camera.pitch, sc.camera.fov);
                 let (mut cam, mut now, mut ms) = (start, sc, Vec::new());
