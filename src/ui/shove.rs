@@ -65,6 +65,9 @@ struct Tried {
 /// What the walker is about with the things around it.
 #[derive(Default)]
 pub struct Shove {
+    /// how many objects the document had: one more or less, and the places
+    /// below may be other things'
+    count: usize,
     /// what it stands on (its place in the document), and where that was
     stands: Option<(usize, Vec3, Mat3)>,
     /// what things weigh, and what it takes to keep them moving (N): to find
@@ -175,6 +178,10 @@ impl Shove {
     /// Takes the walker along with what it stands on, if that has moved
     /// since its last step (`doc`: where things are now).
     pub fn ride(&mut self, g: &mut Game, doc: &Value) {
+        let count = doc.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
+        if count != self.count {
+            *self = Shove { count, spoken: self.spoken, ..Default::default() };
+        }
         let Some((top, x0, r0)) = self.stands.take() else { return };
         let Some((x1, r1)) = place_of(doc, top).filter(|_| g.grounded) else { return };
         if x0 == x1 && r0 == r1 {
@@ -315,7 +322,7 @@ impl Shove {
         if known.unwrap_or_else(|| at_least(doc, ob, gravity)).1 > most {
             return None;
         }
-        // (low and heavy: it hops onto it, as onto anything else)
+        // (low and heavy: it steps onto it, as onto anything else)
         let step = |mass: f32, regs: &mut Regs| {
             mass > STEP_ON * w.force / crate::scene::EARTH_GRAVITY && g.grounded && ledge(&mut Probe::new(ctx, regs).framed(g.frame), g.feet, g.height, g.to_own(d3(push))).is_some()
         };
@@ -817,6 +824,22 @@ mod tests {
         assert!(v.x > 0.8 && p.g.grounded);
         p.frame(Input { jump: true, ..IDLE }, DT);
         assert!((p.g.vel[0] as f32 - v.x).abs() < 0.3 * v.x, "jumping off, it goes on at {} m/s, not {}", p.g.vel[0], v.x);
+    }
+
+    /// An object deleted under it (over MCP, say) shifts the others' places in
+    /// the document: it is not carried off by, nor weighs, what is there now.
+    #[test]
+    fn it_starts_over_when_things_are_deleted() {
+        let mut p = Play::new(json!([floor(), crate_of([0.2; 3], [5.0, 0.1, 5.0], 1.0), crate_of([2.0, 0.4, 2.0], [0.0, 0.2, 0.0], 400.0), crate_of([0.4; 3], [0.1, 0.2, 0.2], 1.0)]), [0.0, 0.4, 0.0], 1.8);
+        p.run(IDLE, 0.2);
+        assert_eq!(p.shove.stands.map(|s| s.0), Some(2));
+        p.shove.weighs.insert(2, (400.0, 2000.0));
+        p.doc["objects"].as_array_mut().unwrap().remove(1);
+        p.scene = Scene::from_value(&p.doc, &mut p.cache).unwrap();
+        let from = p.g.feet_world();
+        p.frame(IDLE, DT);
+        assert_eq!(p.g.feet_world(), from);
+        assert!(p.shove.weighs.is_empty() && p.shove.stands.map(|s| s.0) == Some(1));
     }
 
     /// What falls on its head or is thrown at it does not end up in it, nor
