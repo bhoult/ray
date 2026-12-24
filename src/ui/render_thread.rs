@@ -327,7 +327,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             let st = renderer.stats;
             let since = last_end.map_or(0.0, |t| (started - t).as_secs_f32() * 1000.0);
             eprintln!(
-                "pass: job {} {}x{} {}{} {} bounces, samples {} (+{}) trace {:.1} ms (GPU {:.0}% of rows in {:.1}, {} chunks, CPU {:.1}) post {:.1}, the pass {:.1} ms, {since:.1} ms after the last",
+                "pass: job {} {}x{} {}{} {} bounces, samples {} (+{}) trace {:.1} ms (GPU {:.0}% of rows in {:.1}, {} chunks, CPU {:.1}) post {:.1}, the pass {:.1} ms, {since:.1} ms after the last{}",
                 job.serial,
                 job.w,
                 job.h,
@@ -342,7 +342,8 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
                 st.gpu_chunks,
                 st.cpu_ms,
                 st.post_ms,
-                started.elapsed().as_secs_f32() * 1000.0
+                started.elapsed().as_secs_f32() * 1000.0,
+                if renderer.of_many() { format!(", gathered into {}x{}", frame.w, frame.h) } else { String::new() }
             );
         }
         // an image wanted whole: the passes before the last are shown only
