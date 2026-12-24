@@ -52,6 +52,8 @@ const CHANGED: f32 = 0.012;
 const SPREAD: f32 = 1.25;
 /// Zeros on both sides of a scratch row.
 const PAD: usize = 8;
+/// How many samples away the wider range is taken from (Maker::ready).
+const WIDE: usize = 3;
 
 /// The most objects a scene may have for their numbers to fit in `pack`.
 pub const MOST_OBJECTS: usize = 32_000;
@@ -287,12 +289,16 @@ struct Row {
     at: usize,
     /// colours toned, of the row above, this one and the one below
     c: [[Vec<f32>; 3]; 3],
+    /// and of the rows WIDE above and below (a view that moves)
+    beyond: [[Vec<f32>; 3]; 2],
     lo: [Vec<f32>; 3],
     hi: [Vec<f32>; 3],
+    /// the wider range: its least and its most
+    wide: [[Vec<f32>; 3]; 2],
     /// where a pixel was, from where it is, in the history's pixels
     dx: Vec<f32>,
     dy: Vec<f32>,
-    /// 0: held to the frame; 1: gathers freely; -1: begins anew
+    /// 0: held to the frame; 0.5: to the wider range; 1: gathers freely; -1: begins anew
     kind: Vec<f32>,
     /// anything in the row moved
     moved: bool,
@@ -524,7 +530,7 @@ impl Maker<'_> {
         let n = self.src.pw + 2 * PAD;
         let v = || vec![0.0f32; n];
         let v3 = || [v(), v(), v()];
-        Row { at: usize::MAX, c: [v3(), v3(), v3()], lo: v3(), hi: v3(), dx: v(), dy: v(), kind: v(), moved: false }
+        Row { at: usize::MAX, c: [v3(), v3(), v3()], beyond: [v3(), v3()], lo: v3(), hi: v3(), wide: [v3(), v3()], dx: v(), dy: v(), kind: v(), moved: false }
     }
 
     /// The row's colours, their ranges, and what each pixel's history is.
@@ -533,7 +539,9 @@ impl Maker<'_> {
         row.at = iy;
         let rows = [iy.saturating_sub(1), iy, (iy + 1).min(sh - 1)];
         let inv = F8::splat(self.src.inv);
-        for (c, &y) in row.c.iter_mut().zip(&rows) {
+        let beyond = [iy.saturating_sub(WIDE), (iy + WIDE).min(sh - 1)];
+        let more = if self.still { 0 } else { 2 };
+        for (c, &y) in row.c.iter_mut().zip(&rows).chain(row.beyond.iter_mut().zip(&beyond).take(more)) {
             for x in (0..sw).step_by(8) {
                 let i = y * sw + x;
                 let [a, b, d] = &self.src.acc;
@@ -543,8 +551,9 @@ impl Maker<'_> {
                 v.z.store(&mut c[2][PAD + x..]);
             }
             for p in c.iter_mut() {
-                p[PAD - 1] = p[PAD];
-                p[PAD + sw] = p[PAD + sw - 1];
+                let (first, last) = (p[PAD], p[PAD + sw - 1]);
+                p[PAD - WIDE..PAD].fill(first);
+                p[PAD + sw..PAD + sw + WIDE].fill(last);
             }
         }
         // the range of the nine: their least and most, and no further from
@@ -564,8 +573,23 @@ impl Maker<'_> {
                 }
                 let mean = m * ninth;
                 let dev = (mm * ninth - mean * mean).max(F8::zero()).sqrt() * SPREAD;
-                lo.max(mean - dev).store(&mut row.lo[ch][PAD + x..]);
-                hi.min(mean + dev).store(&mut row.hi[ch][PAD + x..]);
+                (lo, hi) = (lo.max(mean - dev), hi.min(mean + dev));
+                lo.store(&mut row.lo[ch][PAD + x..]);
+                hi.store(&mut row.hi[ch][PAD + x..]);
+                if !self.still {
+                    // (and as far as the mean of the eight around at WIDE)
+                    let mut sum = F8::zero();
+                    for (c, own) in [(&row.beyond[0], false), (&row.c[1], true), (&row.beyond[1], false)] {
+                        for d in [PAD - WIDE, PAD, PAD + WIDE] {
+                            if !own || d != PAD {
+                                sum += F8::load(&c[ch][x + d..]);
+                            }
+                        }
+                    }
+                    let around = sum * 0.125;
+                    lo.min(around).store(&mut row.wide[0][ch][PAD + x..]);
+                    hi.max(around).store(&mut row.wide[1][ch][PAD + x..]);
+                }
             }
         }
         row.moved = false;
@@ -648,12 +672,14 @@ impl Maker<'_> {
             let far = p.length();
             let mut ok = still_there & !moved;
             // Nothing but one object about the place, now and in the last
-            // frame: the history is held to its weight alone, not to the
-            // frame's nine pixels. Where a pattern's period meets the
-            // pixels' all nine fall on one colour, another the next frame,
-            // and a far checkered floor was full of solid blocks that came
-            // and went. (While the camera stands `calm` tells what changed,
-            // and what did is held to the frame.)
+            // frame: the history is held to a wider range than the frame's
+            // nine pixels'. Where a pattern's period meets the pixels' all
+            // nine fall on one colour, another the next frame, and a far
+            // checkered floor was full of solid blocks that came and went;
+            // the mean of samples a little way off is what the floor averages
+            // to. (Held to nothing, or to those samples' least and most, a
+            // moving shadow left a smear. While the camera stands `calm`
+            // tells what changed, and what did is held to the nine.)
             one &= if self.still { M8::none_set() } else { !moved };
             if !ok.all() || one.any() {
                 // (its samples lay `was_off` aside of its pixels' middles;
@@ -766,8 +792,13 @@ fn gather_row(m: &Maker, row: &Row, y: usize, dv: f32, past: [&[u32]; 2], (pw, w
         let same = kind.gt(F8::splat(0.25)) & !free;
         let lo = V8::new(g(&row.lo[0]), g(&row.lo[1]), g(&row.lo[2]));
         let hi = V8::new(g(&row.hi[0]), g(&row.hi[1]), g(&row.hi[2]));
+        let (mut lo, mut hi) = (lo, hi);
+        if same.any() {
+            let wide = |v: &[Vec<f32>; 3]| V8::new(g(&v[0]), g(&v[1]), g(&v[2]));
+            (lo, hi) = (V8::select(same, wide(&row.wide[0]), lo), V8::select(same, wide(&row.wide[1]), hi));
+        }
         let clip = V8::new(old.x.max(lo.x).min(hi.x), old.y.max(lo.y).min(hi.y), old.z.max(lo.z).min(hi.z));
-        let mut old = V8::select(free | same, old, clip);
+        let mut old = V8::select(free, old, clip);
         let mut held = held.min(F8::select(free, F8::splat(STILL_WEIGHT), F8::splat(MOVING_WEIGHT)));
         if anew.any() {
             // (the frame stretched, as a moving view is without all this)
@@ -928,37 +959,48 @@ mod tests {
         assert_eq!(gathered(530_000, 3.0), 8);
     }
 
-    /// A view that turns over a pattern as fine as its pixels: whole frames
-    /// of one colour, then of the other. The picture keeps to the middle of
-    /// them. But where another object was a frame ago nothing of it stays.
+    /// A view that turns over a pattern as fine as its pixels: blocks of a
+    /// few samples, of one colour and the other, that change places every
+    /// frame. The picture keeps to the middle. But a shadow that has gone, or
+    /// another object, leaves nothing.
     #[test]
     fn a_pattern_makes_no_blocks() {
         let doc = serde_json::json!({ "objects": [{ "type": "plane" }] });
         let scene = Scene::from_value(&doc, &mut Default::default()).unwrap();
         let (small, size) = ((64, 48), (160, 120));
         let mut all = Temporal::default();
-        let mut frame = |k: usize, colour: f32, obj: i32| {
+        let mut k = 0;
+        let mut frame = |colour: &dyn Fn(usize, usize) -> f32, obj: i32| {
             let mut src = Frame::new(small.0, small.1);
-            src.acc.iter_mut().for_each(|p| p.fill(colour));
+            let pw = src.pw;
+            for p in src.acc.iter_mut() {
+                p.iter_mut().enumerate().for_each(|(i, v)| *v = colour(i % pw, i / pw));
+            }
             src.inv = 1.0;
             src.ids.fill(pack(I8::splat(obj), F8::splat(5.0)).lane(0));
-            let mut cam = Camera::new(Vec3::new(0.0, 1.0, 0.0), 0.002 * k as f32, -0.2, 60.0);
+            k += 1;
+            let mut cam = Camera::new(Vec3::new(0.0, 1.0, 0.0), 0.0002 * k as f32, -0.2, 60.0);
             grid(&mut cam, size, small);
             all.begin(false);
             all.gather(&mut src, &cam, &scene, 1, size);
             let out = all.frame.as_ref().unwrap();
-            // (away from the edge that comes into view)
+            // (away from the edge that comes into view, and inside a block:
+            // at its rim the frames' offsets find either colour)
             let at = |x: usize, y: usize| out.acc[0][y * out.pw + x];
-            (20..100).flat_map(|y| (20..140).map(move |x| (x, y))).fold((f32::MAX, f32::MIN), |(lo, hi), (x, y)| (lo.min(at(x, y)), hi.max(at(x, y))))
+            let inside = |&(x, y): &(usize, usize)| {
+                let (x, y) = ((x as f32 + 0.5) * 0.4 % 4.0, (y as f32 + 0.5) * 0.4 % 3.0);
+                (1.0..3.0).contains(&x) && (1.0..2.0).contains(&y)
+            };
+            (20..100).flat_map(|y| (20..140).map(move |x| (x, y))).filter(inside).fold((f32::MAX, f32::MIN), |(lo, hi), (x, y)| (lo.min(at(x, y)), hi.max(at(x, y))))
         };
         for k in 0..24 {
-            let (lo, hi) = frame(k, [0.2, 0.8][k % 2], 0);
-            assert!(k < 8 || lo > 0.25 && hi < 0.7, "frame {k}: {lo} to {hi}");
+            let (lo, hi) = frame(&|x, y| [0.2, 0.8][(x / 4 + y / 3 + k) % 2], 0);
+            assert!(k < 8 || lo > 0.23 && hi < 0.72, "frame {k}: {lo} to {hi}");
         }
-        let (lo, hi) = frame(24, 0.8, 3);
-        assert!(lo > 0.79 && hi < 0.81, "another object came: {lo} to {hi}");
-        let (lo, hi) = frame(25, 0.2, 0);
-        assert!(lo > 0.19 && hi < 0.21, "and went: {lo} to {hi}");
+        for (colour, obj) in [(0.2, 0), (0.8, 0), (0.2, 3), (0.8, 0)] {
+            let (lo, hi) = frame(&|_, _| colour, obj);
+            assert!(lo > colour - 0.01 && hi < colour + 0.01, "all {colour}, object {obj}: {lo} to {hi}");
+        }
     }
 
     /// A frame's pixels cover what the gathered picture's do, whatever its
