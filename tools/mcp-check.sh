@@ -19,7 +19,7 @@
 # A line a check: ok, FAIL, or slow (not judged: the machine too slow for what
 # it needs to come in the time it has; counted by itself, and no pass), its
 # request's number, its name, and after a bar what was measured.
-# Exit 1 when an answer is wrong.
+# Exit 1 when an answer is wrong, 2 when none is but one could not be judged.
 #   tools/mcp-check.sh
 # RAY_BIN=path drives another build; RAY_CHECK_LOGS=dir keeps the viewers'
 # logs, the requests and the answers there.
@@ -663,6 +663,7 @@ if slows:
 if fails:
     print(f"mcp-check: {len(fails)} failed")
     sys.exit(1)
-if not slows:
-    print("mcp-check: all passed")
+if slows:
+    sys.exit(2)
+print("mcp-check: all passed")
 PY

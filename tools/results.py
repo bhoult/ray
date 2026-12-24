@@ -78,11 +78,15 @@ def listed(rows, keys, title):
 
 def summary(path):
     rows = read(path)
+    if not rows:
+        sys.exit("no check ran")
     for step in dict.fromkeys(s for s, _ in rows):
         n = [sum(h == how for (s, _), (h, _) in rows.items() if s == step) for how in HOW]
         print(f"{step:12} {n[0]:4} ok" + (f", {n[1]} FAILED" if n[1] else "") + (f", {n[2]} not judged" if n[2] else ""))
     listed(rows, [k for k, r in rows.items() if r[0] == "FAIL"], "failed:")
-    listed(rows, [k for k, r in rows.items() if r[0] == "slow"], "not judged, the machine too slow:")
+    listed(rows, [k for k, r in rows.items() if r[0] == "slow"], "not judged (these did not pass):")
+    n = [sum(r[0] == how for r in rows.values()) for how in HOW]
+    print(f"in all: {n[0]} ok, {n[1]} failed, {n[2]} not judged")
 
 
 def compare(before, after):

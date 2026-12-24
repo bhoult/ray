@@ -20,7 +20,7 @@
 # judged, the machine being too slow for what the check needs to come in the
 # time it has (RAY_TEST_WAIT, src/ui/script.rs). That one is counted by itself
 # and is no pass.
-# Exit 1 when a check fails.
+# Exit 1 when a check fails, 2 when none does but one could not be judged.
 #   tools/gui-check.sh [section...]     (all of them, or those named)
 #   tools/gui-check.sh --list           the sections' names
 # RAY_CHECK_LOGS=dir keeps each run's log there.
@@ -829,4 +829,5 @@ if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
   exit 1
 fi
-[ $slows != 0 ] || echo "gui-check: all passed"
+[ $slows = 0 ] || exit 2
+echo "gui-check: all passed"
