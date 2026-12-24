@@ -26,7 +26,9 @@ const LONGEST: Duration = Duration::from_secs(12);
 /// Pictures kept in the cache folder: the oldest go beyond this many.
 const KEEP: usize = 400;
 /// Changes when thumbnails are drawn otherwise: the old ones are not used.
-const VERSION: u64 = 1;
+/// Goes up with every change to what the renderer draws (2: the sky, water,
+/// night and bloom of December 2026).
+const VERSION: u64 = 2;
 
 /// A file as it was when asked about: its path and when it was written.
 type Key = (PathBuf, Option<SystemTime>);

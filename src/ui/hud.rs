@@ -11,7 +11,7 @@ const HINT_FADE: f32 = 0.8;
 /// What the keys do, for the hint: key cap, meaning.
 const HINT: [&[(&str, &str)]; 2] = [
     &[("W A S D", "walk or swim"), ("Shift", "run"), ("Space", "jump"), ("R F", "grow, shrink"), ("O", "get out when stuck"), ("Tab / Esc", "back to editing")],
-    &[("Left button", "gravity gun, hold to charge"), ("Right button", "rocket"), ("Middle button", "new floor"), ("L", "headlight"), ("F10", "record"), ("F1", "these keys again")],
+    &[("Left button", "gravity gun, hold to charge"), ("Right button", "rocket"), ("Middle button", "new floor"), ("L", "headlight"), ("N", "sound"), ("F10", "record"), ("F1", "these keys again")],
 ];
 
 /// How much of the hint shows `age` seconds after it was called up.

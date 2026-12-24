@@ -284,6 +284,11 @@ pub struct State {
 }
 
 impl State {
+    /// Whether this run plays nothing, whatever the preference says.
+    pub fn silent_run(&self) -> bool {
+        !crate::audio::allowed()
+    }
+
     pub fn new() -> State {
         State {
             player: if crate::audio::allowed() { Player::new() } else { None },
@@ -404,8 +409,8 @@ impl App {
             let v = self.config.volume.clamp(0.0, 1.0);
             beds.volume = v * v;
             // the place falls silent while the scene is held still and while
-            // one is at work in another window
-            beds.ambience = if focused && self.paused.is_none() { self.config.ambience.clamp(0.0, 1.0) } else { 0.0 };
+            // one is at work in another window or choosing a scene
+            beds.ambience = if focused && self.paused.is_none() && self.file_dialog.is_none() { self.config.ambience.clamp(0.0, 1.0) } else { 0.0 };
             p.play(Cmd::Beds(beds));
             for c in out {
                 p.play(c);

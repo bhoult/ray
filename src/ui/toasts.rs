@@ -98,7 +98,9 @@ impl Toasts {
     fn add(&mut self, t: Toast) {
         self.list.push(t);
         if self.list.len() > MOST {
-            self.list.remove(0);
+            // (the oldest; a finished video's, with its buttons, last of all)
+            let old = self.list.iter().position(|t| t.video.is_none()).unwrap_or(0);
+            self.list.remove(old);
         }
     }
 }
@@ -198,6 +200,22 @@ mod tests {
         }
         assert_eq!(t.list.len(), MOST);
         assert_eq!(t.list.last().unwrap().text, "e");
+    }
+
+    #[test]
+    fn a_switch_has_one_toast_and_a_video_outlasts_the_rest() {
+        let mut t = Toasts::default();
+        t.video(PathBuf::from("a.mp4"));
+        for m in ["sound: on", "sound: off", "sound: on"] {
+            t.push(m);
+        }
+        assert_eq!(t.list.len(), 2);
+        assert_eq!(t.list[1].text, "sound: on");
+        for m in ["alpha", "beta", "gamma", "delta", "epsilon"] {
+            t.push(m);
+        }
+        assert_eq!(t.list.len(), MOST);
+        assert!(t.list.iter().any(|t| t.video.is_some()));
     }
 
     #[test]

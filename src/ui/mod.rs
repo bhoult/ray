@@ -1839,7 +1839,9 @@ impl App {
         self.settings = s;
         self.path = moment.as_ref().map_or_else(|| path.clone(), |m| still_source(&path, m));
         self.desk.before = None;
-        self.desk.under = looks::recall(&looks::file(), &path);
+        // (by the scene's own path: a screenshot opened is of the scene it was
+        // taken of)
+        self.desk.under = looks::recall(&looks::file(), &self.path);
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
         self.original = v.clone();
@@ -1982,6 +1984,9 @@ impl App {
         // stays until the scene is saved)
         self.config.recent = recent;
         self.path = scene;
+        // (opened as the copy, which has no look of its own on record: the
+        // next save would have forgotten what is under the scene's)
+        self.desk.under = looks::recall(&looks::file(), &self.path);
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
         let on_disk = crate::scene::read_doc(&self.path).ok().map(|(mut v, _)| {
@@ -2029,6 +2034,7 @@ impl App {
     /// (game mode exactly as it was: entered anew, it would guess its height
     /// from the ground), or out of game mode.
     fn take_moment(&mut self, png: &std::path::Path, moment: &serde_json::Value) {
+        self.desk.palette = None;
         let on_disk = crate::scene::read_doc(&self.path).ok().map(|(mut v, _)| {
             crate::scene::json::migrate(&mut v);
             v
@@ -2711,6 +2717,8 @@ impl App {
 
     /// Into game mode: a walker whose eye is where the camera is.
     fn enter_game(&mut self) {
+        // (game mode does not draw it, and it would keep the keys)
+        self.desk.palette = None;
         // (the walker is in the whole scene: all of it shows)
         if self.isolate.take().is_some() {
             self.isolated = None;
@@ -4054,11 +4062,15 @@ impl App {
                 } else {
                     self.settings.headlight = self.headlight_was;
                 }
-                self.say(if self.settings.headlight > 0.0 { "headlight on" } else { "headlight off" });
+                self.say(if self.settings.headlight > 0.0 { "headlight: on" } else { "headlight: off" });
             }
             Act::Sound => {
                 self.config.sound = !self.config.sound;
-                self.say(if self.config.sound { "sound on" } else { "sound off" });
+                self.say(match (self.config.sound, self.sound.silent_run()) {
+                    (true, true) => "sound: on, but this run is silent (--no-sound)",
+                    (true, false) => "sound: on",
+                    (false, _) => "sound: off",
+                });
             }
         }
     }
