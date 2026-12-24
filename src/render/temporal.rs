@@ -1018,7 +1018,7 @@ mod tests {
             for i in 1..=300 {
                 let n = room.of(view).map_or(0, |(w, h)| w * h);
                 let slow = i % every == 0 && (n > 600_000 || !helps);
-                room.drawn(127_000, if slow { 15.0 } else { 8.0 }, n, n as f32 * 3.5e-6, Some(16.7));
+                room.drawn(127_000, if slow { 18.0 } else { 8.0 }, n, n as f32 * 3.5e-6, Some(16.7));
             }
             room.of(view).map_or(0, |(w, h)| w * h)
         };
