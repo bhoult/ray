@@ -3,25 +3,36 @@
 //! preferences, so that a window closed, a crash or a power cut loses a
 //! minute's work at most. The scene's file is never touched. The next time
 //! the scene is opened, what was kept is offered (File > Recover unsaved
-//! edits); saving the scene, or giving its edits up, removes it. Nothing
-//! else does.
+//! edits); saving the scene that has those edits, or giving them up, removes
+//! it. Nothing else does.
 //!
-//! A copy is `SCENE.RUN.json` in `dir`. SCENE is the scene's file, by its
-//! name and a number for its whole path; or for a scene that has no file yet
+//! A copy is `SCENE.RUN.json` in `dir`/scenes. SCENE is the scene's file, by
+//! its name and a number for its whole path; or for a scene that has no file
 //! `new.` and a number of its own, which stays with it when it is recovered
 //! (the name it shows is any new scene's, and once was all that told them
 //! apart: saving one removed another's copy). RUN is who wrote it: a time
-//! the scene was in hand. Only that one writes it, so none goes over
-//! another's; and it has the file locked for as long, which ends with the
-//! program however that ends. What is not locked was left, and is offered.
-//! (Older builds wrote `SCENE.json` and `SCENE.kept.json`: offered too.)
+//! the scene was in hand, after those that its edits are from (`1st+2nd`:
+//! recovered from the copy of the first, which is this scene as it was
+//! before, and goes with it when it is saved). Only that one writes it, so
+//! none goes over another's; and it has the file locked for as long, which
+//! ends with the program however that ends. What is not locked was left, and
+//! is offered.
 //!
-//! With a look on that the scene's file does not have, a copy has a file
-//! beside it that ends in `.look` (looks.rs): what was under it, which a
+//! Older builds write `SCENE.json` and `SCENE.kept.json` in `dir` itself, and
+//! remove what is a month old there, whoever wrote it, as they start: hence
+//! the folder. Theirs are offered too. They lock nothing, so one of theirs
+//! may be of a ray that still runs.
+//!
+//! Beside a copy: a file that ends in `.of`, the scene's file (the copy's
+//! name only has a number for it; if it is deleted or moved nothing else can
+//! tell what the edits are of); and with a look on that the scene's file does
+//! not have, one that ends in `.look` (looks.rs): what was under it, which a
 //! scene's file has no field for.
 
+use std::cell::LazyCell;
 use std::fs::{File, TryLockError};
 use std::io::Write;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -48,11 +59,23 @@ pub fn dir() -> PathBuf {
     super::config::Config::path().parent().map_or_else(|| PathBuf::from("recover"), |p| p.join("recover"))
 }
 
+/// The folder in it that this build's copies are in.
+const PLACE: &str = "scenes";
+
+/// Whether the copy at `copy` is where older builds write theirs.
+pub fn older(copy: &Path) -> bool {
+    !copy.parent().is_some_and(|p| p.ends_with(PLACE))
+}
+
+fn whole(scene: &Path) -> PathBuf {
+    std::fs::canonicalize(scene).or_else(|_| std::path::absolute(scene)).unwrap_or_else(|_| scene.to_path_buf())
+}
+
 /// The scene's file name without its ending, as a file name's part, and a
 /// number for its whole path (two scenes of one name in different folders
 /// keep their edits apart).
 fn name(scene: &Path) -> String {
-    let whole = std::fs::canonicalize(scene).or_else(|_| std::path::absolute(scene)).unwrap_or_else(|_| scene.to_path_buf());
+    let whole = whole(scene);
     // (FNV-1a: the same number in every build, which the standard hasher does not promise)
     let hash = whole.to_string_lossy().bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
     let stem: String = scene.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).take(60).collect();
@@ -75,6 +98,13 @@ fn old_new(name: &str) -> bool {
     })
 }
 
+/// The file that a copy called `name` is of, as far as the name says it (its
+/// folder is only in the number).
+fn called(name: &str) -> Option<PathBuf> {
+    let (stem, hash) = name.split('.').next()?.rsplit_once('-')?;
+    (hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("{stem}.json").into())
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
@@ -84,26 +114,35 @@ pub fn beside(copy: &Path) -> PathBuf {
     copy.with_extension("look")
 }
 
+/// Where it says which file the copy at `copy` is of.
+fn of(copy: &Path) -> PathBuf {
+    copy.with_extension("of")
+}
+
+/// That file, if it says.
+fn file_of(copy: &Path) -> Option<PathBuf> {
+    std::fs::read(of(copy)).ok().map(|b| std::ffi::OsString::from_vec(b).into())
+}
+
 fn remove(file: &Path) {
     let _ = std::fs::remove_file(file);
 }
 
 /// A copy goes, and what is beside it.
 fn erase(copy: &Path) {
-    remove(copy);
-    remove(&beside(copy));
+    [copy, &beside(copy), &of(copy)].into_iter().for_each(remove);
 }
 
 /// Writes `text` beside the file `to`, then renames it to that: whole or not
 /// at all, and locked before it is there. The lock is the file returned.
-fn put(to: &Path, text: &str) -> std::io::Result<File> {
+fn put(to: &Path, text: &[u8]) -> std::io::Result<File> {
     static N: AtomicU32 = AtomicU32::new(0);
     let part = to.with_extension(format!("part-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let write = || {
         let mut f = File::create(&part)?;
         // (a file system without locks: as it was before there were any)
         let _ = f.try_lock();
-        f.write_all(text.as_bytes())?;
+        f.write_all(text)?;
         std::fs::rename(&part, to)?;
         Ok(f)
     };
@@ -138,7 +177,7 @@ fn claim(at: &Path) -> Option<File> {
 /// The copies in `dir` that were left and whose names are `wanted`, the
 /// newest first.
 fn copies(dir: &Path, wanted: impl Fn(&str) -> bool) -> Vec<Kept> {
-    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let files = [dir.to_path_buf(), dir.join(PLACE)].into_iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten();
     let mut all: Vec<Kept> = files
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -155,11 +194,34 @@ pub fn new_scenes(dir: &Path) -> Vec<Kept> {
     copies(dir, |n| n.starts_with(NEW) || old_new(n))
 }
 
+/// The scenes left unsaved that no file can be opened for, the latest first:
+/// those that never had one, and those whose file is gone, with the file it
+/// was. A copy of an older build does not say, and is taken for one of these
+/// unless its file is among the ones `known` (its name alone is then what is
+/// known of it).
+pub fn without_file(dir: &Path, known: impl FnOnce() -> Vec<PathBuf>) -> Vec<(Kept, Option<PathBuf>)> {
+    let there = LazyCell::new(|| known().iter().filter(|p| p.exists()).map(|p| name(p)).collect::<Vec<_>>());
+    let without = |copy: Kept| {
+        let (n, had) = (file_name(&copy.0), file_of(&copy.0));
+        if n.starts_with(NEW) || old_new(&n) {
+            return Some((copy, had));
+        }
+        let had = match had {
+            Some(file) => (!file.exists()).then_some(file),
+            None => called(&n).filter(|_| !there.iter().any(|key| n.strip_prefix(key.as_str()).is_some_and(|n| n.starts_with('.')))),
+        };
+        had.map(|file| (copy, Some(file)))
+    };
+    copies(dir, |_| true).into_iter().filter_map(without).collect()
+}
+
 /// This run's copy of the scene in hand. (Written on a thread: the thread
 /// has a clone.)
 #[derive(Clone)]
 pub struct Mine {
     at: PathBuf,
+    /// the scene's file (or of one that has none, the one it had)
+    of: Option<PathBuf>,
     written: Arc<Mutex<Written>>,
 }
 
@@ -173,9 +235,20 @@ struct Written {
     over: bool,
 }
 
+/// The runs that the copy called `name` is of, in their order, if it is of
+/// the scene `key`: the last wrote it.
+fn runs<'a>(name: &'a str, key: &str) -> Option<Vec<&'a str>> {
+    Some(name.strip_prefix(key)?.strip_prefix('.')?.strip_suffix(".json")?.split('+').collect())
+}
+
 impl Mine {
-    fn new(dir: &Path, key: &str) -> Mine {
-        Mine { at: dir.join(format!("{key}.{}.json", number())), written: Default::default() }
+    /// Of the scene `key`, its edits so far from the runs `before`.
+    fn new(dir: &Path, key: &str, of: Option<PathBuf>, before: &[&str]) -> Mine {
+        let this = number();
+        // (a file's name has its limit: the first of very many are let go of)
+        let room = 200usize.saturating_sub(key.len()) / (this.len() + 4);
+        let runs = [&before[before.len().saturating_sub(room)..], &[this.as_str()]].concat().join("+");
+        Mine { at: dir.join(PLACE).join(format!("{key}.{runs}.json")), of, written: Default::default() }
     }
 
     fn written(&self) -> MutexGuard<'_, Written> {
@@ -193,12 +266,15 @@ impl Mine {
         if let Some(dir) = self.at.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // (the look first: a copy is never without the one it had)
+        // (what goes beside it first: a copy is never without)
         match look {
-            Some(look) => drop(put(&beside(&self.at), look)?),
+            Some(look) => drop(put(&beside(&self.at), look.as_bytes())?),
             None => remove(&beside(&self.at)),
         }
-        w.lock = Some(put(&self.at, text)?);
+        if let (None, Some(file)) = (&w.lock, &self.of) {
+            put(&of(&self.at), file.as_os_str().as_bytes())?;
+        }
+        w.lock = Some(put(&self.at, text.as_bytes())?);
         w.nth = nth;
         Ok(())
     }
@@ -218,6 +294,8 @@ pub struct Held {
     dir: PathBuf,
     /// what the names of its copies begin with, up to the run's number
     key: String,
+    /// its file; of a scene that has none, the one it had, if it is gone
+    of: Option<PathBuf>,
     mine: Mine,
     /// the copy it was recovered from: in hand with it, and there until the
     /// scene is saved
@@ -231,23 +309,33 @@ impl Default for Held {
 }
 
 impl Held {
-    fn with_key(dir: &Path, key: String) -> Held {
-        Held { dir: dir.to_path_buf(), mine: Mine::new(dir, &key), key, from: None }
+    fn with_key(dir: &Path, key: String, of: Option<PathBuf>) -> Held {
+        Held { dir: dir.to_path_buf(), mine: Mine::new(dir, &key, of.clone(), &[]), key, of, from: None }
     }
 
     /// The scene of the file `scene`.
     pub fn of(dir: &Path, scene: &Path) -> Held {
-        Held::with_key(dir, name(scene))
+        Held::with_key(dir, name(scene), Some(whole(scene)))
     }
 
     /// A scene that has no file, unlike any other.
     pub fn new(dir: &Path) -> Held {
-        Held::with_key(dir, format!("{NEW}{}", number()))
+        Held::with_key(dir, format!("{NEW}{}", number()), None)
     }
 
     /// Whether it has no file.
     pub fn unnamed(&self) -> bool {
         self.key.starts_with(NEW)
+    }
+
+    /// The file that a scene without one had, if it is known to have had any.
+    pub fn had(&self) -> Option<&Path> {
+        self.of.as_deref().filter(|_| self.unnamed())
+    }
+
+    /// The runs that the edits in hand are from, this one the last.
+    fn runs(&self) -> Vec<String> {
+        runs(&file_name(&self.mine.at), &self.key).unwrap_or_default().into_iter().map(String::from).collect()
     }
 
     /// Where this run writes its copy.
@@ -259,11 +347,12 @@ impl Held {
     /// done, and there. (Before the first: as it was opened, which is what
     /// the copy it was recovered from has, if it was.)
     pub fn has(&self, nth: u64) -> bool {
+        // (the very file: another may have been put in its place)
         if nth == 0 {
-            return self.from.as_ref().is_none_or(|f| f.0.exists());
+            return self.from.as_ref().is_none_or(|(at, lock)| is_at(lock, at));
         }
         let w = self.mine.written();
-        w.nth == nth && self.mine.at.exists()
+        w.nth == nth && w.lock.as_ref().is_some_and(|lock| is_at(lock, &self.mine.at))
     }
 
     /// What was left of it, the newest first. Of a scene that has no file:
@@ -276,50 +365,73 @@ impl Held {
     }
 
     /// The scene of `copy`, one of those left, to go on with, and where the
-    /// copy is then.
-    pub fn take_up(&mut self, copy: &Path) -> Result<(Held, PathBuf), String> {
-        let lock = match self.from.take_if(|f| f.0 == copy) {
-            Some((_, lock)) => lock,
-            None => claim(copy).ok_or("it is open in another ray, or gone")?,
+    /// copy is then. (The one it was recovered from is still in this one's
+    /// hands too, until this one is dropped: what comes of it may fail.)
+    pub fn take_up(&self, copy: &Path) -> Result<(Held, PathBuf), String> {
+        let lock = match &self.from {
+            Some((at, lock)) if at == copy => lock.try_clone().map_err(|e| e.to_string())?,
+            _ => claim(copy).ok_or("it is open in another ray, or gone")?,
         };
         let name = file_name(copy);
-        let mut at = copy.to_path_buf();
-        let mut held = if name.strip_prefix(&self.key).is_some_and(|n| n.starts_with('.')) {
-            Held::with_key(&self.dir, self.key.clone())
+        let (mut held, its_name) = if name.strip_prefix(&self.key).is_some_and(|n| n.starts_with('.')) {
+            (Held::with_key(&self.dir, self.key.clone(), self.of.clone()), true)
         } else if name.starts_with(NEW) {
-            Held::with_key(&self.dir, name.splitn(3, '.').take(2).collect::<Vec<_>>().join("."))
+            (Held::with_key(&self.dir, name.splitn(3, '.').take(2).collect::<Vec<_>>().join("."), file_of(copy)), true)
         } else {
-            // (an older build's, under a name that others had too: from now
-            // on it is known as itself)
-            let held = Held::new(&self.dir);
-            let to = Mine::new(&self.dir, &held.key).at;
-            if std::fs::rename(copy, &to).is_ok() {
+            // (an older build's new scene, under a name that others had too;
+            // or one whose file is gone: from now on it is known as itself)
+            let had = file_of(copy).or_else(|| called(&name).filter(|_| !old_new(&name)));
+            (Held::with_key(&self.dir, format!("{NEW}{}", number()), had), false)
+        };
+        // (where older builds are at home it is not safe: they would remove
+        // it one day, or put another in its place)
+        let mut at = copy.to_path_buf();
+        if older(copy) || !its_name {
+            let to = held.mine.at.clone();
+            let moved = std::fs::create_dir_all(self.dir.join(PLACE)).and_then(|_| std::fs::rename(copy, &to));
+            if moved.is_ok() {
                 let _ = std::fs::rename(beside(copy), beside(&to));
+                remove(&of(copy));
+                if let Some(file) = &held.of {
+                    let _ = put(&of(&to), file.as_os_str().as_bytes());
+                }
                 at = to;
             }
-            held
-        };
+        }
         held.from = Some((at.clone(), lock));
+        held.begin();
         Ok((held, at))
     }
 
+    /// A copy is begun for this run's edits: after what they are from.
+    fn begin(&mut self) {
+        let from = self.from.as_ref().filter(|f| !older(&f.0)).map(|f| file_name(&f.0));
+        let before = from.as_deref().and_then(|n| runs(n, &self.key)).unwrap_or_default();
+        self.mine = Mine::new(&self.dir, &self.key, self.of.clone(), &before);
+    }
+
     /// The scene is saved, as the file `to`: that is the scene in hand now,
-    /// and nothing is kept of its edits, this run's or an earlier one's. What
-    /// was left of a scene whose file it went over stays: that was another.
+    /// and nothing is kept of the edits saved: this run's, and those they are
+    /// from. Any other copy has edits that are not in it, though it be of
+    /// the same file: another window's, those of one that was offered and
+    /// not taken, or of the scene whose file this one went over.
     pub fn saved(&mut self, to: &Path) {
+        let ours = self.runs();
         self.mine.forget();
-        if let Some((copy, _lock)) = self.from.take() {
-            erase(&copy);
-        }
-        let key = name(to);
-        if self.unnamed() || key == self.key {
-            let of_it = format!("{}.", self.key);
-            // (older builds' new scenes, which may have had this file's name)
-            for (copy, _) in copies(&self.dir, |n| n.starts_with(&of_it) && !old_new(n)) {
+        let from = self.from.take();
+        let earlier = |n: &str| runs(n, &self.key).is_some_and(|r| r.last().is_some_and(|last| ours.iter().any(|o| o == last)));
+        for (copy, _) in copies(&self.dir, earlier) {
+            // (what is where the one recovered was, and is not it, is another's)
+            if from.as_ref().is_none_or(|f| f.0 != copy) {
                 self.discard(&copy);
             }
         }
-        *self = Held::with_key(&self.dir, key);
+        if let Some((copy, lock)) = from
+            && is_at(&lock, &copy)
+        {
+            erase(&copy);
+        }
+        *self = Held::of(&self.dir, to);
     }
 
     /// This run's edits are gone (undone, or given up for the file's scene):
@@ -327,19 +439,22 @@ impl Held {
     /// the scene is saved.
     pub fn forget(&mut self) {
         self.mine.forget();
-        self.mine = Mine::new(&self.dir, &self.key);
+        self.begin();
     }
 
     /// The scene in hand is the file's again, not the one recovered.
     pub fn given_up(&mut self) {
-        self.forget();
         self.from = None;
+        self.forget();
     }
 
     /// A copy that was left is not wanted. Whether it is gone (not while
     /// another run has it in hand).
     pub fn discard(&mut self, copy: &Path) -> bool {
-        let lock = self.from.take_if(|f| f.0 == copy).map(|f| f.1).or_else(|| claim(copy));
+        let lock = match self.from.take_if(|f| f.0 == copy) {
+            Some((_, lock)) => is_at(&lock, copy).then_some(lock),
+            None => claim(copy),
+        };
         if lock.is_some() {
             erase(copy);
         }
@@ -350,14 +465,16 @@ impl Held {
 /// Removes the parts that writes cut short have left in `dir`, longer ago
 /// than `age`. How many went.
 pub fn prune(dir: &Path, age: Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
     let now = SystemTime::now();
-    entries
+    [dir.to_path_buf(), dir.join(PLACE)]
+        .into_iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
         .flatten()
         .filter(|e| {
             let at = e.path();
             // (what was beside a copy, without it, is such a part too)
-            let part = file_name(&at).contains(".part-") || (at.extension().is_some_and(|x| x == "look") && !at.with_extension("json").exists());
+            let part = file_name(&at).contains(".part-") || (at.extension().is_some_and(|x| x == "look" || x == "of") && !at.with_extension("json").exists());
             let old = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| now.duration_since(t).is_ok_and(|d| d > age));
             part && old && e.file_type().is_ok_and(|t| t.is_file()) && std::fs::remove_file(at).is_ok()
         })
@@ -392,19 +509,29 @@ mod tests {
         held.mine().write(nth, text, None).unwrap();
     }
 
+    /// (in no order: copies written within one tick of the clock have none)
     fn texts(left: Vec<Kept>) -> Vec<String> {
-        left.iter().map(|k| std::fs::read_to_string(&k.0).unwrap()).collect()
-    }
-
-    /// (sorted: copies written within one tick of the clock are in no order)
-    fn new_ones(dir: &Path) -> Vec<String> {
-        let mut t = texts(new_scenes(dir));
+        let mut t: Vec<String> = left.iter().map(|k| std::fs::read_to_string(&k.0).unwrap()).collect();
         t.sort();
         t
     }
 
+    fn the_one(left: Vec<Kept>, text: &str) -> PathBuf {
+        left.into_iter().find(|k| std::fs::read_to_string(&k.0).unwrap() == text).unwrap().0
+    }
+
+    /// The files in `dir` and in the folder in it.
+    fn files(dir: &Path) -> Vec<PathBuf> {
+        let list = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file());
+        list(dir.to_path_buf()).chain(list(dir.join("scenes"))).collect()
+    }
+
+    fn new_ones(dir: &Path) -> Vec<String> {
+        texts(new_scenes(dir))
+    }
+
     /// A scene with a file: its unsaved edits are offered when it is opened
-    /// again, and until it is saved; another run's never go over them; two
+    /// again, and until they are saved; another run's never go over them; two
     /// scenes of one name do not share them.
     #[test]
     fn edits_are_kept_until_the_scene_is_saved() {
@@ -424,15 +551,13 @@ mod tests {
         edit(&run, 1, "three");
         drop(run);
         run = Held::of(&dir, a);
-        let mut left = texts(run.left());
-        left.sort();
-        assert_eq!(left, ["three", "two"]);
+        assert_eq!(texts(run.left()), ["three", "two"]);
         // the edits of this run given up: what was left stays
         edit(&run, 1, "four");
         run.forget();
         assert_eq!(run.left().len(), 2);
         // recovered, and given up for the file's scene: still there
-        let copy = run.left().into_iter().find(|k| texts(vec![k.clone()]) == ["three"]).unwrap().0;
+        let copy = the_one(run.left(), "three");
         let (mut run, at) = run.take_up(&copy).unwrap();
         assert!(at == copy && run.has(0) && texts(run.left()) == ["two"]);
         run.given_up();
@@ -440,10 +565,16 @@ mod tests {
         // not wanted: that one goes
         assert!(run.discard(&copy) && !run.discard(&copy));
         assert_eq!(texts(run.left()), ["two"]);
-        // saved: nothing left
+        // saved: this run's go. What was offered and not taken is not in the
+        // file, and stays; taken and saved, it goes too
         edit(&run, 1, "five");
         run.saved(a);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no parts left behind");
+        assert_eq!(texts(run.left()), ["two"]);
+        let copy = the_one(run.left(), "two");
+        let (mut run, _) = run.take_up(&copy).unwrap();
+        edit(&run, 1, "six");
+        run.saved(a);
+        assert!(files(&dir).is_empty(), "left behind: {:?}", files(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -485,7 +616,7 @@ mod tests {
         for text in ["a+", "a++"] {
             // (left, and begun again: what is in hand is not offered)
             e = Held::new(&dir);
-            let copy = e.left().into_iter().find(|k| texts(vec![k.clone()])[0].starts_with('a')).unwrap().0;
+            let copy = the_one(e.left(), &text[..text.len() - 1]);
             e = e.take_up(&copy).unwrap().0;
             edit(&e, 1, text);
         }
@@ -508,6 +639,10 @@ mod tests {
         run.saved(&b);
         assert_eq!(texts(run.left()), ["b"], "offered with the file it went over");
         assert_eq!(texts(Held::of(&dir, &a).left()), ["a"], "what this run did to a is saved");
+        // and saved again: the file is this one's now, those edits are not
+        edit(&run, 1, "a, later");
+        run.saved(&b);
+        assert_eq!(texts(run.left()), ["b"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -527,7 +662,7 @@ mod tests {
         // the first ends with nothing done since: it is there
         assert!(one.has(1));
         drop(one);
-        let mut two = Held::new(&dir);
+        let two = Held::new(&dir);
         let copy = two.left()[0].0.clone();
         // recovered by one of them, it is not there for the other
         let three = Held::new(&dir);
@@ -535,6 +670,7 @@ mod tests {
         assert!(three.left().is_empty());
         drop(two);
         assert_eq!(texts(three.left()), ["one"]);
+        drop(three);
         // the same file open in both: a save by one leaves the other's edits
         let scene = dir.join("scene.json");
         let (mut p, q) = (Held::of(&dir, &scene), Held::of(&dir, &scene));
@@ -542,8 +678,163 @@ mod tests {
         edit(&q, 1, "q");
         p.saved(&scene);
         assert!(q.has(1));
+        // the other is closed, or crashes, before the save: nobody was told
+        // of its edits
+        edit(&p, 1, "p, later");
         drop(q);
+        p.saved(&scene);
         assert_eq!(texts(p.left()), ["q"]);
+        // one scene gone on with twice from one copy: each keeps its own
+        let r = the_one(p.left(), "q");
+        let (one, _) = p.take_up(&r).unwrap();
+        edit(&one, 1, "q one");
+        drop(one);
+        let (mut two, _) = Held::of(&dir, &scene).take_up(&r).unwrap();
+        edit(&two, 1, "q two");
+        two.saved(&scene);
+        assert_eq!(texts(two.left()), ["q one"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An older build tidies `dir` as it starts: whatever is there a month
+    /// old goes, in hand or not.
+    #[test]
+    fn an_older_ray_tidies_none_of_these_away() {
+        let dir = temp("tidied");
+        let scene = dir.join("scene.json");
+        let (mine, new) = (Held::of(&dir, &scene), Held::new(&dir));
+        edit(&mine, 1, "mine");
+        edit(&new, 1, "new");
+        drop(new);
+        let long_ago = SystemTime::now() - Duration::from_secs(31 * 24 * 3600);
+        for f in files(&dir) {
+            File::options().write(true).open(f).unwrap().set_modified(long_ago).unwrap();
+        }
+        for f in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()) {
+            if file_name(&f).ends_with(".json") || file_name(&f).contains(".part-") {
+                remove(&f);
+            }
+        }
+        assert!(mine.has(1) && new_ones(&dir) == ["new"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An older build that has the same scene open, and locks nothing: its
+    /// edits stay when the scene is saved here (it takes them for kept, and
+    /// writes nothing as it closes).
+    #[test]
+    fn an_older_ray_beside_this_one_keeps_its_edits() {
+        let dir = temp("beside-older");
+        let scene = dir.join("scene.json");
+        let (its, aside) = (dir.join(format!("{}.json", name(&scene))), dir.join(format!("{}.kept.json", name(&scene))));
+        let mut mine = Held::of(&dir, &scene);
+        edit(&mine, 1, "mine");
+        std::fs::write(&its, "its").unwrap();
+        assert_eq!(texts(mine.left()), ["its"]);
+        mine.saved(&scene);
+        assert_eq!(texts(mine.left()), ["its"]);
+        // what was set aside is recovered here; then it opens the scene, and
+        // sets another aside in that one's place. That is not the one here
+        std::fs::rename(&its, &aside).unwrap();
+        let (mut mine, _) = mine.take_up(&aside).unwrap();
+        std::fs::write(&its, "its next").unwrap();
+        std::fs::rename(&its, &aside).unwrap();
+        assert!(mine.has(0), "what was recovered is still kept");
+        mine.saved(&scene);
+        assert_eq!(texts(mine.left()), ["its next"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Another file in the place of the copy that was recovered: that is not
+    /// it. (On the window's closing nothing was written, as it was there.)
+    #[test]
+    fn a_copy_replaced_is_not_the_one_in_hand() {
+        let dir = temp("replaced");
+        let scene = dir.join("scene.json");
+        edit(&Held::of(&dir, &scene), 1, "mine");
+        let run = Held::of(&dir, &scene);
+        let copy = the_one(run.left(), "mine");
+        let (mut run, at) = run.take_up(&copy).unwrap();
+        assert!(run.has(0));
+        std::fs::write(dir.join("other"), "another's").unwrap();
+        std::fs::rename(dir.join("other"), &at).unwrap();
+        assert!(!run.has(0));
+        run.saved(&scene);
+        assert_eq!(texts(run.left()), ["another's"], "nor is it saved with it");
+        edit(&run, 1, "more");
+        std::fs::write(dir.join("other"), "another's").unwrap();
+        std::fs::rename(dir.join("other"), &run.mine.at).unwrap();
+        assert!(!run.has(1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Edits that cannot be written are not taken for kept, and what was
+    /// kept before is as it was.
+    #[test]
+    fn a_write_that_fails_keeps_nothing() {
+        let dir = temp("fails");
+        std::fs::write(dir.join("a file"), "").unwrap();
+        let run = Held::new(&dir.join("a file"));
+        assert!(run.mine().write(1, "one", None).is_err() && !run.has(1));
+        let run = Held::new(&dir);
+        edit(&run, 1, "one");
+        let folder = run.mine.at.parent().unwrap().to_path_buf();
+        let may = |mode: u32| std::fs::set_permissions(&folder, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        may(0o555);
+        let r = run.mine().write(2, "two", None);
+        may(0o755);
+        // (root may write anywhere)
+        if r.is_err() {
+            assert!(run.has(1) && !run.has(2));
+            drop(run);
+            assert_eq!(new_ones(&dir), ["one"]);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Edits of a scene whose file is gone are found without it, with the
+    /// name it had, and go on as a scene without a file.
+    #[test]
+    fn a_scene_whose_file_is_gone_is_found() {
+        let dir = temp("gone");
+        let at = |n: &str| dir.canonicalize().unwrap().join("in").join(n);
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        for n in ["house.json", "tree.json", "old house.json", "old tree.json"] {
+            std::fs::write(at(n), "{}").unwrap();
+        }
+        let found = || {
+            let known = || ["house.json", "tree.json", "old house.json", "old tree.json"].map(&at).to_vec();
+            let mut all: Vec<_> = without_file(&dir, known).into_iter().map(|(k, had)| (texts(vec![k]).remove(0), had)).collect();
+            all.sort();
+            all
+        };
+        edit(&Held::new(&dir), 1, "new");
+        for n in ["house", "tree"] {
+            edit(&Held::of(&dir, &at(&format!("{n}.json"))), 1, n);
+            // (and an older build's, which does not say of which file)
+            std::fs::write(dir.join(format!("{}.json", name(&at(&format!("old {n}.json"))))), format!("old {n}")).unwrap();
+        }
+        assert_eq!(found(), [("new".to_string(), None)]);
+        for n in ["house.json", "old house.json"] {
+            std::fs::remove_file(at(n)).unwrap();
+        }
+        let (house, old) = (("house".to_string(), Some(at("house.json"))), ("old house".to_string(), Some(PathBuf::from("old_house.json"))));
+        assert_eq!(found(), [house, ("new".to_string(), None), old]);
+        // gone on with, left, and found again: by the same name
+        for (text, had) in [("house", at("house.json")), ("old house", "old_house.json".into())] {
+            let copy = the_one(without_file(&dir, Vec::new).into_iter().map(|f| f.0).collect(), text);
+            let (run, _) = Held::new(&dir).take_up(&copy).unwrap();
+            assert!(run.unnamed() && run.had() == Some(&*had) && !copy.exists());
+            edit(&run, 1, &format!("{text}, more"));
+            drop(run);
+            assert!(found().contains(&(text.to_string(), Some(had.clone()))));
+            let (mut run, _) = Held::new(&dir).take_up(&the_one(new_scenes(&dir), &format!("{text}, more"))).unwrap();
+            // (a save takes the name again, if that is what is agreed to)
+            run.saved(&at("house.json"));
+            assert!(!run.unnamed() && run.had().is_none());
+        }
+        assert_eq!(found(), [("new".to_string(), None)]);
+        assert_eq!(files(&dir).iter().filter(|f| f.extension().is_some_and(|x| x == "of")).count(), 1, "the tree's");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -560,8 +851,13 @@ mod tests {
         }
         std::fs::write(beside(&dir.join(format!("{}.kept.json", name(&untitled)))), "noir").unwrap();
         let mut a = Held::of(&dir, scene);
-        assert_eq!(a.left().len(), 2);
-        a.saved(scene);
+        assert_eq!(texts(a.left()), ["a", "a, earlier"]);
+        for text in ["a", "a, earlier"] {
+            let copy = the_one(a.left(), text);
+            assert!(older(&copy));
+            a = a.take_up(&copy).unwrap().0;
+            a.saved(scene);
+        }
         assert!(a.left().is_empty());
         let all = ["new", "new 2", "new 2, earlier", "new, earlier"];
         assert_eq!(new_ones(&dir), all);
@@ -573,10 +869,10 @@ mod tests {
         assert_eq!(new_ones(&dir), all);
         // one taken up is a scene of its own, its look with it: saved, it
         // alone goes
-        let mut c = Held::new(&dir);
-        let copy = c.left().into_iter().find(|k| texts(vec![k.clone()]) == ["new, earlier"]).unwrap().0;
+        let c = Held::new(&dir);
+        let copy = the_one(c.left(), "new, earlier");
         let (mut c, at) = c.take_up(&copy).unwrap();
-        assert!(c.unnamed() && at != copy && !copy.exists());
+        assert!(c.unnamed() && c.had().is_none() && at != copy && !copy.exists());
         assert_eq!(std::fs::read_to_string(beside(&at)).unwrap(), "noir");
         c.saved(&dir.join("c.json"));
         assert!(!at.exists() && !beside(&at).exists());
@@ -600,7 +896,7 @@ mod tests {
         assert!(run.has(2) && texts(vec![(run.mine.at.clone(), SystemTime::now())]) == ["later"]);
         run.saved(&dir.join("a.json"));
         slow.write(3, "too late", None).unwrap();
-        assert!(!dir.join("a.json").exists() && std::fs::read_dir(&dir).unwrap().count() == 0);
+        assert!(files(&dir).is_empty(), "{:?}", files(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -622,7 +918,9 @@ mod tests {
         run.mine().write(2, "two", None).unwrap();
         assert_eq!(look(&run.mine.at), None);
         run.saved(a);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let (mut run, _) = run.take_up(&left).unwrap();
+        run.saved(a);
+        assert!(files(&dir).is_empty(), "{:?}", files(&dir));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -634,16 +932,16 @@ mod tests {
         for held in [Held::new(&dir), Held::of(&dir, Path::new("/somewhere/old scene.json"))] {
             held.mine().write(1, "old", Some("noir")).unwrap();
         }
-        for part in ["a-12345678.1.part-7-0", "b-12345678.1.look", "notes.txt"] {
+        for part in ["a-12345678.1.part-7-0", "scenes/a-12345678.1.part-7-0", "b-12345678.1.look", "scenes/b-12345678.1.look", "notes.txt"] {
             std::fs::write(dir.join(part), "").unwrap();
         }
         let long_ago = SystemTime::now() - Duration::from_secs(400 * 24 * 3600);
-        for e in std::fs::read_dir(&dir).unwrap().flatten() {
-            File::options().write(true).open(e.path()).unwrap().set_modified(long_ago).unwrap();
+        for f in files(&dir) {
+            File::options().write(true).open(f).unwrap().set_modified(long_ago).unwrap();
         }
         std::fs::write(dir.join("c-12345678.1.part-7-1"), "").unwrap();
-        assert_eq!(prune(&dir, KEEP), 2);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6, "two copies and their looks, a fresh part, and what is not ours");
+        assert_eq!(prune(&dir, KEEP), 4);
+        assert_eq!(files(&dir).len(), 7, "two copies and their looks, the file one is of, a fresh part, and what is not ours");
         assert_eq!(prune(&dir.join("not there"), KEEP), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }

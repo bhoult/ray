@@ -86,7 +86,7 @@ impl App {
         all.extend(looks::LOOKS.iter().enumerate().map(|(i, l)| entry(Do::Look(i), format!("Look: {}", l.name), "look", l.tip)));
         all.push(entry(Do::Light, "Add light".into(), "add", "A small glowing sphere that floats in front of the camera."));
         all.extend(schema::shapes().iter().map(|s| entry(Do::Add(s.ty), format!("Add {}", s.ty.replace('_', " ")), "add", s.desc)));
-        all.extend(self.desk.left.iter().enumerate().map(|(i, l)| entry(Do::Recover(i), format!("Recover new scene: {}", l.says()), "unsaved", super::fresh::LEFT)));
+        all.extend(self.desk.left.iter().enumerate().map(|(i, l)| entry(Do::Recover(i), format!("Recover {}{}", if l.had.is_none() { "new scene: " } else { "" }, l.says()), "unsaved", super::fresh::LEFT)));
         all.extend(self.doc.objects().iter().enumerate().map(|(i, o)| entry(Do::Select(i), format!("Select {}", super::history::name_of(o)), "object", "Select it: its parameters show in the scene panel (the full stop key frames it in the view).")));
         all
     }

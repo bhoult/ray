@@ -945,11 +945,11 @@ pub struct App {
     /// Recover was asked for once over this run's unsaved edits
     recover_armed: Option<Instant>,
     /// the document's version that this run's copy of the unsaved edits
-    /// holds (0: none does), when it was written, and whether a write
-    /// failed since (then no version is held)
+    /// holds (0: none does), when it was written, and how a write failed
+    /// since, if one did (then no version is held)
     kept_version: u64,
     last_keep: Instant,
-    keep_failed: Arc<std::sync::atomic::AtomicBool>,
+    keep_failed: Arc<std::sync::Mutex<Option<String>>>,
     gesture: Option<Gesture>,
     /// what the selected object's handles do
     pub(super) tool: Tool,
@@ -1202,11 +1202,13 @@ struct Desk {
     held: recover::Held,
     writes: u64,
     kept_look: Option<looks::Aside>,
-    /// new scenes left without ever being saved, and when they were looked for
+    /// scenes without a file left unsaved, and when they were looked for
     left: Vec<fresh::Left>,
     looked: Option<Instant>,
-    /// the one of them that was to be discarded (it takes a second time)
+    /// the kept copy that was to be discarded (it takes a second time)
     away_armed: Option<(PathBuf, Instant)>,
+    /// the window was to be closed with edits that cannot be kept
+    close_armed: Option<Instant>,
     /// the scene's file was not there when last looked for; and the
     /// document's version, if it had no edits when the file came to be
     /// another that could not be loaded
@@ -1850,9 +1852,8 @@ impl App {
                 self.mtime = at;
                 self.changed_on_disk = false;
                 self.original_on_disk = false;
-                // (saved as it is: nothing is kept of its edits, an earlier
-                // run's neither. What was left of another scene, whose file
-                // this now is, is offered)
+                // (saved as it is: nothing is kept of its edits. Others left
+                // of this file, by another window or before, are offered)
                 self.desk.held.saved(&self.path);
                 (self.kept_version, self.desk.writes) = (self.doc.version, 0);
                 self.recovery = self.kept_of_it();
@@ -1960,6 +1961,17 @@ impl App {
         self.open_doc(scene, read_at, held, v, moment.as_ref().map(|m| (&*path, m)))
     }
 
+    /// The scene in hand is to be left with edits not saved: they are kept as
+    /// they are now, whoever asked for another and however often (the control
+    /// socket's open and quick load ask no one). Where they cannot be, it is
+    /// not left.
+    fn keep_first(&mut self) -> Result<(), String> {
+        if !self.doc.dirty {
+            return Ok(());
+        }
+        self.keep_edits(true).map_err(|e| format!("{e}. Save them first (or, to leave them, turn off \"keep unsaved edits\" in the preferences)"))
+    }
+
     /// The scene `v` in place of the one in hand, as `path`: its file, last
     /// written at `at`, or where it is `held` as a scene that has none, the
     /// name it shows. With a screenshot's `moment`, and that picture.
@@ -1971,12 +1983,8 @@ impl App {
         // a frame to be rendered whole, nor with the drafts turned off)
         let scene = self.compiler()(&v, &mut self.cache).map_err(|e| format!("{}: {e}", moment.map_or(&*path, |m| m.0).display()))?;
         let mut s = crate::initial_settings(&scene, None)?;
-        // (the scene in hand is left with edits not saved: they are kept
-        // as they are now, whoever asked for this and however often. The
-        // control socket's open and quick load ask no one)
-        if self.doc.dirty {
-            self.keep_edits(true);
-        } else {
+        self.keep_first()?;
+        if !self.doc.dirty {
             self.desk.held.forget();
         }
         (self.desk.held, self.desk.writes, self.desk.gone) = (held, 0, false);
@@ -2029,7 +2037,11 @@ impl App {
         self.pointer_edits = false;
         self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
-        self.say(if self.untitled() { "a new scene: Save gives it a name".to_string() } else { format!("opened {}", self.path.display()) });
+        self.say(match self.desk.held.had() {
+            Some(file) => format!("a scene whose file is gone ({}): Save asks for its name", file.display()),
+            None if self.untitled() => "a new scene: Save gives it a name".to_string(),
+            None => format!("opened {}", self.path.display()),
+        });
         if let Some((png, m)) = moment {
             self.take_moment(png, m);
         }
@@ -2047,10 +2059,10 @@ impl App {
         self.recovery = self.kept_of_it();
         let Some((_, when)) = &self.recovery else { return };
         let when = recover::ago(*when);
-        self.say(match (self.untitled(), self.desk.left.len()) {
+        self.say(match (self.untitled(), self.desk.left.iter().filter(|l| l.had.is_none()).count()) {
             (false, _) => format!("unsaved edits to this scene were kept {when}: File > Recover unsaved edits brings them back (or discards them)"),
             (true, 0..=1) => format!("a new scene was left unsaved {when}: File > Recover unsaved edits brings it back (or discards it)"),
-            (true, n) => format!("{n} new scenes were left unsaved, the last {when}: File > New scenes left unsaved has them all"),
+            (true, n) => format!("{n} new scenes were left unsaved, the last {when}: File > {} has them all", fresh::MENU),
         });
     }
 
@@ -2064,12 +2076,17 @@ impl App {
     }
 
     /// Keeps the scene's unsaved edits (ui/recover.rs): once they have gone
-    /// recover::EVERY seconds without, on a thread; `now`: at once, here
-    /// (the window is closing).
-    fn keep_edits(&mut self, now: bool) {
+    /// recover::EVERY seconds without, on a thread (a failure is said when
+    /// that is done); `now`: at once, here (the window is closing, or another
+    /// scene is to be opened), and an error if they are not kept then.
+    fn keep_edits(&mut self, now: bool) -> Result<(), String> {
         // (a write that failed: that version is not held after all)
-        if self.keep_failed.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        let failed = self.keep_failed.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(e) = failed {
             self.kept_version = 0;
+            if !now {
+                self.say(e);
+            }
         }
         // (undone back to what the file has: there is nothing to recover)
         if !self.doc.dirty && self.desk.writes > 0 {
@@ -2077,26 +2094,26 @@ impl App {
             (self.kept_version, self.desk.writes) = (0, 0);
         }
         if !self.config.keep_edits || !self.doc.dirty {
-            return;
+            return Ok(());
         }
         // (RAY_TEST_KEEP_EVERY=seconds: sooner, and said, for tests)
         let test = std::env::var("RAY_TEST_KEEP_EVERY").ok().and_then(|v| v.parse::<f32>().ok());
         if !now && self.last_keep.elapsed().as_secs_f32() < test.unwrap_or(recover::EVERY) {
-            return;
+            return Ok(());
         }
         // (a look put on since is as much to keep as an edit)
         let look = self.aside();
         // (at the last moment, not on the word of a write that may be under
         // way still, or whose file is gone)
         if self.doc.version == self.kept_version && look == self.desk.kept_look && (!now || self.desk.held.has(self.desk.writes)) {
-            return;
+            return Ok(());
         }
         if !now && test.is_some() {
             eprintln!("test: recover: edits kept {:.1} s after the last time", self.last_keep.elapsed().as_secs_f32());
         }
         // (a frame of a steady recording is not the moment)
         if !now && self.steady.is_some() {
-            return;
+            return Ok(());
         }
         self.kept_version = self.doc.version;
         self.last_keep = Instant::now();
@@ -2108,15 +2125,29 @@ impl App {
         let (mine, nth, failed) = (self.desk.held.mine(), self.desk.writes, self.keep_failed.clone());
         let write = move || {
             let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| mine.write(nth, &(t + "\n"), look.as_deref()).map_err(|e| e.to_string()));
-            if let Err(e) = r {
-                eprintln!("ray: unsaved edits could not be kept in {}: {e}", recover::dir().display());
-                failed.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
+            r.map_err(|e| format!("unsaved edits could not be kept in {}: {e}", recover::dir().display())).inspect_err(|e| eprintln!("ray: {e}"))
         };
         if now {
-            write();
-        } else {
-            std::thread::spawn(write);
+            return write().inspect_err(|_| self.kept_version = 0);
+        }
+        std::thread::spawn(move || {
+            if let Err(e) = write() {
+                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
+            }
+        });
+        Ok(())
+    }
+
+    /// The window is asked to close with edits that cannot be kept: it stays
+    /// the first time, and says so.
+    fn stay_open(&mut self, ctx: &egui::Context) {
+        if !self.doc.dirty || !ctx.input(|i| i.viewport().close_requested()) || self.desk.close_armed.is_some_and(|t| t.elapsed().as_secs_f32() < 15.0) {
+            return;
+        }
+        if let Err(e) = self.keep_edits(true) {
+            self.desk.close_armed = Some(Instant::now());
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.say(format!("{e}. Save them, or close again to lose them"));
         }
     }
 
@@ -2125,7 +2156,14 @@ impl App {
     /// stays as it is: if the edits were recovered they are the document's
     /// now, with no copy, so the next write (or the window closing) makes one.
     fn discard_kept(&mut self) {
-        let Some((copy, _)) = self.recovery.take() else { return };
+        let Some((copy, _)) = self.recovery.clone() else { return };
+        // (an older build does not say that it has them in hand still: it
+        // takes this copy for kept, and would close without another)
+        if recover::older(&copy) && !self.asked_before(&copy) {
+            self.say("an older ray kept these edits, and may have the scene open yet: Discard again to remove them");
+            return;
+        }
+        self.recovery = None;
         self.desk.held.discard(&copy);
         self.kept_version = 0;
         self.find_left();
@@ -2161,14 +2199,29 @@ impl App {
         self.recover_armed = None;
         // (the scene's own file is the one edited, not the copy; the copy
         // stays until the scene is saved)
-        let had_file = !self.untitled();
-        let r = self.desk.held.take_up(&kept).and_then(|(held, kept)| {
-            let (v, _) = crate::scene::read_doc(&kept)?;
-            let scene = if had_file && held.unnamed() { fresh::path(&fresh::folder(&self.path)) } else { self.path.clone() };
+        let copy = kept.clone();
+        let r = self.keep_first().and_then(|_| self.desk.held.take_up(&copy)).and_then(|(held, kept)| {
+            let scene = match held.had() {
+                Some(file) => fresh::folder(file).join(file.file_name().unwrap_or_default()),
+                None if held.unnamed() => fresh::path(&fresh::folder(&self.path)),
+                None => self.path.clone(),
+            };
             let at = mtime(&scene);
+            let (v, _) = crate::scene::read_doc(&kept)?;
             self.open_doc(scene, at, held, v, None).map(|_| kept)
         });
-        let kept = r.inspect_err(|e| self.say(format!("recover failed: {e}")))?;
+        let kept = match r {
+            Ok(kept) => kept,
+            Err(e) => {
+                // (it may have been moved before it failed)
+                if !copy.exists() {
+                    self.find_left();
+                    self.recovery = self.kept_of_it();
+                }
+                self.say(format!("recover failed: {e}"));
+                return Err(e);
+            }
+        };
         self.take_aside(looks::Aside::read(&kept));
         let unsaved = self.untitled() || !is_file_of(&self.path, &self.doc.v);
         self.original_on_disk = !unsaved;
@@ -4794,6 +4847,7 @@ impl App {
             ui.separator();
             let name = self.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
             let (name, tip) = match (self.untitled(), self.doc.dirty) {
+                (true, _) if self.desk.held.had().is_some() => (name, "Its file is gone: Ctrl+S asks for its name."),
                 (true, _) => ("new scene".to_string(), "It has no file yet: Ctrl+S asks for its name."),
                 (_, true) => (name, "Unsaved edits (Ctrl+S saves)."),
                 _ => (name, "Saved."),
@@ -5317,7 +5371,8 @@ impl eframe::App for App {
     /// A video is finished first.
     fn on_exit(&mut self) {
         if self.doc.dirty {
-            self.keep_edits(true);
+            // (how that failed was said before: stay_open)
+            let _ = self.keep_edits(true);
         } else {
             self.desk.held.forget();
         }
@@ -5366,6 +5421,7 @@ impl eframe::App for App {
             self.last_check = Instant::now();
             self.look_at_file(true);
         }
+        self.stay_open(ctx);
 
         if let Some(out) = self.render.take() {
             if let Some(p) = &mut self.pace {
@@ -5617,7 +5673,7 @@ impl eframe::App for App {
             record::probe();
         }
         self.post_job(ctx);
-        self.keep_edits(false);
+        let _ = self.keep_edits(false);
         self.lap(5);
         // (a screenshot of the window on its way: the GPU is the window's)
         let shooting = self.window_shot.is_some() || self.test_shot.as_ref().is_some_and(|(_, n)| self.frames >= *n);
