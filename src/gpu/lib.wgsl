@@ -319,6 +319,11 @@ fn rng_init(pixel: u32, smp: u32) {
     rng_state = lowbias(pixel * 0x9E3779B1u + smp * 0x85EBCA77u);
 }
 
+// (not one of the sequence: shade.rs Rng8::aside)
+fn aside() -> f32 {
+    return unit(lowbias(rng_state ^ 0x5BD1E995u));
+}
+
 fn rnd() -> f32 {
     rng_state = rng_state + 0x9E3779B9u;
     return unit(lowbias(rng_state));
@@ -3649,13 +3654,16 @@ fn occlusion(sf: Surf, n: vec3f) -> f32 {
     return clamp(1.0 - occ * 1.2, 0.0, 1.0);
 }
 
+const ROUGH_SUN: f32 = 0.2;
+const SMOOTH_SUN: f32 = 0.1;
+
 fn sun_spec(n: vec3f, v: vec3f, rough: f32, f0: vec3f, vis: f32) -> vec3f {
     let l = F.sun_dir;
     let h = normalize(v + l);
     let nh = max(dot(n, h), 0.0);
     let ndl = max(dot(n, l), 0.0);
     let vh = max(dot(v, h), 0.0);
-    let a = max(rough, 0.2);
+    let a = max(rough, ROUGH_SUN);
     let a2 = (a * a) * (a * a);
     let dd = (nh * nh) * (a2 - 1.0) + 1.0;
     let d = a2 / (dd * dd * PI);
@@ -3687,13 +3695,14 @@ fn new_path(o: vec3f, d: vec3f) -> Path {
 }
 
 /// After a hit: the sky on a miss, the medium or fog over the segment, the
-/// surface's glow. False when the path ended.
-fn advance(path: ptr<function, Path>, hit: Hit, col: ptr<function, vec3f>, disk: bool) -> bool {
+/// surface's glow. `sun`: the sky with the sun's disk; `clear`: seen, not
+/// gathered as fill light. False when the path ended.
+fn advance(path: ptr<function, Path>, hit: Hit, col: ptr<function, vec3f>, clear: bool, sun: bool) -> bool {
     if (hit.obj < 0) {
         // in a medium (under water) out to nowhere: its own deep colour
         var s = (*path).scatter;
         if (!(*path).medium) {
-            s = sky((*path).ray.d, disk) * select(F.ambient, 1.0, disk);
+            s = sky((*path).ray.d, sun) * select(F.ambient, 1.0, clear);
         }
         *col += (*path).thr * s;
         (*path).alive = false;
@@ -3889,6 +3898,8 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
     var path = new_path(o, d);
     var col = vec3f(0.0);
     var disk = true;
+    // whether the path sees the sun's disk where it meets the sky
+    var sun = true;
     var bounce = 0u;
     var pend = false;
     var pend_o = vec3f(0.0);
@@ -4046,7 +4057,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             }
         }
         through_haze(&path, hit, &col);
-        if (!advance(&path, hit, &col, disk)) {
+        if (!advance(&path, hit, &col, disk, sun)) {
             continue;
         }
         if (!pt || disk || !emits(hit)) {
@@ -4171,6 +4182,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             }
             keep = !(reflected && dot(new_d, nf) <= 0.0);
             disk = tm || (reflected && sf.rough < 0.25);
+            sun = disk;
         } else if (sf.trans > 0.5) {
             let eta = select(sf.ior, 1.0 / sf.ior, entering);
             let rt = refract_tir(path.ray.d, nf, eta);
@@ -4197,6 +4209,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             }
             w = vec3f(select((1.0 - fr) * sf.trans, 1.0, tir));
             keep = true;
+            sun = true;
         } else {
             let gloss = (1.0 - sf.rough) * (1.0 - sf.rough);
             let ww = schlick(f0, cosi) * gloss;
@@ -4205,6 +4218,8 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                 keep = true;
                 new_d = gdir;
             }
+            // (its highlight is worked out: shade.rs direct)
+            sun = sf.rough < mix(SMOOTH_SUN, ROUGH_SUN, aside());
         }
         path.thr = path.thr * w;
         if (pt && keep && bounce >= 2u) {

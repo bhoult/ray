@@ -126,7 +126,7 @@ fn run(queue: Arc<(Mutex<Queue>, Condvar)>, done: Sender<(String, egui::ColorIma
         let Ok(scene) = Scene::from_value(&doc, &mut cache) else { continue };
         let cam = crate::start_camera(&scene);
         let s = crate::initial_settings(&scene, None).unwrap_or_default();
-        let s = Settings { max_samples: FRAMES as u32, accumulate: true, fast_motion: false, vignette: false, ..s };
+        let s = Settings { max_samples: FRAMES as u32, accumulate: true, fast_motion: false, vignette: false, denoise: false, ..s };
         id += 1;
         let pixels = pool.install(|| {
             for _ in 0..FRAMES - 1 {

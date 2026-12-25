@@ -128,6 +128,10 @@ pub struct Settings {
     /// average frames while nothing changes (progressive anti-aliasing and GI)
     pub accumulate: bool,
     pub max_samples: u32,
+    /// while a still picture has few samples, its grain is filtered out
+    /// (render/denoise.rs), less and less as they gather. The samples stay
+    /// as they are: a post setting
+    pub denoise: bool,
     /// reflection / refraction / GI bounces
     pub bounces: u32,
     pub shadows: bool,
@@ -241,6 +245,7 @@ impl Default for Settings {
             spp: 1,
             accumulate: true,
             max_samples: 1024,
+            denoise: true,
             bounces: 4,
             shadows: true,
             soft_shadows: true,
@@ -300,6 +305,7 @@ impl Settings {
     pub fn trace_key(&self) -> Settings {
         Settings {
             spp: 1,
+            denoise: true,
             exposure: 1.0,
             bloom: true,
             bloom_strength: 1.0,

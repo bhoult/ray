@@ -5025,7 +5025,10 @@ impl App {
             s.max_samples = st.wants(s.max_samples);
             // (in about eight passes: each pass's post and hand-over cost as
             // much as a sample of a simple scene)
-            s.spp = s.spp.max(s.max_samples.div_ceil(8)).min(64);
+            // (and never in one, where the picture is filtered: that goes by
+            // how far the passes are apart)
+            let eighth = s.max_samples.div_ceil(8);
+            s.spp = if s.denoise { eighth } else { s.spp.max(eighth) }.min(64);
         }
         if self.moving() {
             s.spp = 1;
@@ -5480,6 +5483,7 @@ impl eframe::App for App {
             self.gpu_state = out.gpu.clone();
             // the moving view's resolution follows what its frames take
             if out.stats.traced
+                && !out.again
                 && out.serial > self.motion_from
                 && let Some(budget) = self.motion_budget()
             {
@@ -5541,7 +5545,7 @@ impl eframe::App for App {
             if out.stats.traced && out.scene_id == self.scene_id {
                 self.costs = out.costs;
             }
-            if out.stats.traced {
+            if out.stats.traced && !out.again {
                 self.perf.frame(out.stats.trace_ms + out.stats.post_ms);
             }
         }

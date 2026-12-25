@@ -91,6 +91,9 @@ pub struct Output {
     /// it (trace, post, the pixels handed over), milliseconds
     pub live: bool,
     pub pass_ms: f32,
+    /// the picture of a pass that went out before, filtered since: the pass
+    /// is not to be counted again
+    pub again: bool,
 }
 
 struct Shared {
@@ -109,6 +112,17 @@ struct Shared {
     /// slices, to give way to a view that starts to move within a slice
     /// (off, they are traced whole, which takes about a tenth less time)
     alert: AtomicBool,
+}
+
+impl Shared {
+    /// Puts a picture out for the window.
+    fn hand(&self, mut out: Output) {
+        let mut slot = self.out.lock().unwrap();
+        // (the first of this pass, not taken yet: this one is in its place,
+        // and is the one that counts)
+        out.again &= slot.is_none();
+        *slot = Some(out);
+    }
 }
 
 pub struct RenderThread {
@@ -243,6 +257,65 @@ fn device() -> Result<crate::gpu::Gpu, String> {
     Ok(gpu)
 }
 
+/// When a still view that gathers samples is filtered (settings `denoise`):
+/// how long its passes have traced since it last was.
+#[derive(Default)]
+struct Calm {
+    since_ms: f32,
+}
+
+impl Calm {
+    /// A pass went by (one that traced nothing took no time).
+    fn traced(&mut self, st: &FrameStats) {
+        // (a view begun anew: from the start)
+        if st.samples <= st.spp {
+            self.since_ms = 0.0;
+        }
+        self.since_ms += if st.traced { st.trace_ms } else { 0.0 };
+    }
+
+    /// Whether the picture is to be filtered now: with its last sample
+    /// (`done`); with twice the samples it had the last time, the passes
+    /// since having taken twice what the filter does; or with whatever has
+    /// come where the filter is a twentieth of that or less (a slow scene's
+    /// picture gets better with every pass).
+    fn wanted(&self, st: &FrameStats, done: bool) -> bool {
+        done || (st.samples >= st.denoised * 2 && self.since_ms >= st.denoise_ms * 2.0) || self.since_ms >= st.denoise_ms * 20.0
+    }
+}
+
+/// Hands the window the picture the renderer has. `again`: a second one of the
+/// same pass, filtered.
+fn show(sh: &Shared, ctx: &egui::Context, renderer: &Renderer, job: &Job, pass_ms: f32, again: bool) {
+    let frame = renderer.picture().unwrap();
+    // to RGBA on every core (a single thread would leave the others idle
+    // between frames), straight into memory not yet written
+    let n = frame.w * frame.h;
+    let mut pixels: Vec<egui::Color32> = Vec::with_capacity(n);
+    pixels.spare_capacity_mut()[..n].par_chunks_mut(frame.w).enumerate().for_each(|(row, dst)| {
+        for (d, &p) in dst.iter_mut().zip(&frame.out[row * frame.pw..][..frame.w]) {
+            d.write(egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8));
+        }
+    });
+    // SAFETY: the rows above wrote all `n` pixels
+    unsafe { pixels.set_len(n) };
+    let out = Output {
+        image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
+        drawn: [job.w.max(8), job.h.max(8)],
+        stats: renderer.stats,
+        costs: renderer.costs.clone(),
+        prices: renderer.prices.clone(),
+        scene_id: job.scene_id,
+        serial: job.serial,
+        gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling(), g.kernel_builds)),
+        live: job.live,
+        pass_ms,
+        again,
+    };
+    sh.hand(out);
+    ctx.request_repaint();
+}
+
 fn run(sh: Arc<Shared>, ctx: egui::Context) {
     let mut renderer = Renderer::new();
     // a device of its own, not the window's: work on one queue runs in order,
@@ -280,6 +353,7 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
     let threads = std::env::var("RAY_GATHER_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(rayon::current_num_threads);
     let mut room = crate::render::temporal::Room::new(threads);
     let mut last_end: Option<Instant> = None;
+    let mut calm = Calm::default();
     loop {
         {
             let mut pending = sh.job.lock().unwrap();
@@ -352,38 +426,34 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         // an image wanted whole: the passes before the last are shown only
         // so often (the last: all its samples, or nothing more to trace)
         let done = !traced || !s.accumulate || renderer.stats.samples >= s.max_samples.max(1);
+        // a still view's grain is filtered out (settings `denoise`): of an
+        // image wanted whole once it has its samples, before it goes out; of
+        // a view being looked at after its pass has gone out as it is, so
+        // that nothing waits for the filter, and only now and then (`calm`)
+        let filter = |renderer: &mut Renderer| {
+            let made = renderer.denoise(&job.scene, &job.cam, &s, &job.view, &|| sh.stop.load(Ordering::Relaxed) > 0 || sh.quit.load(Ordering::Relaxed));
+            if log {
+                eprintln!("filter: job {}, {} samples, {:.1} ms{}", job.serial, renderer.stats.samples, renderer.stats.denoise_ms, if made { "" } else { ", given up" });
+            }
+            made
+        };
+        calm.traced(&renderer.stats);
+        let pass_ms = started.elapsed().as_secs_f32() * 1000.0;
+        if job.whole && done && renderer.grainy() {
+            filter(&mut renderer);
+        }
         if !job.whole || done || shown.elapsed() >= SHOW_EVERY {
             shown = Instant::now();
-            // to RGBA on every core (a single thread would leave the others idle
-            // between frames), straight into memory not yet written
-            let n = frame.w * frame.h;
-            let mut pixels: Vec<egui::Color32> = Vec::with_capacity(n);
-            pixels.spare_capacity_mut()[..n].par_chunks_mut(frame.w).enumerate().for_each(|(row, dst)| {
-                for (d, &p) in dst.iter_mut().zip(&frame.out[row * frame.pw..][..frame.w]) {
-                    d.write(egui::Color32::from_rgb((p >> 16) as u8, (p >> 8) as u8, p as u8));
-                }
-            });
-            // SAFETY: the rows above wrote all `n` pixels
-            unsafe { pixels.set_len(n) };
-            let out = Output {
-                image: Arc::new(egui::ColorImage::new([frame.w, frame.h], pixels)),
-                drawn: [job.w.max(8), job.h.max(8)],
-                stats: renderer.stats,
-                costs: renderer.costs.clone(),
-                prices: renderer.prices.clone(),
-                scene_id: job.scene_id,
-                serial: job.serial,
-                gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling(), g.kernel_builds)),
-                live: job.live,
-                pass_ms: started.elapsed().as_secs_f32() * 1000.0,
-            };
-            *sh.out.lock().unwrap() = Some(out);
-            ctx.request_repaint();
+            show(&sh, &ctx, &renderer, job, pass_ms, false);
+        }
+        if !job.whole && renderer.grainy() && calm.wanted(&renderer.stats, done) && filter(&mut renderer) {
+            calm.since_ms = 0.0;
+            show(&sh, &ctx, &renderer, job, pass_ms, true);
         }
         idle = !traced;
         last_end = Some(Instant::now());
         if traced {
-            sample_ms = started.elapsed().as_secs_f32() * 1000.0 / s.spp.clamp(1, 64) as f32;
+            sample_ms = pass_ms / renderer.stats.spp.max(1) as f32;
             // (its first pass: left alone that long, it gathers samples)
             // (a gathered view's: the first of its frames)
             if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) && renderer.rounds() == 0 {
@@ -406,6 +476,80 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
             while !sh.quit.load(Ordering::Relaxed) && Instant::now() < until && !g.as_ref().is_some_and(|j| j.live && (j.load >= 1.0 || !behind)) {
                 g = sh.wake.wait_timeout(g, until - Instant::now()).unwrap().0;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass counts once: its filtered picture is `again` where the window
+    /// has had the first, and not where it takes the first one's place.
+    #[test]
+    fn a_filtered_picture_is_not_a_second_pass() {
+        let sh = Shared {
+            job: Mutex::new(None),
+            wake: Condvar::new(),
+            out: Mutex::new(None),
+            quit: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            stop: Arc::new(AtomicU8::new(0)),
+            dropped: AtomicU64::new(0),
+            alert: AtomicBool::new(false),
+        };
+        let hand = |again: bool| {
+            sh.hand(Output {
+                image: Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK])),
+                drawn: [8, 8],
+                stats: FrameStats { traced: true, ..FrameStats::default() },
+                costs: Vec::new(),
+                prices: Vec::new(),
+                scene_id: 1,
+                serial: 1,
+                gpu: None,
+                live: false,
+                pass_ms: 1.0,
+                again,
+            })
+        };
+        let take = || sh.out.lock().unwrap().take().map(|o| !o.again);
+        hand(false);
+        assert_eq!(take(), Some(true));
+        hand(true);
+        assert_eq!(take(), Some(false), "a filtered pass was counted twice");
+        hand(false);
+        hand(true);
+        assert_eq!((take(), take()), (Some(true), None), "a pass was not counted");
+    }
+
+    /// A still view is filtered as its samples double, and never so often
+    /// that it gets them much later: over a view's 1024 the filter takes a
+    /// small part of the time, whether a pass takes far less than it does or
+    /// far more. A slow scene's picture is filtered with nearly every pass,
+    /// and the last sample always.
+    #[test]
+    fn a_still_view_is_filtered_now_and_then() {
+        for (pass, filter) in [(1.0f32, 40.0f32), (5.0, 40.0), (40.0, 40.0), (900.0, 40.0)] {
+            let mut calm = Calm::default();
+            let mut st = FrameStats { spp: 1, trace_ms: pass, traced: true, ..FrameStats::default() };
+            let mut times = 0;
+            for n in 1..=1024 {
+                st.samples = n;
+                calm.traced(&st);
+                if n >= 2 && calm.wanted(&st, n == 1024) {
+                    (st.denoised, st.denoise_ms, calm.since_ms) = (n, filter, 0.0);
+                    times += 1;
+                }
+                if n == 2 {
+                    assert_eq!(st.denoised, 2, "passes of {pass} ms: the second sample is not filtered");
+                }
+            }
+            assert_eq!(st.denoised, 1024, "passes of {pass} ms: the last sample is not filtered");
+            assert!(times >= 5, "passes of {pass} ms: filtered {times} times");
+            let share = times as f32 * filter / (1024.0 * pass);
+            assert!(share < if pass < 2.0 { 0.3 } else { 0.12 }, "passes of {pass} ms: the filter takes {share:.2} of the time they do");
+            assert!(pass < 800.0 || times > 1000, "a slow scene's picture was filtered only {times} times");
         }
     }
 }

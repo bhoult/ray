@@ -60,6 +60,7 @@ impl App {
                 style::slider(ui, "samples / frame", "Samples per pixel traced each frame. More gives smoother results per frame (anti-aliasing, less noise) at proportional cost.", &mut s.spp, 1..=16, false);
                 style::check(ui, "accumulate", "Keep averaging new jittered samples while nothing changes: edges get anti-aliased and path-traced noise fades.", &mut s.accumulate);
                 style::slider_if(ui, s.accumulate, "max samples", "Stop accumulating after this many samples per pixel; the CPU then rests until something changes.", &mut s.max_samples, 1..=8192, true);
+                style::check(ui, "filter grain", "Filters the grain out of a still picture while it has few samples (path tracing, soft shadows, light shafts, rough reflections), less and less as they gather: from 1024 on it is as traced. Screenshots and steady videos are filtered too, a moving view never.", &mut s.denoise);
             });
         });
 

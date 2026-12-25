@@ -106,9 +106,10 @@ pub(crate) struct Twinkle<'a> {
 pub(crate) fn run(s: &Settings, frame: &mut Frame, edge_aa: bool, tw: Option<&Twinkle>) {
     let (w, h) = (frame.pw, frame.ph);
     // (a pixel's colour is its samples' sum times `inv`: multiplied where
-    // it is read, here, instead of kept in planes of its own)
-    let Frame { acc, inv, out, bloom, ids, .. } = frame;
-    let (sums, inv) = ([&acc[0][..], &acc[1][..], &acc[2][..]], *inv);
+    // it is read, here, instead of kept in planes of its own; or the
+    // filtered picture's, where there is one)
+    let Frame { acc, inv, out, bloom, ids, denoiser, calm, .. } = frame;
+    let (sums, inv) = if *calm > 0 { (denoiser.planes(), 1.0) } else { ([&acc[0][..], &acc[1][..], &acc[2][..]], *inv) };
     if s.bloom {
         bloom.make(&sums, inv, w, s.bloom_threshold.max(0.0));
     }

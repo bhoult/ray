@@ -150,7 +150,7 @@ impl App {
         for mut p in std::mem::take(&mut self.shots) {
             let serial = *p.serial.get_or_insert(posted);
             let current = self.shown_serial >= serial;
-            let settled = self.stats.samples >= p.samples || !self.stats.traced || moving;
+            let settled = self.stats.settled() >= p.samples || !self.stats.traced || moving;
             let late = Instant::now() > p.deadline;
             if !(current && settled || late) {
                 waiting.push(p);

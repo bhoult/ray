@@ -117,6 +117,12 @@ impl Rng8 {
         let s = pixel.mul_lo(I8::splat(0x9E37_79B1u32 as i32)) + (sample.wrapping_mul(0x85EB_CA77) as i32);
         Rng8 { s: lowbias(s) }
     }
+    /// Uniform in [0, 1), and not one of the sequence: what is drawn after it
+    /// is what would have been.
+    #[inline(always)]
+    pub fn aside(&self) -> F8 {
+        unit(lowbias(self.s ^ 0x5BD1_E995))
+    }
     /// Uniform in [0, 1).
     #[inline(always)]
     pub fn next(&mut self) -> F8 {
@@ -860,6 +866,15 @@ fn occlusion(ctx: &Ctx, regs: &mut Regs, sf: &Surf, n: V8, lm: M8) -> F8 {
     (F8::one() - occ * 1.2).saturate()
 }
 
+/// From this roughness on, the sun shows in an opaque surface as its worked
+/// out highlight alone (direct light); a smoother one mirrors its disk too,
+/// in the middle of the highlight, which is never narrower than this.
+const ROUGH_SUN: f32 = 0.2;
+/// The roughness from which the disk begins to go. (All of it going at
+/// ROUGH_SUN, the sun in a floor had a seam where a wet patch ended: a
+/// quarter less light on the rougher side.)
+const SMOOTH_SUN: f32 = 0.1;
+
 /// The sun's GGX highlight.
 fn sun_spec(ctx: &Ctx, n: V8, v: V8, rough: F8, f0: V8, vis: F8) -> V8 {
     let l = ctx.env.sun_dir;
@@ -867,7 +882,7 @@ fn sun_spec(ctx: &Ctx, n: V8, v: V8, rough: F8, f0: V8, vis: F8) -> V8 {
     let nh = n.dot(h).max(F8::zero());
     let ndl = n.dot3(l).max(F8::zero());
     let vh = v.dot(h).max(F8::zero());
-    let a = rough.max(F8::splat(0.2));
+    let a = rough.max(F8::splat(ROUGH_SUN));
     let a2 = (a * a) * (a * a);
     let dd = (nh * nh).mul_add(a2 - 1.0, F8::one());
     let d = a2 / (dd * dd * core::f32::consts::PI);
@@ -916,9 +931,11 @@ impl Path {
         p
     }
 
-    /// After `hit`: the sky for misses (`disk`: with the sun's disk), the
-    /// medium or fog over the segment, then the surface and its emission.
-    fn advance(&mut self, ctx: &Ctx, regs: &mut Regs, hit: &Hit, col: &mut V8, disk: M8, cone: f32) -> Option<Surf> {
+    /// After `hit`: the sky for misses (`sun`: with the sun's disk; `clear`:
+    /// seen, not gathered as fill light), the medium or fog over the segment,
+    /// then the surface and its emission.
+    #[allow(clippy::too_many_arguments)]
+    fn advance(&mut self, ctx: &Ctx, regs: &mut Regs, hit: &Hit, col: &mut V8, clear: M8, sun: M8, cone: f32) -> Option<Surf> {
         let miss = self.active & hit.obj.eq(I8::splat(-1));
         if miss.any() {
             // in a medium (under water) out to nowhere: all that the water
@@ -927,9 +944,9 @@ impl Path {
             // group of rays all in it works out no sky
             let mut sky = self.scatter;
             if miss.and_not(self.medium).any() {
-                let above = atmos::sky(ctx, self.ray.d, disk);
+                let above = atmos::sky(ctx, self.ray.d, sun);
                 // the sky as fill light (seen after a diffuse bounce) follows the ambient level
-                sky = V8::select(self.medium, sky, V8::select(disk, above, above * ctx.env.ambient));
+                sky = V8::select(self.medium, sky, V8::select(clear, above, above * ctx.env.ambient));
             }
             *col = V8::select(miss, self.thr.hadamard(sky) + *col, *col);
             self.active = self.active.and_not(miss);
@@ -955,7 +972,7 @@ impl Path {
         // glowing objects are sampled as lights after diffuse bounces: count their
         // glow there only when a camera or mirror ray sees it (no double counting)
         let emitter = I8::gather(&ctx.scene.emitter_flags, hit.obj.max(I8::zero())).eq(I8::splat(1));
-        let shown = self.active & (disk | !emitter);
+        let shown = self.active & (clear | !emitter);
         *col = V8::select(shown, self.thr.hadamard(sf.emission) + *col, *col);
         Some(sf)
     }
@@ -1106,6 +1123,8 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
     let mut out = Sample { col: V8::zero(), steps: I8::zero(), obj: I8::splat(-1), t: F8::splat(BIG) };
     let mut path = Path::new(ctx, o, d);
     let mut col = V8::zero();
+    // the lanes that see the sun's disk where they meet the sky
+    let mut sun = M8::all_true();
     for bounce in 0..=s.bounces {
         let hit = trace::intersect(ctx, regs, &path.ray, F8::splat(s.max_dist), path.active, cone);
         if bounce == 0 {
@@ -1119,7 +1138,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             out.obj = clouded_sky(&hit, clear, out.obj);
         }
         path.through_haze(ctx, regs, &hit, &mut col, rng);
-        let Some(sf) = path.advance(ctx, regs, &hit, &mut col, M8::all_true(), cone) else { break };
+        let Some(sf) = path.advance(ctx, regs, &hit, &mut col, M8::all_true(), sun, cone) else { break };
         let act = path.active;
         let v = -path.ray.d;
         let entering = path.ray.d.dot(sf.n).lt(F8::zero());
@@ -1209,6 +1228,11 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             keep |= rm;
         }
         path.straight &= passed;
+        // a rough surface's highlight is worked out (sun_spec): the few of the
+        // rays it scatters that happened on the sun counted it once more, each
+        // a speck that took a thousand samples to fade (from SMOOTH_SUN on
+        // by chance: fewer and fewer of the samples see it)
+        sun = tm | sf.rough.lt(rng.aside().mul_add(F8::splat(ROUGH_SUN - SMOOTH_SUN), F8::splat(SMOOTH_SUN)));
         path.thr = path.thr.hadamard(w);
         path.active = keep & path.thr.max_comp().gt(F8::splat(0.003));
         if path.active.none() {
@@ -1311,7 +1335,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
             out.obj = clouded_sky(&hit, clear, out.obj);
         }
         path.through_haze(ctx, regs, &hit, &mut col, rng);
-        let Some(sf) = path.advance(ctx, regs, &hit, &mut col, disk, cone) else { break };
+        let Some(sf) = path.advance(ctx, regs, &hit, &mut col, disk, disk, cone) else { break };
         let act = path.active;
         let entering = path.ray.d.dot(sf.n).lt(F8::zero());
         let nf = facing(path.ray.d, &sf);

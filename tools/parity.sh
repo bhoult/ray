@@ -20,6 +20,9 @@ out=${1:?usage: tools/parity.sh out-dir [baseline-dir]}
 base=${2:-}
 mkdir -p "$out"
 status=0
+# (the pictures as traced: the grain filtered out, a difference between the
+# devices' samples would show less)
+export RAY_DENOISE=0
 for f in saves/*.json; do
   n=$(basename "$f" .json)
   [ "$n" = quicksave ] && continue
