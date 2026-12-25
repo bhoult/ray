@@ -181,7 +181,7 @@ def lighthouse():
         {"name": "tower", "type": "difference", "position": [0, WALK, 0], "material": "whitewashed stone", "children": [
             {"type": "cone", "radius": 2.95, "top_radius": 2.2, "height": top - 0.12, "position": r([0, (top - 0.12) / 2, 0], 3)},
             {"type": "cylinder", "radius": inner, "height": top + 2, "position": r([0, top / 2, 0], 3)},
-            {"type": "box", "size": [2.6, 2.3, 1.1], "position": [-2.5, 1.15, 0]},
+            {"type": "box", "size": [3.4, 2.3, 1.1], "position": [-2.1, 1.15, 0]},
             {"type": "box", "size": [0.5, 1.0, 8], "position": [0, 5.2, 0]},
             {"type": "box", "size": [8, 1.0, 0.5], "position": [0, 10.6, 0]},
         ]},
@@ -201,15 +201,17 @@ def lighthouse():
     # the lantern's floor, open over the last of the steps, and its gallery
     end = 150.0 - (n - 1) * turn - turn / 2
     y = WALK + top
-    # (what cuts the hole is much taller than the plate: a foot over a hole is
-    # as far from a difference as from the plate uncut, unless it is deeper
-    # than that in what cuts it, and the walker stood on the air over it)
-    def quarter(a):  # a quarter of the round from the angle a on
-        m = math.radians(a + 45)
-        return {"type": "box", "size": [2, 5, 2], "position": r([math.sqrt(2) * math.cos(m), 0, math.sqrt(2) * math.sin(m)], 3), "rotation": r([0, -a, 0], 2)}
+    # (the walker feels a difference as no farther than it is deep in what
+    # cuts it: a cutter little taller than the plate held it up in the air
+    # over the hole, and two that met in the middle of the way stopped it
+    # there. So: much taller, and one convex piece, the 150 degrees between
+    # two half planes)
+    def half(a):  # what lies to one side of the line at the angle a: its middle at a
+        m = math.radians(a)
+        return {"type": "box", "size": [8, 5, 8], "position": r([4 * math.cos(m), 0, 4 * math.sin(m)], 3), "rotation": r([0, -a, 0], 2)}
     out.append({"name": "gallery", "type": "difference", "position": r([0, y - 0.07, 0], 3), "material": "iron deck", "children": [
         {"type": "cylinder", "radius": 3.4, "height": 0.14},
-        {"type": "intersection", "children": [{"type": "cylinder", "radius": inner, "height": 5}, {"type": "union", "children": [quarter(end), quarter(end + 60)]}]}]})
+        {"type": "intersection", "children": [{"type": "cylinder", "radius": inner, "height": 5}, half(end + 90), half(end + 60)]}]})
     for k in range(8):
         a = math.radians(k * 45 + 22.5)
         out.append(cyl(0.05, 2.5, [2.1 * math.cos(a), y + 1.25, 2.1 * math.sin(a)], "red iron"))
@@ -674,7 +676,7 @@ for i in range(10):
     z1 = kz + (50 - 5 * i) * 0.28
     for x in (kx - 1.2, kx + 0.95):
         top = QUAY + 5 * (i + 1) * RISE + 0.9
-        knoll.append(box([x, max(QUAY - 1, top - 3.2), z1 - 1.4], [x + 0.25, top, z1], "harbour wall"))
+        knoll.append(box([x, QUAY - 1, z1 - 1.4], [x + 0.25, top, z1], "harbour wall"))
 objects.append(group("knoll stair", knoll))
 objects.append(lamp(kx - 1.5, QUAY, -17.6, 1, 2.8))
 objects.append(lamp(-21.7, KNOLL, -30.4, 1, 2.4))
@@ -808,8 +810,8 @@ write('harbour', {
         ("in the tavern", (-8.3, F0 + 1.6, -6.5), (-13.6, F0 + 1.0, -3.3), 62),
         ("from the balcony", (-5.95, F1 + 1.62, -3.2), (14, 3.0, -21), 58),
         ("on the jetty", (1.2, QUAY + 1.45, -25.3), (14, 3.4, -29.6), 60),
-        ("over the roofs", (-17.8, KNOLL + 1.66, -33.2), (18, 5.0, -21), 58),
-        ("up the lighthouse", (37.9, WALK + 5.6, -35.9), (36.0, WALK + 1.0, -36.9), 75),
+        ("over the roofs", (-17.45, KNOLL + 1.8, -32.6), (18, 5.0, -19), 58),
+        ("up the lighthouse", (35.6, WALK + 1.66, -36.75), (37.5, WALK + 6.5, -36.1), 80),
         ("from the gallery", (34.7, WALK + 15.84 + 1.66, -34.6), (-8, 3, -9), 52))],
     "materials": MATERIALS,
     "objects": objects,
