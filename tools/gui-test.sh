@@ -44,6 +44,14 @@
 #   WINDOW=WxH        the window's size (1700x1000; give MONITOR room for it)
 #   ALERT=1 | 0       a still view's passes always, or never, give way to a
 #                     view that starts to move (else: while there is input)
+#   WAIT=frame:passes=N;frame:flames  at those frames the count stands until
+#                     the renderer has shown N passes since the wait before
+#                     (or the start), or no flame is a draft any more: what a
+#                     check looks at has come, however slow the machine. The
+#                     log says "waited", or "stalled" where it did not come
+#                     with the time there, or "too slow" (src/ui/script.rs)
+#   PATIENCE=s        how long a run's waits may take in all (75; TIMEOUT is
+#                     to be longer)
 # A frame is a 60 Hz display's (the viewer keeps to that pace under test).
 # RAY_PACE=from-to (src/ui/pace.rs) times the frames from..to: how evenly the
 # window's frames and the renderer's images came, how long a view waited to

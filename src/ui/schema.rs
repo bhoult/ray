@@ -395,18 +395,96 @@ mod tests {
         }
     }
 
-    /// What went wrong with `case`, run on a thread of its own: it
-    /// panicked (and with what), or did not end within `secs`.
-    fn went_wrong(case: impl FnOnce() + Send + std::panic::UnwindSafe + 'static, secs: f32) -> Option<String> {
+    /// How a case went: what went wrong with it, or that this machine was too
+    /// slow to tell.
+    #[derive(Debug, PartialEq)]
+    enum Went {
+        Well,
+        Wrong(String),
+        Unjudged(String),
+    }
+
+    /// A case has the processor time of this many cores for its seconds: a
+    /// flame of 400 million points, the most a scene can ask for, takes some
+    /// 55 s of it (measured on two busy cores, 28 s by the clock; on all of
+    /// them it is there in a few).
+    const CORES: f64 = 6.0;
+
+    /// The longest a case is waited for, seconds: one that has not had its
+    /// processor time by then cannot be judged.
+    const MOST: f64 = 300.0;
+
+    /// Runs `case` on a thread of its own: whether it panicked (and with
+    /// what), or did not end within `secs`. Seconds in which it ran, not the
+    /// clock's: on a busy machine, or one of few cores, a case that takes two
+    /// seconds elsewhere takes many times that and is no worse for it. It has
+    /// had them when the clock says so and
+    ///   its own thread has been at work that long (a loop that does not end),
+    ///   or the whole test has had CORES times that (work on other threads:
+    ///   the other tests' is in it, which only makes this the stricter),
+    ///   or nothing in it has run for that long (it waits for ever).
+    fn went(case: impl FnOnce() + Send + std::panic::UnwindSafe + 'static, secs: f64) -> Went {
+        use super::super::script::threads_ran;
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
+        static CASES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let name = format!("case {}", CASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let r = std::panic::catch_unwind(case);
-            let _ = tx.send(r.map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|m| m.to_string())).unwrap_or_default()));
-        });
-        match rx.recv_timeout(std::time::Duration::from_secs_f32(secs)) {
-            Ok(Ok(())) => None,
-            Ok(Err(why)) => Some(format!("panicked: {why}")),
-            Err(_) => Some(format!("did not end in {secs} s")),
+        let began = Instant::now();
+        std::thread::Builder::new()
+            .name(name.clone())
+            .spawn(move || {
+                let r = std::panic::catch_unwind(case);
+                let _ = tx.send(r.map_err(|e| e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|m| m.to_string())).unwrap_or_default()));
+            })
+            .unwrap();
+        // (what the test had run as the case was first looked at: the cases
+        // that end in time, nearly all, cost no look at the threads)
+        let (mut had, mut quiet, mut looked) = (None, 0.0, (Instant::now(), 0));
+        loop {
+            match rx.recv_timeout(Duration::from_secs_f64(secs.min(0.25))) {
+                Ok(Ok(())) => return Went::Well,
+                Ok(Err(why)) => return Went::Wrong(format!("panicked: {why}")),
+                Err(RecvTimeoutError::Disconnected) => return Went::Wrong("its thread was lost".into()),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let (now, taken) = (Instant::now(), began.elapsed().as_secs_f64());
+            let (ran, ready) = threads_ran(|_| true);
+            let had = *had.get_or_insert(ran);
+            // (looking takes a little time itself)
+            let step = (now - looked.0).as_secs_f64();
+            quiet = if ((ran + ready).saturating_sub(looked.1) as f64) < step * 0.05e9 { quiet + step } else { 0.0 };
+            looked = (now, ran + ready);
+            if taken < secs {
+                continue;
+            }
+            let (own, all) = (threads_ran(|n| n == name).0 as f64 * 1e-9, ran.saturating_sub(had) as f64 * 1e-9);
+            if own >= secs || all >= secs * CORES || quiet >= secs {
+                return Went::Wrong(format!("did not end in {secs} s ({taken:.0} s by the clock, {own:.0} s of its own thread's and {all:.0} s of all the test's at work)"));
+            }
+            if taken > MOST {
+                return Went::Unjudged(format!("had only {all:.0} s of the processor's time in {taken:.0} s"));
+            }
+        }
+    }
+
+    /// The cases tried, those that went wrong, and those this machine was too
+    /// slow to judge.
+    #[derive(Default)]
+    struct Tried {
+        cases: usize,
+        bad: Vec<String>,
+        unjudged: Vec<String>,
+    }
+
+    impl Tried {
+        fn add(&mut self, label: String, went: Went) {
+            self.cases += 1;
+            match went {
+                Went::Well => {}
+                Went::Wrong(why) => self.bad.push(format!("{label}: {why}")),
+                Went::Unjudged(why) => self.unjudged.push(format!("{label}: {why}")),
+            }
         }
     }
 
@@ -418,19 +496,17 @@ mod tests {
     /// scenes say outside their objects (camera, environment, render
     /// settings, materials: each value once, a material's field once for
     /// all materials), over a few spheres that wear the materials, drawn
-    /// with the scene's own settings from its own camera. How many cases,
-    /// and those that went wrong.
-    fn sweep(values: &[Value]) -> (usize, Vec<String>) {
+    /// with the scene's own settings from its own camera.
+    fn sweep(values: &[Value]) -> Tried {
         use crate::render::{Renderer, View, Waves};
         use crate::settings::{Device, Mode, Settings};
         let verbose = std::env::var_os("RAY_FUZZ_VERBOSE").is_some();
-        let (mut cases, mut bad) = (0, Vec::new());
+        let mut tried = Tried::default();
         let mut run = |label: String, doc: Value, own: bool| {
             if verbose {
                 eprintln!("case {label}");
             }
-            cases += 1;
-            let wrong = went_wrong(
+            let how = went(
                 move || {
                     let Ok(scene) = crate::scene::Scene::from_value(&doc, &mut crate::scene::TerrainCache::default()) else { return };
                     // (what the GPU would be handed: its programs written
@@ -453,9 +529,7 @@ mod tests {
                 },
                 20.0,
             );
-            if let Some(why) = wrong {
-                bad.push(format!("{label}: {why}"));
-            }
+            tried.add(label, how);
         };
         for s in shapes() {
             let node: Value = serde_json::from_str(s.new).unwrap();
@@ -513,17 +587,17 @@ mod tests {
                 }
             }
         }
-        (cases, bad)
+        tried
     }
 
     /// As `sweep`, for things in motion: every shape type that can move,
     /// each of its fields set to each of `values`, dropped from a metre and
     /// a half onto a plane and stepped `frames` frames of the physics, the
     /// scene compiled anew from where it is after every frame, as the
-    /// viewer does. How many cases, and those that went wrong.
-    fn falls(values: &[Value], frames: usize) -> (usize, Vec<String>) {
+    /// viewer does.
+    fn falls(values: &[Value], frames: usize) -> Tried {
         use super::super::physics::{World, body_of};
-        let (mut cases, mut bad) = (0, Vec::new());
+        let mut tried = Tried::default();
         for s in shapes() {
             let node: Value = serde_json::from_str(s.new).unwrap();
             let mut keys: Vec<String> = s.fields.iter().map(|f| f.0.to_string()).collect();
@@ -544,7 +618,7 @@ mod tests {
                     if std::env::var_os("RAY_FUZZ_VERBOSE").is_some() {
                         eprintln!("case {label}");
                     }
-                    let wrong = went_wrong(
+                    let how = went(
                         move || {
                             let mut cache = crate::scene::TerrainCache::default();
                             let Ok(mut scene) = crate::scene::Scene::from_value(&doc, &mut cache) else { return };
@@ -574,14 +648,11 @@ mod tests {
                         },
                         20.0,
                     );
-                    cases += 1;
-                    if let Some(why) = wrong {
-                        bad.push(format!("{label}: {why}"));
-                    }
+                    tried.add(label, how);
                 }
             }
         }
-        (cases, bad)
+        tried
     }
 
     /// No value a scene can hold ends the viewer: every field of every
@@ -594,13 +665,18 @@ mod tests {
     /// case that panics and one that does not end are told as such.)
     #[test]
     fn fields_at_extremes() {
-        assert!(went_wrong(|| panic!("this one does"), 5.0).is_some_and(|w| w.contains("this one does")));
-        assert!(went_wrong(|| std::thread::sleep(std::time::Duration::from_millis(300)), 0.05).is_some_and(|w| w.contains("did not end")));
-        assert_eq!(went_wrong(|| {}, 5.0), None);
+        assert!(matches!(went(|| panic!("this one does"), 5.0), Went::Wrong(w) if w.contains("this one does")));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        assert!(matches!(went(move || while std::time::Instant::now() < end {}, 0.05), Went::Wrong(w) if w.contains("did not end")));
+        assert_eq!(went(|| {}, 5.0), Went::Well);
         let values: Vec<Value> = serde_json::from_str("[0, -1e9, 1e39, null, []]").unwrap();
-        let (cases, bad) = sweep(&values);
+        let Tried { cases, bad, unjudged } = sweep(&values);
         assert!(cases > 4000, "{cases} cases");
         assert!(bad.is_empty(), "{} of {cases} went wrong:\n{}", bad.len(), bad.join("\n"));
+        // (tools/test-all.sh looks for these words, and has cargo show them)
+        for u in &unjudged {
+            println!("not judged: machine too slow: {u}");
+        }
     }
 
     /// (helper, not a check) As `fields_at_extremes` with four times the
@@ -613,15 +689,11 @@ mod tests {
     #[ignore]
     fn fields_out_of_range() {
         let values: Vec<Value> = serde_json::from_str(r#"[0, -1, 1, 0.5, 1e-9, -1e-9, 1e9, -1e9, 1e20, 1e30, 1e39, 7, 1000, null, "", "x", true, [], [0, 0, 0], [1e9, -1e9, 0], [1, 1], {}]"#).unwrap();
-        let (cases, bad) = sweep(&values);
-        eprintln!("{cases} cases, {} went wrong", bad.len());
-        for b in &bad {
-            eprintln!("{b}");
-        }
-        let (cases, bad) = falls(&values, 30);
-        eprintln!("{cases} cases of things falling, {} went wrong", bad.len());
-        for b in &bad {
-            eprintln!("{b}");
+        for (what, Tried { cases, bad, unjudged }) in [("", sweep(&values)), (" of things falling", falls(&values, 30))] {
+            eprintln!("{cases} cases{what}, {} went wrong, {} not judged", bad.len(), unjudged.len());
+            for b in bad.iter().chain(&unjudged) {
+                eprintln!("{b}");
+            }
         }
     }
 

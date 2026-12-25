@@ -16,12 +16,21 @@
 # flame in full. And water, whose ducks take the scene round three sets of
 # shape structures: the GPU's kernels are built once for each, not at every
 # change.
-# Exit 1 when an answer is wrong.
+# A line a check: ok, FAIL, or slow (not judged: the machine too slow for what
+# it needs to come in the time it has; counted by itself, and no pass), its
+# request's number, its name, and after a bar what was measured.
+# Exit 1 when an answer is wrong, 2 when none is but one could not be judged.
 #   tools/mcp-check.sh
+# RAY_BIN=path drives another build; RAY_CHECK_LOGS=dir keeps the viewers'
+# logs, the requests and the answers there.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+finish() {
+  [ -z "${RAY_CHECK_LOGS:-}" ] || { mkdir -p "$RAY_CHECK_LOGS" && cp "$tmp"/*.log "$tmp"/*.jsonl "$RAY_CHECK_LOGS/" 2> /dev/null; } || true
+  rm -rf "$tmp"
+}
+trap finish EXIT
 mkdir -p "$tmp/ray"
 printf '{ "videos": "%s/videos", "screenshots": "%s/shots", "quick_save": "%s/quicksave.json" }\n' "$tmp" "$tmp" "$tmp" > "$tmp/ray/config.json"
 cp saves/playground.json "$tmp/first.json"
@@ -68,7 +77,7 @@ reqs = [
     ("set_preferences", {"set": {"video_steady": True, "video_size": [320, 180], "video_steady_samples": 2, "screenshot_samples": 4, "screenshot_size": [640, 360]}}),
     ("run_command", {"name": "record_video"}),
     ("glide_camera", {"turn_degrees": 30, "seconds": 1.0}),
-    ("screenshot", {"width": 64, "samples": 100000, "timeout": 4}),
+    ("until", {"recorded": 3, "within": 4}),
     ("run_command", {"name": "record_video"}),
     ("screenshot", {"width": 64, "samples": 100000, "timeout": 2}),
     ("set_preferences", {"set": {"no_such_preference": 1}}),
@@ -210,7 +219,7 @@ reqs = [
     ("set_preferences", {"set": {"draft_flames": True}}),
     ("open_scene", {"path": f"{t}/flames.json"}),
     ("viewer_status", {}),
-    ("wait", {"seconds": 3}),
+    ("until", {"flames": "in full", "within": 66}),
     ("open_scene", {"path": f"{t}/water.json"}),
     ("open_scene", {"path": f"{t}/flames.json"}),
     ("screenshot", {"width": 160, "samples": 4, "timeout": 12}),
@@ -261,34 +270,130 @@ for i, (name, args) in enumerate(reqs[1:], 1):
     elif name == "--viewer":
         out = open(f"{t}/requests-flame.jsonl", "w")
         start()
+    elif name == "until":
+        print(json.dumps({"id": i, "until": args}), file=out)
     elif name == "tools/list":
         print(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/list", "params": {}}), file=out)
     else:
         print(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": name, "arguments": args}}), file=out)
 PY
+# A session's requests handed to `ray mcp`, each once the one before it is
+# answered. One is not the server's but this program's: "until" asks for the
+# viewer's status again and again until
+#   "recorded": n     a steady recording has gone on for "within" seconds and
+#                     has n frames; without them, for so many seconds in which
+#                     the viewer had the cores it asked for (where it had half
+#                     of them, twice as many by the clock)
+#   "flames": ...     no flame shows as a draft, "within" so many seconds of
+#                     the processor's time spent on drawing them
+# and answers with that status, and with how it went: come; late (there was
+# the time, and it did not come: a fault); or slow (MOST seconds by the clock
+# were not enough for the machine to give it that time: not to be judged).
+# (The recording was held open by a screenshot asked for with more samples
+# than there would be and a timeout of four seconds; but one is answered at
+# once while a steady recording goes on, so it lasted twenty to sixty
+# milliseconds, and whether three frames were in it was a race. The flames
+# were given three seconds by the clock, which two busy cores need ten for.)
+cat > "$tmp/drive.py" <<'PY'
+import glob, json, os, subprocess, sys, time
+MOST = 100
+ray, viewer, requests, answers = sys.argv[1:]
+server = subprocess.Popen([ray, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+def ask(d):
+    server.stdin.write(json.dumps(d) + "\n")
+    server.stdin.flush()
+    while "id" in d:
+        line = server.stdout.readline()
+        if not line:
+            sys.exit("ray mcp ended")
+        if json.loads(line).get("id") == d["id"]:
+            return json.loads(line)
+
+def threads(of=""):
+    """The seconds the viewer's threads of that name had a core, and stood
+    ready for one while others had it."""
+    ran = ready = 0
+    for t in glob.glob(f"/proc/{viewer}/task/*"):
+        try:
+            if open(f"{t}/comm").read().startswith(of):
+                a, b = open(f"{t}/schedstat").read().split()[:2]
+                ran, ready = ran + int(a) * 1e-9, ready + int(b) * 1e-9
+        except (OSError, ValueError):
+            pass
+    return ran, ready
+
+def until(i, what):
+    flames = "flames" in what
+    name = "flame-aside" if flames else ""
+    began = last = worked = time.time()
+    (ran0, ready), had = threads(name), 0.0
+    ran = ran0
+    while True:
+        answer = ask({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "viewer_status", "arguments": {}}})
+        try:
+            status = json.loads(answer["result"]["content"][0]["text"])
+        except (KeyError, IndexError, ValueError):
+            status = {}
+        steady = (status.get("recording") or {}).get("steady") or {}
+        come = status.get("flame_drafts") == 0 if flames else steady.get("frames", 0) >= what["recorded"]
+        now, (a, b) = time.time(), threads(name)
+        if a > ran or b > ready:
+            worked = now
+        # (its own threads wait for one another too: what it could have had
+        # is the cores there are for it, at most)
+        asked = min(a - ran + b - ready, len(os.sched_getaffinity(0)) * (now - last))
+        had += (now - last) * (min((a - ran) / asked, 1.0) if asked > 0 else 1.0)
+        last, ran, ready = now, a, b
+        spent = ran - ran0 if flames else had
+        # (a recording goes on for those seconds by the clock whatever has
+        # come: the more frames, the more there is to check)
+        if come and (flames or now - began >= what["within"]):
+            how = "come"
+        elif spent > what["within"] or now - worked > 5:
+            how = "late"
+        elif now - began > MOST:
+            how = "come" if come else "slow"
+        else:
+            time.sleep(0.25)
+            continue
+        answer["until"] = {"how": how, "said": f"{how} after {now - began:.1f} s, {spent:.1f} s of {'the flames threads at work' if flames else 'them with the cores it asked for'}"}
+        return answer
+
+with open(answers, "a") as out:
+    for line in open(requests):
+        d = json.loads(line)
+        a = until(d["id"], d["until"]) if "until" in d else ask(d)
+        if a:
+            print(json.dumps(a), file=out, flush=True)
+server.stdin.close()
+server.wait()
+PY
+export RAY=${RAY_BIN:-./target/release/ray}
 display=ray-mcp-$$
 dbus-run-session -- bash -c '
   gnome-shell --headless --wayland --no-x11 --wayland-display "$1" --virtual-monitor 1600x900 >/dev/null 2>&1 &
   shell=$!
   for _ in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/$1" ] && break; sleep 0.1; done
-  WAYLAND_DISPLAY="$1" "${RAY_BIN:-./target/release/ray}" "$2/first.json" > "$2/viewer.log" 2>&1 &
+  WAYLAND_DISPLAY="$1" "$RAY" "$2/first.json" > "$2/viewer.log" 2>&1 &
   app=$!
   for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
-  timeout 300 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests.jsonl" > "$2/answers.jsonl" 2> "$2/mcp.err" || true
+  drive() { timeout 300 python3 "$2/drive.py" "$RAY" $app "$2/$3" "$2/answers.jsonl" 2>> "$2/mcp.err" || true; }
+  drive "$1" "$2" requests.jsonl
   # (the second recording whole: two videos, no log left)
   for _ in $(seq 120); do [ "$(ls "$2"/videos/*.mp4 2>/dev/null | wc -l)" -ge 2 ] && ! ls "$2"/videos/*.log >/dev/null 2>&1 && break; sleep 0.5; done
-  timeout 60 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests2.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  drive "$1" "$2" requests2.jsonl
   # (the screenshots just taken, oldest first, opened by the third)
   s1=$(ls -tr "$2"/shots/*.png 2>/dev/null | sed -n 1p); s2=$(ls -tr "$2"/shots/*.png 2>/dev/null | sed -n 2p)
   sed -e "s#@SHOT1@#$s1#" -e "s#@SHOT2@#$s2#" "$2/requests3.jsonl" > "$2/requests3b.jsonl"
-  timeout 60 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests3b.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  drive "$1" "$2" requests3b.jsonl
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   # the second viewer: the pointer at work on something all the time
   rm -f "$RAY_SOCKET"
-  RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" "${RAY_BIN:-./target/release/ray}" "$2/flame.json" > "$2/viewer2.log" 2>&1 &
+  RAY_TEST_DRAFT=1 WAYLAND_DISPLAY="$1" "$RAY" "$2/flame.json" > "$2/viewer2.log" 2>&1 &
   app=$!
   for _ in $(seq 120); do [ -S "$RAY_SOCKET" ] && break; sleep 0.5; done
-  timeout 170 "${RAY_BIN:-./target/release/ray}" mcp < "$2/requests-flame.jsonl" >> "$2/answers.jsonl" 2>> "$2/mcp.err" || true
+  drive "$1" "$2" requests-flame.jsonl
   kill $app 2>/dev/null; wait $app 2>/dev/null || true
   kill $shell 2>/dev/null; wait $shell 2>/dev/null || true
 ' _ "$display" "$tmp" >/dev/null 2>&1 || true
@@ -299,11 +404,24 @@ ans = {}
 for line in open(f"{t}/answers.jsonl"):
     d = json.loads(line)
     ans[d.get("id")] = d
-fails = []
-def check(i, what, ok):
-    print(f"{'ok  ' if ok else 'FAIL'} {i:2} {what}")
-    if not ok:
+fails, slows, names = [], [], set()
+def check(i, name, ok, detail="", slow=False):
+    """A line a check: ok, FAIL, or slow (not judged: the machine was too slow
+    for what it needs to have come), its request's number, its name, the same
+    from run to run, and what was measured."""
+    if name in names:
+        sys.exit(f"mcp-check: two checks are called '{name}'")
+    names.add(name)
+    if slow and not ok:
+        detail = "not judged: machine too slow" + (f": {detail}" if detail else "")
+        slows.append(i)
+    elif not ok:
         fails.append(i)
+    print(f"{'ok  ' if ok else 'slow' if slow else 'FAIL'} {i:2} {name}{' | ' if detail else ''}{detail}".replace("\n", " "))
+def how(i):
+    """How an "until" went (drive.py): in a word, and said whole."""
+    u = ans.get(i, {}).get("until") or {}
+    return u.get("how"), u.get("said")
 def text(i):
     r = ans.get(i, {}).get("result", {})
     c = r.get("content", [{}])
@@ -316,12 +434,12 @@ def data(i):
     except Exception:
         return None
 check(0, "initialize", "protocolVersion" in ans.get(0, {}).get("result", {}))
-names = [x["name"] for x in ans.get(1, {}).get("result", {}).get("tools", [])]
-check(1, "tools/list has every tool", all(n in names for n in ["run_command", "quick_save", "add_objects", "screenshot", "save_scene", "render_video"]))
+tools = [x["name"] for x in ans.get(1, {}).get("result", {}).get("tools", [])]
+check(1, "tools/list has every tool", all(n in tools for n in ["run_command", "quick_save", "add_objects", "screenshot", "save_scene", "render_video"]))
 check(2, "a viewer is running", (data(2) or {}).get("running") is True)
 check(3, "open_scene opens the copy", (data(3) or {}).get("file", "").endswith("second.json"))
 n0 = len(data(4) or [])
-check(4, f"list_objects ({n0})", n0 > 3)
+check(4, "list_objects", n0 > 3, f"{n0} of them")
 check(5, "add_object", not err(5) and (data(5) or {}).get("index") == n0)
 check(6, "the object is there", len(data(6) or []) == n0 + 1 and "check ball" in text(6))
 check(7, "update_object", not err(7))
@@ -345,7 +463,7 @@ check(23, "hold_keys", not err(23))
 f0 = ((data(22) or {}).get("game") or {}).get("feet") or [0, 0, 0]
 f1 = ((data(25) or {}).get("game") or {}).get("feet") or [0, 0, 0]
 moved = sum((a - b) ** 2 for a, b in zip(f0, f1)) ** 0.5
-check(25, f"holding w walks ({moved:.2f} m)", moved > 0.5)
+check(25, "holding w walks", moved > 0.5, f"{moved:.2f} m")
 check(26, "set_preferences", not err(26) and (data(26) or {}).get("video_steady") is True)
 steady = ((data(27) or {}).get("recording") or {}).get("steady")
 check(27, "a steady recording starts, at most 90% busy", steady is not None and abs((steady.get("max_load") or 0) - 0.9) < 1e-3)
@@ -360,8 +478,8 @@ def probe(path):
 w, h, frames = probe(((data(27) or {}).get("recording") or {}).get("file"))
 c0, c1 = (data(27) or {}).get("clock", 0), (data(30) or {}).get("clock", 0)
 moved = round((c1 - c0) * 30)
-check(30, f"the steady video has a frame for each 1/30 s the scene moved ({frames} frames, {moved} steps)", frames >= 3 and abs(frames - moved) <= 1)
-check(30, f"at the preferences' size, whatever the window's ({w} x {h})", (w, h) == (320, 180))
+check(30, "the steady video has a frame for each 1/30 s the scene moved", frames >= 3 and abs(frames - moved) <= 1, f"{frames} frames, {moved} steps; {how(29)[1]}", how(29)[0] == "slow")
+check(30, "the steady video is of the preferences' size, whatever the window's", (w, h) == (320, 180), f"{w} x {h}")
 check(32, "an unknown preference is refused", err(32) and "no_such_preference" in text(32))
 check(34, "a queued glide starts as the one before ends", ((data(34) or {}).get("starts_in") or 0) > 5)
 film = data(35) or {}
@@ -370,11 +488,11 @@ check(36, "a second recording is refused while one runs", err(36) and "already r
 st = data(38) or {}
 check(38, "render_video ends by itself, its file whole", st.get("recording") is None and st.get("last_video") == film.get("file") and st.get("recording_error") is None)
 w, h, frames = probe(film.get("file"))
-check(38, f"its video: 256 x 144, 15 frames ({w} x {h}, {frames})", (w, h, frames) == (256, 144, 15))
+check(38, "render_video's video: 256 x 144, 15 frames", (w, h, frames) == (256, 144, 15), f"{w} x {h}, {frames}")
 check(39, "stopping when not recording says so", err(39) and "not recording" in text(39))
 p1, p2 = (data(41) or {}).get("point"), (data(42) or {}).get("point")
 off = sum((a - b) ** 2 for a, b in zip(p1, p2)) ** 0.5 if p1 and p2 else 1.0
-check(41, f"raycast from 900 m onto a fractal lands where one from 2 m does ({off * 1000:.3f} mm apart)", not err(40) and "check bulb" in text(41) and "check bulb" in text(42) and off < 2e-4)
+check(41, "raycast from 900 m onto a fractal lands where one from 2 m does", not err(40) and "check bulb" in text(41) and "check bulb" in text(42) and off < 2e-4, f"{off * 1000:.3f} mm apart")
 import glob, struct, zlib
 def still(path):
     """A screenshot's iTXt chunks (keyword: text) and whether they all come
@@ -408,7 +526,7 @@ s1, ahead = still(shots[0]) if shots else ({}, False)
 scene1 = json.loads(s1.get("ray-scene", "{}"))
 p1 = (scene1.get("camera") or {}).get("position")
 f45 = (data(45) or {}).get("file") or ""
-check(45, f"run_command screenshot renders whole and answers with the file ({os.path.basename(f45)}, {size_of(f45)})", bool(shots) and os.path.exists(f45) and os.path.samefile(f45, shots[0]) and size_of(f45) == (640, 360))
+check(45, "run_command screenshot renders whole and answers with the file", bool(shots) and os.path.exists(f45) and os.path.samefile(f45, shots[0]) and size_of(f45) == (640, 360), f"{os.path.basename(f45)}, {size_of(f45)}")
 check(45, "a screenshot carries the scene, the camera exactly, ahead of the pixels", ahead and near(p1, c46.get("position")) and near(p1, [0.123456789012, 1.5, 3.25]))
 st = data(51) or {}
 c52 = (data(52) or {}).get("camera") or {}
@@ -416,42 +534,42 @@ check(51, "open_scene with a screenshot: its scene file, edited since (the check
 s2, _ = still(shots[1]) if len(shots) > 1 else ({}, False)
 g = (json.loads(s2.get("ray-still", "{}")) or {}).get("game") or {}
 g53 = (data(53) or {}).get("game") or {}
-check(53, f"a game-mode screenshot opens with the walker as it stood ({g.get('height')} m tall)", g.get("height") and g53.get("height_m") == g.get("height") and near(g53.get("feet"), g.get("feet")))
+check(53, "a game-mode screenshot opens with the walker as it stood", g.get("height") and g53.get("height_m") == g.get("height") and near(g53.get("feet"), g.get("feet")), f"{g.get('height')} m tall")
 g55, s56 = (data(55) or {}).get("game") or {}, data(56) or {}
 g56 = s56.get("game") or {}
 moved = math.dist(g56.get("feet") or [0, 0, 0], g55.get("feet") or [0, 0, 0]) if g55 and g56 else 0
-check(55, f"into game mode inside the check bulb: stuck, {g55.get('height_m')} m tall", g55.get("height_m") == 1e-8 and math.dist(g55.get("feet") or [9, 9, 9], [0, 40, 0]) < 1e-6)
-check(56, f"get_out: the walker out of the bulb, {moved:.3f} m, as tall ({s56.get('said')})", 0.1 < moved < 2 and g56.get("height_m") == 1e-8 and s56.get("said", "").startswith("got out: the walker moved"))
+check(55, "into game mode inside the check bulb: stuck", g55.get("height_m") == 1e-8 and math.dist(g55.get("feet") or [9, 9, 9], [0, 40, 0]) < 1e-6, f"{g55.get('height_m')} m tall")
+check(56, "get_out: the walker out of the bulb, as tall", 0.1 < moved < 2 and g56.get("height_m") == 1e-8 and s56.get("said", "").startswith("got out: the walker moved"), f"{moved:.3f} m, {s56.get('said')}")
 check(57, "get_out again: room already", "room around it already" in (data(57) or {}).get("said", ""))
 r60, s61 = data(60) or {}, data(61) or {}
 p62 = ((data(62) or {}).get("camera") or {}).get("position") or [0, 40, 0]
 check(60, "the camera inside the bulb (a ray from it hits at once)", (data(58) or {}).get("game") is None and r60.get("hit") and r60.get("distance", 1) < 1e-3)
-check(61, f"get_out: the camera out of the bulb, {math.dist(p62, [0, 40, 0]):.3f} m ({s61.get('said')})", s61.get("said", "").startswith("got out: the camera moved") and 0.3 < math.dist(p62, [0, 40, 0]) < 3)
-check(63, "get_out again: room already", "room around it already" in (data(63) or {}).get("said", ""))
+check(61, "get_out: the camera out of the bulb", s61.get("said", "").startswith("got out: the camera moved") and 0.3 < math.dist(p62, [0, 40, 0]) < 3, f"{math.dist(p62, [0, 40, 0]):.3f} m, {s61.get('said')}")
+check(63, "get_out again, of the camera: room already", "room around it already" in (data(63) or {}).get("said", ""))
 import re
 s68 = data(68) or {}
 whole, moving = s68.get("render_size") or [0, 0], s68.get("moving_size") or [0, 0]
 check(65, "set_render_settings takes a frame rate for the moving view", not err(65) and (data(65) or {}).get("motion_fps") == 240)
-check(68, f"things fall ({s68.get('falling_objects')}), and the moving view is drawn at fewer pixels ({moving[0]} x {moving[1]} of {whole[0]} x {whole[1]})", (s68.get("falling_objects") or 0) > 0 and 0 < moving[0] * moving[1] < whole[0] * whole[1] * 0.8)
+check(68, "things fall, and the moving view is drawn at fewer pixels", (s68.get("falling_objects") or 0) > 0 and 0 < moving[0] * moving[1] < whole[0] * whole[1] * 0.8, f"{s68.get('falling_objects')} of them; {moving[0]} x {moving[1]} of {whole[0]} x {whole[1]}")
 check(67, "a moment while things fall", not err(67) and (data(67) or {}).get("timed_out") is False)
 # (the views sent to the renderer between the scene's opening and now: one a
 # frame while things fall. After the screenshots taken earlier while the view
 # moved, the next was once due seconds later, and the view stood still)
 drawn = (s68.get("jobs") or 0) - ((data(64) or {}).get("jobs") or 0)
-check(66, f"while things fall the view is drawn anew, frame after frame ({drawn} views in 0.6 s)", not err(66) and drawn >= 15)
+check(66, "while things fall the view is drawn anew, frame after frame", not err(66) and drawn >= 15, f"{drawn} views in 0.6 s")
 for i in (69,):
     m = re.search(r"drawn at (\d+)x(\d+)", text(i))
     drawn = [int(m.group(1)), int(m.group(2))] if m else None
-    check(i, f"a screenshot while things fall is of the view whole ({text(i)})", not err(i) and drawn == whole and whole[0] > 0)
+    check(i, "a screenshot while things fall is of the view whole", not err(i) and drawn == whole and whole[0] > 0, f"{text(i)}")
 check(70, "set_render_settings takes \"display\" back", not err(70) and (data(70) or {}).get("motion_fps") == "display")
 check(71, "run_command pause holds the scene still", not err(71) and (data(71) or {}).get("paused") is True)
-check(72, "and again lets it go on", not err(72) and (data(72) or {}).get("paused") is False)
+check(72, "run_command pause again lets it go on", not err(72) and (data(72) or {}).get("paused") is False)
 c73, c75 = data(73) or {}, data(75) or {}
-check(73, f"set_camera save_view keeps the camera as a view of the scene's ({c73.get('views')})", not err(73) and c73.get("saved_view") == 1 and c73.get("views") == ["check view"])
+check(73, "set_camera save_view keeps the camera as a view of the scene's", not err(73) and c73.get("saved_view") == 1 and c73.get("views") == ["check view"], f"{c73.get('views')}")
 check(75, "set_camera view goes back to it", not err(75) and near(c75.get("position"), [1.25, 2.5, 6.125]) and abs(c75.get("yaw_degrees", 0) - 20) < 1e-3 and abs(c75.get("pitch_degrees", 0) + 15) < 1e-3)
 check(76, "a view that is not there is said so, with the ones that are", err(76) and "check view" in text(76))
 g79, c81 = data(79) or {}, data(81) or {}
-check(79, f"glide_camera orbit_degrees says where it ends ({g79.get('position')})", not err(79) and near(g79.get("position"), [0, 2, -6], 1e-3) and near(g79.get("around"), [0, 2, 0]))
+check(79, "glide_camera orbit_degrees says where it ends", not err(79) and near(g79.get("position"), [0, 2, -6], 1e-3) and near(g79.get("around"), [0, 2, 0]), f"{g79.get('position')}")
 # (wherever it has got to by now: on the circle about the point, at its
 # height, looking at the point)
 import math
@@ -459,21 +577,21 @@ p81 = c81.get("position") or [0, 0, 0]
 off = math.hypot(p81[0], p81[2])
 to_point = math.degrees(math.atan2(p81[0], p81[2]))
 turned = (c81.get("yaw_degrees", 999) - to_point + 180) % 360 - 180
-check(81, f"and the camera goes round the point, as far from it and looking at it ({off:.3f} m off, {turned:+.2f} degrees from looking at it)", not err(81) and abs(off - 6) < 0.01 and abs(p81[1] - 2) < 1e-6 and abs(turned) < 0.1 and abs(c81.get("pitch_degrees", 9)) < 0.1)
+check(81, "the camera goes round the point, as far from it and looking at it", not err(81) and abs(off - 6) < 0.01 and abs(p81[1] - 2) < 1e-6 and abs(turned) < 0.1 and abs(c81.get("pitch_degrees", 9)) < 0.1, f"{off:.3f} m off, {turned:+.2f} degrees from looking at it")
 check(82, "the once-around command starts a glide", not err(82) and (data(82) or {}).get("gliding") is True)
 check(83, "an orbit about what is in the middle of the view", not err(83) and len((data(83) or {}).get("around") or []) == 3)
 g85 = data(85) or {}
-check(85, f"glide_camera through_views goes through the saved views to the last ({g85.get('through')} of them, to {g85.get('position')})", not err(85) and g85.get("through") == 2 and near(g85.get("position"), [3, 1.5, -2]) and abs(g85.get("yaw_degrees", 0) % 360 - 200) < 1e-3)
+check(85, "glide_camera through_views goes through the saved views to the last", not err(85) and g85.get("through") == 2 and near(g85.get("position"), [3, 1.5, -2]) and abs(g85.get("yaw_degrees", 0) % 360 - 200) < 1e-3, f"{g85.get('through')} of them, to {g85.get('position')}")
 check(86, "a view that is not there is said so", err(86) and "no view '9'" in text(86))
 r87 = ((data(87) or {}).get("recording") or {}).get("steady") or {}
-check(87, f"record once around starts a steady recording of the whole turn ({r87.get('of_frames')} frames at {r87.get('fps')} a second), the camera going round", not err(87) and r87.get("of_frames") == 8 * (r87.get("fps") or 0) and abs((r87.get("max_load") or 0) - 0.9) < 1e-3 and (data(87) or {}).get("gliding") is True)
-check(88, "and stops when told", not err(88) and "finishing" in (data(88) or {}))
+check(87, "record once around starts a steady recording of the whole turn, the camera going round", not err(87) and r87.get("of_frames") == 8 * (r87.get("fps") or 0) and abs((r87.get("max_load") or 0) - 0.9) < 1e-3 and (data(87) or {}).get("gliding") is True, f"{r87.get('of_frames')} frames at {r87.get('fps')} a second")
+check(88, "record once around stops when told", not err(88) and "finishing" in (data(88) or {}))
 w89, w92, c93, w95, w96 = data(89) or {}, data(92) or {}, data(93) or {}, data(95) or {}, data(96) or {}
-check(89, f"wait for a recording: answered once its file is whole ({w89.get('waited')} s)", not err(89) and w89.get("timed_out") is False and w89.get("recording") is None and bool(w89.get("last_video")))
-check(92, f"wait: answered when the glide is over ({w92.get('waited')} s)", not err(92) and w92.get("timed_out") is False and w92.get("gliding") is False and 0.2 < (w92.get("waited") or 0) < 3)
-check(93, f"and the camera is where the glide said it would end ({c93.get('position')})", not err(93) and near(c93.get("position"), [0, 2, -6], 1e-6) and abs(abs(c93.get("yaw_degrees", 0)) - 180) < 1e-3)
-check(95, f"a wait past its timeout says the glide is still going ({w95.get('waited')} s)", not err(95) and w95.get("timed_out") is True and w95.get("gliding") is True and 0.25 < (w95.get("waited") or 0) < 1.5)
-check(96, f"wait some seconds ({w96.get('waited')} s)", not err(96) and w96.get("timed_out") is False and 0.15 < (w96.get("waited") or 0) < 1.0)
+check(89, "wait for a recording: answered once its file is whole", not err(89) and w89.get("timed_out") is False and w89.get("recording") is None and bool(w89.get("last_video")), f"{w89.get('waited')} s")
+check(92, "wait: answered when the glide is over", not err(92) and w92.get("timed_out") is False and w92.get("gliding") is False and 0.2 < (w92.get("waited") or 0) < 3, f"{w92.get('waited')} s")
+check(93, "the camera is where the glide said it would end", not err(93) and near(c93.get("position"), [0, 2, -6], 1e-6) and abs(abs(c93.get("yaw_degrees", 0)) - 180) < 1e-3, f"{c93.get('position')}")
+check(95, "a wait past its timeout says the glide is still going", not err(95) and w95.get("timed_out") is True and w95.get("gliding") is True and 0.25 < (w95.get("waited") or 0) < 1.5, f"{w95.get('waited')} s")
+check(96, "wait some seconds", not err(96) and w96.get("timed_out") is False and 0.15 < (w96.get("waited") or 0) < 1.0, f"{w96.get('waited')} s")
 check(97, "a wait for something else is refused", err(97) and "glide" in text(97))
 drafts = lambda i: (data(i) or {}).get("flame_drafts")
 check(98, "a flame added over the MCP", not err(98))
@@ -500,48 +618,52 @@ check(121, "and with all 8 when motion_bounces is 0", not err(120) and (data(120
 w123, w124 = data(123) or {}, data(124) or {}
 b123, b124 = w123.get("shader_builds"), w124.get("shader_builds")
 check(122, "water opened", not err(122))
-check(123, f"its ducks coming, the GPU's kernels are begun for each set of shape structures ({b123} in the first 6 s, {w123.get('falling_objects')} things moving)", not err(123) and (b123 or 0) >= 4)
-check(124, f"and none again for a set the scene comes back to ({(b124 or 0) - (b123 or 0)} more in the next 4 s, {w124.get('falling_objects')} things moving)", not err(124) and b123 is not None and 0 <= (b124 or 0) - b123 <= 2 and (w124.get("falling_objects") or 0) > (w123.get("falling_objects") or 0))
+check(123, "water's ducks coming, the GPU's kernels are begun for each set of shape structures", not err(123) and (b123 or 0) >= 4, f"{b123} in the first 6 s, {w123.get('falling_objects')} things moving")
+check(124, "no kernel is begun again for a set the scene comes back to", not err(124) and b123 is not None and 0 <= (b124 or 0) - b123 <= 2 and (w124.get("falling_objects") or 0) > (w123.get("falling_objects") or 0), f"{(b124 or 0) - (b123 or 0)} more in the next 4 s, {w124.get('falling_objects')} things moving")
 s128 = data(128) or {}
 view = s128.get("render_size") or [0, 0]
 m127 = re.search(r"the view drawn at (\d+)x(\d+)\), (\d+) samples", text(127))
 check(125, "the showcase opened, its fountain running", not err(125) and (data(125) or {}).get("file", "").endswith("showcase.json"))
-check(127, f"a screenshot of a scene whose emitter never rests comes at once, of the view whole ({text(127)})", not err(127) and m127 is not None and [int(m127[1]), int(m127[2])] == view and view[0] > 0 and int(m127[3]) <= 2 and "timeout" not in text(127))
-check(128, f"which is otherwise a moving view ({s128.get('moving_size')} of {view}: fewer pixels where the frame rate takes them), the scene said to move by itself (floor_beats {s128.get('floor_beats')})", 0 < (s128.get("moving_size") or [0, 0])[0] * (s128.get("moving_size") or [0, 0])[1] <= view[0] * view[1] and s128.get("scene_moving") is True and isinstance(s128.get("floor_beats"), int) and (data(124) or {}).get("scene_moving") is True and (data(121) or {}).get("scene_moving") is False)
+check(127, "a screenshot of a scene whose emitter never rests comes at once, of the view whole", not err(127) and m127 is not None and [int(m127[1]), int(m127[2])] == view and view[0] > 0 and int(m127[3]) <= 2 and "timeout" not in text(127), f"{text(127)}")
+check(128, "which is otherwise a moving view, the scene said to move by itself", 0 < (s128.get("moving_size") or [0, 0])[0] * (s128.get("moving_size") or [0, 0])[1] <= view[0] * view[1] and s128.get("scene_moving") is True and isinstance(s128.get("floor_beats"), int) and (data(124) or {}).get("scene_moving") is True and (data(121) or {}).get("scene_moving") is False, f"{s128.get('moving_size')} of {view}: fewer pixels where the frame rate takes them; floor_beats {s128.get('floor_beats')}")
 check(130, "the flames scene opened, drafts allowed", not err(129) and not err(130) and (data(130) or {}).get("file", "").endswith("flames.json"))
-check(131, f"its flames quick drafts at first ({drafts(131)} of them)", (drafts(131) or 0) > 0)
-check(132, f"and in full by themselves soon after ({drafts(132)} drafts left)", not err(132) and drafts(132) == 0)
+check(131, "the flames scene's flames are quick drafts at first", (drafts(131) or 0) > 0, f"{drafts(131)} of them")
+check(132, "and in full by themselves soon after", not err(132) and drafts(132) == 0, f"{drafts(132)} drafts left; {how(132)[1]}", how(132)[0] == "slow")
 check(134, "opened again after another scene", not err(133) and not err(134))
-check(136, f"a screenshot asked for straight away is of the flames in full ({drafts(136)} drafts after it; {text(135)})", not err(135) and drafts(136) == 0)
+check(136, "a screenshot asked for straight away is of the flames in full", not err(135) and drafts(136) == 0, f"{drafts(136)} drafts after it; {text(135)}")
 s138 = data(138) or {}
 log2 = open(f"{t}/viewer2.log", errors="replace").read()
-check(138, f"an emitter of 120 solid copies a second: {s138.get('falling_objects')} in motion after 6 s, the window's physics {s138.get('physics_behind')} s behind", not err(137) and not err(138) and (s138.get("falling_objects") or 0) > 100 and (s138.get("physics_behind") or 0) > 0)
+check(138, "an emitter of 120 solid copies a second: hundreds in motion, and how far the physics is behind is said", not err(137) and not err(138) and (s138.get("falling_objects") or 0) > 100 and (s138.get("physics_behind") or 0) > 0, f"{s138.get('falling_objects')} in motion after 6 s, the window's physics {s138.get('physics_behind')} s behind")
 check(140, "a video of it rendered a frame at a time", not err(139) and not err(140) and (data(140) or {}).get("timed_out") is False)
 check(141, "took its physics whole (nothing let go in a frame rendered whole)", not err(141) and "let" not in "".join(l for l in log2.splitlines() if "the physics let" in l))
 sel = lambda i: (((data(i) or {}).get("selected") or "").split(" ")[0] or None, (data(i) or {}).get("selection_outline"))
-check(144, f"an object selected is outlined in the view {sel(144)}", not err(143) and sel(144) == ("flame", True))
-check(145, f"the outline switched off: the selection stays {sel(145)}", not err(145) and sel(145) == ("flame", False))
-check(146, f"and on again {sel(146)}", not err(146) and sel(146) == ("flame", True))
-check(147, f"game mode shows no outline {sel(147)}", not err(147) and sel(147) == ("flame", False) and (data(147) or {}).get("game") is not None)
-check(148, f"back from it, it shows again {sel(148)}", not err(148) and sel(148) == ("flame", True) and (data(148) or {}).get("game") is None)
-check(149, f"deselect: nothing selected {sel(149)}", not err(149) and sel(149)[0] is None)
+check(144, "an object selected is outlined in the view", not err(143) and sel(144) == ("flame", True), f"{sel(144)}")
+check(145, "the outline switched off: the selection stays", not err(145) and sel(145) == ("flame", False), f"{sel(145)}")
+check(146, "the outline switched on again", not err(146) and sel(146) == ("flame", True), f"{sel(146)}")
+check(147, "game mode shows no outline", not err(147) and sel(147) == ("flame", False) and (data(147) or {}).get("game") is not None, f"{sel(147)}")
+check(148, "back from game mode the outline shows again", not err(148) and sel(148) == ("flame", True) and (data(148) or {}).get("game") is None, f"{sel(148)}")
+check(149, "deselect: nothing selected", not err(149) and sel(149)[0] is None, f"{sel(149)}")
 check(150, "and with nothing selected it has nothing to do", err(150) and "selected" in text(150).lower())
 s153 = data(153) or {}
-check(153, f"an object shown alone ({s153.get('isolated')}): no edit, the scene's {s153.get('objects')} objects all there", not err(151) and not err(152) and not err(153) and (s153.get("isolated") or "").startswith("ball") and s153.get("unsaved_edits") is False and s153.get("objects") == 3)
-check(154, "and no undo step for it", err(154) and "undo" in text(154).lower())
+check(153, "an object shown alone: no edit, the objects all there", not err(151) and not err(152) and not err(153) and (s153.get("isolated") or "").startswith("ball") and s153.get("unsaved_edits") is False and s153.get("objects") == 3, f"{s153.get('isolated')}; {s153.get('objects')} objects")
+check(154, "no undo step for showing an object alone", err(154) and "undo" in text(154).lower())
 o157 = ((data(157) or {}).get("document") or {}).get("objects") or []
 y157 = (o157[1].get("position") or [0, 9, 0])[1] if len(o157) == 3 else 9
-check(157, f"the physics goes on with what is out of the picture: the crate fell to y = {y157}", not err(155) and not err(157) and len(o157) == 3 and y157 < 1.0 and not any(o.get("disabled") for o in o157))
+check(157, "the physics goes on with what is out of the picture", not err(155) and not err(157) and len(o157) == 3 and y157 < 1.0 and not any(o.get("disabled") for o in o157), f"the crate fell to y = {y157}")
 try:
     saved = json.load(open(f"{t}/iso-saved.json")).get("objects") or []
 except Exception:
     saved = []
-check(158, f"the file saved has the whole scene ({len(saved)} objects, none switched off)", not err(158) and len(saved) == 3 and not any(o.get("disabled") for o in saved))
+check(158, "with an object shown alone the file saved has the whole scene, none switched off", not err(158) and len(saved) == 3 and not any(o.get("disabled") for o in saved), f"{len(saved)} objects")
 check(159, "everything shows again", not err(159) and (data(159) or {}).get("isolated") is None)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
+if slows:
+    print(f"mcp-check: {len(slows)} not judged: machine too slow")
 if fails:
-    print(f"mcp-check: {len(fails)} failed (the viewer's log: {t}/viewer.log)")
+    print(f"mcp-check: {len(fails)} failed")
     sys.exit(1)
+if slows:
+    sys.exit(2)
 print("mcp-check: all passed")
 PY
