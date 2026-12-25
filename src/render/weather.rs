@@ -483,6 +483,19 @@ mod tests {
         assert!(draw(&sc, &under, Mode::Direct, 1.0, 1) == draw(&none, &under, Mode::Direct, 1.0, 1), "it rains through the roof");
     }
 
+    /// What a click finds stands as it does dry: something set down on wet
+    /// ground stands straight.
+    #[test]
+    fn wet_ground_is_picked_as_level() {
+        let sc = yard(json!({ "preset": "golden", "rain": 1 }));
+        let cam = eye();
+        for x in 0..40 {
+            let d = Vec3::new(x as f32 * 0.02, -0.5, -1.0).normalize();
+            let pick = crate::render::pick_ray(&sc, &cam, &Settings::default(), cam.pos, d).unwrap();
+            assert!(pick.object != 0 || pick.normal == Vec3::new(0.0, 1.0, 0.0), "{pick:?}");
+        }
+    }
+
     /// Rings are no walls, only as many as it rains,
     /// and none where a pixel is wider than they are.
     #[test]

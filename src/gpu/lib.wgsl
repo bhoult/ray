@@ -2740,6 +2740,10 @@ struct Surf {
     fine: bool,
     /// how much it curves, where that is known (render/shade.rs Surf.curve)
     curve: f32,
+    /// the normal without a pattern's relief or terrain's grit, and how much
+    /// rain can wet it, 0 to 1, were it open to the sky (`soak`)
+    plain: vec3f,
+    wets: f32,
 }
 
 fn smoothk(x: f32, a: f32, k: f32) -> f32 {
@@ -3137,8 +3141,10 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     if (kind == K_SPHERE) {
         sf.curve = 1.0 / S[b + 19u];
     }
-    if (HAS_WET && F.wet > 0.0 && !water && trans < 0.5) {
-        soak(&sf, plain, hit.t, r.d, (RUN + hit.t) * cone);
+    sf.plain = plain;
+    sf.wets = 0.0;
+    if (HAS_WET && F.wet > 0.0 && !water && trans < 0.5 && !(on(F_WATER) && p.y <= F.water_level)) {
+        sf.wets = ease((plain.y - 0.15) * 2.2);
     }
     return sf;
 }
@@ -3172,27 +3178,20 @@ fn film_slope(x: f32, z: f32, n: f32) -> vec2f {
     return vec2f(g.y * 0.8 - g.z * 0.6, g.y * 0.6 + g.z * 0.8);
 }
 
-/// The ground at `p` (sf.p) wet, `plain` its normal without its pattern's
-/// relief, seen from `t` metres off along `d` in pixels `foot` metres wide:
-/// its colour, roughness and normal (weather.rs soak).
-fn soak(sf: ptr<function, Surf>, plain: vec3f, t: f32, d: vec3f, foot: f32) {
-    let up = ease((plain.y - 0.15) * 2.2);
-    let p = (*sf).p;
-    if (up <= 0.0 || (on(F_WATER) && p.y <= F.water_level)) {
-        return;
-    }
-    let x = p.x;
-    let z = p.z;
-    // the shelter
-    let a = noised(x * 1.9, z * 1.9, PUDDLE_SEED);
-    let b = noised(x * 11.0 + 0.5, z * 11.0 + 0.5, PUDDLE_SEED);
-    let to = normalize(vec3f(a.y * 0.05 + b.y * 0.035 - SLANT.x, 1.0, a.z * 0.05 + b.z * 0.035 - SLANT.y));
-    let off = select(t * 2.0e-5 + 1.0e-3, 0.02, (*sf).terrain);
-    let open = solid_shadow(p + plain * off, (*sf).dp + plain * off, to, BIG, false, 1.0, -1);
-    if (open <= 0.0) {
-        return;
-    }
-    let w = up * open * F.wet;
+/// Two slow noises along the ground at (x, z), as slopes: the shelter's edge
+/// is ragged by them, and the film uneven.
+fn wet_noise(x: f32, z: f32) -> vec4f {
+    return vec4f(noised(x * 1.9, z * 1.9, PUDDLE_SEED).yz, noised(x * 11.0 + 0.5, z * 11.0 + 0.5, PUDDLE_SEED).yz);
+}
+
+/// The ground at sf.p wet, as `open` to the sky as it is, seen from `t`
+/// metres off along `d` in pixels `foot` metres wide: its colour, roughness
+/// and normal (weather.rs soak; render_sample sends the ray up).
+fn soak(sf: ptr<function, Surf>, noise: vec4f, open: f32, d: vec3f, foot: f32) {
+    let plain = (*sf).plain;
+    let x = (*sf).p.x;
+    let z = (*sf).p.z;
+    let w = (*sf).wets * open * F.wet;
     // where the water stands
     let n1 = noised(x * 0.23, z * 0.23, PUDDLE_SEED).x;
     let n2 = noised((x + z * 0.6) * 0.61 + 3.1, (z - x * 0.6) * 0.61 + 7.7, PUDDLE_SEED).x;
@@ -3218,7 +3217,7 @@ fn soak(sf: ptr<function, Surf>, plain: vec3f, t: f32, d: vec3f, foot: f32) {
     let whole = floor(octave);
     let part = octave - whole;
     var s = (film_slope(x, z, whole) * (1.0 - part) + film_slope(x, z, whole + 1.0) * part) * inverseSqrt(part * part + (1.0 - part) * (1.0 - part));
-    s = (a.yz * 0.006 + b.yz * 0.010) * w + s * (min((*sf).rough * 0.05 + 0.015, 0.042) * min(across * 1.6, 1.0) * w);
+    s = (noise.xy * 0.006 + noise.zw * 0.010) * w + s * (min((*sf).rough * 0.05 + 0.015, 0.042) * min(across * 1.6, 1.0) * w);
     let film = 0.26 - damp * 0.14 + max(((*sf).rough - 0.75) * 0.8, 0.0);
     let wet_rough = min((*sf).rough, mix((*sf).rough, film, w));
     var standing = 0.0;
@@ -3292,10 +3291,10 @@ fn drop_lobe(c: f32) -> f32 {
     return (hg(0.6, c) * 0.7 + hg(-0.3, c) * 0.3) * 0.75;
 }
 
-/// The rain between the camera and what the ray meets after `t` metres: the
-/// light the drops send this way, and in w how much of what lies behind
-/// shows (weather.rs falling).
-fn falling(r: Ray, t: f32, cone: f32) -> vec4f {
+/// The rain between the camera and what the ray meets after `t` metres: how
+/// much of what lies behind it hides, and how far off the strongest streak is
+/// (weather.rs falling; render_sample sends the ray up).
+fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
     let o = r.o.xz + r.o.y * SLANT;
     let d = r.d.xz + r.d.y * SLANT;
     let inv2 = 1.0 / max(dot(d, d), 1e-6);
@@ -3362,19 +3361,16 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec4f {
             }
         }
     }
-    if (most <= 0.004) {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
-    }
-    let q = r.o + r.d * most_at;
-    let up = normalize(vec3f(-SLANT.x, 1.0, -SLANT.y));
-    if (solid_shadow(q, r.od + r.d * most_at, up, BIG, false, 1.0, -1) <= 0.0) {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
-    }
+    return select(vec2f(hidden * 0.45, most_at), vec2f(0.0), most <= 0.004);
+}
+
+/// The light the drops at `q` send back along `d` (weather.rs falling).
+fn rain_light(q: vec3f, d: vec3f) -> vec3f {
     var light = F.amb_col * (AMBIENT * F.ambient * 0.1);
     if (!on(F_STARS) && !on(F_SKY_OFF)) {
         light = F.sky_hor * 0.65 + F.sky_zen * 0.35;
     }
-    light += F.sun_col * (drop_lobe(dot(r.d, F.sun_dir)) * 0.04);
+    light += F.sun_col * (drop_lobe(dot(d, F.sun_dir)) * 0.04);
     if (on(F_LIGHTS)) {
         for (var k = 0u; k < F.n_lights + F.n_emitters; k++) {
             // (a lamp, or a glowing object)
@@ -3387,14 +3383,13 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec4f {
             if (window <= 0.0) {
                 continue;
             }
-            let c = clamp(dot(to, r.d) * inverseSqrt(max(d2, 1e-8)), -1.0, 1.0);
+            let c = clamp(dot(to, d) * inverseSqrt(max(d2, 1e-8)), -1.0, 1.0);
             let r2 = S[lb + 3u] * S[lb + 3u];
             let solid = select(r2 / max(d2, r2), 1.0 / (d2 * 0.2 + 1.0), lamp);
             light += v3(lb + 4u) * (window * window * solid * drop_lobe(c));
         }
     }
-    hidden *= 0.45;
-    return vec4f(light * hidden, 1.0 - hidden);
+    return light;
 }
 
 // ---- lighting (render/shade.rs) --------------------------------------------
@@ -3894,6 +3889,41 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             WIDE = select(wide, pend_wide, simple_ray);
             sf = surface(ray, hit, cone);
         }
+        // the weather: a ray up from what rain can wet, and from the rain a
+        // pixel shows (in a loop: each call of a shadow is the whole scene's
+        // distance once more, and the shader's build as much longer)
+        var fall = vec2f(0.0);
+        if (HAS_WET || HAS_RAIN) {
+            if (HAS_RAIN && F.rain > 0.0 && !dbg && !simple_ray && bounce == 0u && !path.medium) {
+                fall = falling(ray, hit.t, cone);
+            }
+            let wets = HAS_WET && need_surface && sf.wets > 0.0;
+            var noise = vec4f(0.0);
+            for (var k = 0u; k < 2u; k++) {
+                var from_o = ray.o + ray.d * fall.y;
+                var from_d = ray.od + ray.d * fall.y;
+                var lean = vec2f(0.0);
+                if (k == 0u) {
+                    if (!wets) {
+                        continue;
+                    }
+                    noise = wet_noise(sf.p.x, sf.p.z);
+                    lean = noise.xy * 0.05 + noise.zw * 0.035;
+                    let off = sf.plain * select(hit.t * 2.0e-5 + 1.0e-3, 0.02, sf.terrain);
+                    from_o = sf.p + off;
+                    from_d = sf.dp + off;
+                } else if (fall.x <= 0.0) {
+                    continue;
+                }
+                let up = normalize(vec3f(lean.x - SLANT.x, 1.0, lean.y - SLANT.y));
+                let open = solid_shadow(from_o, from_d, up, BIG, false, 1.0, -1);
+                if (k == 1u) {
+                    fall.x = select(0.0, fall.x, open > 0.0);
+                } else if (open > 0.0) {
+                    soak(&sf, noise, open, ray.d, (RUN + hit.t) * cone);
+                }
+            }
+        }
         if (dbg) {
             if (mode() == M_STEPS) {
                 out.col = ramp(f32(hit.steps) * (2.5 / f32(F.max_steps)));
@@ -3939,10 +3969,9 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             continue;
         }
         // the rain between the camera and what it sees
-        if (HAS_RAIN && F.rain > 0.0 && bounce == 0u && !path.medium) {
-            let fall = falling(path.ray, hit.t, cone);
-            col += path.thr * fall.xyz;
-            path.thr *= fall.w;
+        if (HAS_RAIN && fall.x > 0.0) {
+            col += path.thr * rain_light(path.ray.o + path.ray.d * fall.y, path.ray.d) * fall.x;
+            path.thr *= 1.0 - fall.x;
         }
         // the clouds between the ray's origin and what it hit
         if (F.n_volumes > 0u) {

@@ -1713,7 +1713,10 @@ pub fn pick_ray(scene: &Scene, cam: &Camera, s: &Settings, o: Vec3, d: Vec3) -> 
     // once, and the wheel and WASD, which step by its distance, stood still)
     let tables = anchors(scene, cam);
     let detail = fractal_detail(scene, cam, s, cam.pixel_angle * s.detail.max(0.05), &tables);
-    let ctx = Ctx { scene, env: &scene.env, s, cam, cone: cam.pixel_angle * 0.5, near: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
+    // (dry: a wet film's unevenness and rain's rings are no slope to stand
+    // something on)
+    let env = crate::scene::Env { wet: 0.0, rain: 0.0, ..scene.env };
+    let ctx = Ctx { scene, env: &env, s, cam, cone: cam.pixel_angle * 0.5, near: cam.pixel_angle * 0.5, profile: false, waves: STILL, detail: &detail, lamp: Vec3::ZERO, anchor: cam.pos, tables: &tables, prices: &[], lens: [0.0; 2], phase: 0 };
     let mut regs = vm::Regs::new();
     // (from the camera: `fine` from the anchor, Camera::fine)
     let od = o - cam.pos + if o == cam.pos { cam.fine } else { Vec3::ZERO };
