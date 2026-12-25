@@ -4809,6 +4809,7 @@ impl App {
             load: self.steady.as_ref().map_or(if live && (!self.self_moving() || self.motion_budget().is_some()) { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
             live,
             gather: (live && self.settings.motion_gather && self.steady.is_none() && self.shots.is_empty()).then_some(self.render_size),
+            beat: self.motion_budget().map(|_| self.tick().as_secs_f32() * 1000.0 * if self.at_floor() { self.paced.k.max(1) as f32 } else { 1.0 }),
             whole: self.steady.is_some(),
         };
         if self.last_job.as_ref().is_none_or(|j| !j.same(&job)) {
@@ -5203,7 +5204,7 @@ impl eframe::App for App {
                     } else {
                         self.motion.frame(out.pass_ms, budget, most);
                         if self.self_moving() {
-                            self.paced.watch(self.motion.scale, most);
+                            self.paced.watch(self.motion.scale, most, out.image.size[0] > out.drawn[0]);
                         } else {
                             self.paced.moved(self.motion.scale, most);
                         }

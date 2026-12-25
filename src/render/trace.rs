@@ -44,6 +44,10 @@ pub fn grain8(m: F8) -> F8 {
 /// the camera is finer than the origin itself (anchored fractals use it);
 /// and how near a hit on an exact shape may be (about an f32 step of the
 /// origin: nearer is the surface the ray left), worked out once per ray.
+/// Rays sent on by a surface know how wide the pixel had grown by there, as
+/// the metres a camera's ray goes until it is as wide, and by how much more
+/// than a camera's ray they widen a metre (shade.rs widened): what the
+/// patterns they meet are filtered by.
 #[derive(Clone, Copy)]
 pub struct Ray {
     pub o: V8,
@@ -52,13 +56,15 @@ pub struct Ray {
     pub inv: V8,
     pub inside: I8,
     pub near: F8,
+    pub run: F8,
+    pub wide: F8,
 }
 
 impl Ray {
     #[inline(always)]
     pub fn new(o: V8, od: V8, d: V8, inside: I8) -> Ray {
         let inv = |c: F8| F8::one() / c.abs().max(F8::splat(1e-12)).copysign(c);
-        Ray { o, od, d, inv: V8::new(inv(d.x), inv(d.y), inv(d.z)), inside, near: grain8(o.length()) * 0.25 }
+        Ray { o, od, d, inv: V8::new(inv(d.x), inv(d.y), inv(d.z)), inside, near: grain8(o.length()) * 0.25, run: F8::zero(), wide: F8::zero() }
     }
 
     /// This ray in an object's own frame (origin `o`, direction `d`): its

@@ -98,6 +98,9 @@ pub struct Material {
     pub tex_scale: f32,
     pub warp: f32,
     pub sharpness: f32,
+    /// the pattern's averages, its blend's and its brightness's: what it is
+    /// where a pixel covers much of it (render/pattern.rs average)
+    pub mean: [f32; 2],
     pub bump: f32,
     /// the pattern and scale the bump follows (by default the colour's)
     pub bump_tex: i32,
@@ -150,6 +153,7 @@ impl Material {
             },
             warp: d.warp,
             sharpness: d.sharpness.max(0.01),
+            mean: crate::render::pattern::average(tex, d.sharpness.max(0.01)),
             bump: d.bump,
             world: d.space.as_deref() == Some("world"),
             light_range: d.light_range.unwrap_or(0.0).max(0.0),
@@ -178,6 +182,7 @@ impl Material {
             bump_scale: 1.0,
             warp: 0.0,
             sharpness: 1.0,
+            mean: [0.5, 1.0],
             bump: 0.0,
             world: true,
             light_range: 0.0,
@@ -204,6 +209,7 @@ pub struct MaterialSoa {
     pub tex_scale: Vec<f32>,
     pub warp: Vec<f32>,
     pub sharpness: Vec<f32>,
+    pub mean: [Vec<f32>; 2],
     pub bump: Vec<f32>,
     pub bump_tex: Vec<i32>,
     pub bump_scale: Vec<f32>,
@@ -232,6 +238,8 @@ impl MaterialSoa {
             s.tex_scale.push(m.tex_scale);
             s.warp.push(m.warp);
             s.sharpness.push(m.sharpness);
+            s.mean[0].push(m.mean[0]);
+            s.mean[1].push(m.mean[1]);
             s.bump.push(m.bump);
             s.bump_tex.push(m.bump_tex);
             s.bump_scale.push(m.bump_scale);
