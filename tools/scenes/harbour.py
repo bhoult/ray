@@ -446,14 +446,17 @@ objects.append(group("upstairs", [
 ]))
 
 
-def hanging_lamp(x, y, z, drop):
+def hanging_lamp(x, y, z, drop, light="room light"):
     return {"name": "hanging lamp", "type": "union", "position": r([x, y, z], 3), "locked": True, "children": [
         {"type": "cylinder", "radius": 0.012, "height": drop, "position": r([0, drop / 2, 0]), "material": "black iron", "shadow": False},
         {"type": "cone", "radius": 0.24, "top_radius": 0.06, "height": 0.15, "position": [0, 0.04, 0], "material": "black iron", "shadow": False},
-        {"type": "sphere", "radius": 0.075, "position": [0, -0.06, 0], "material": "room light"}]}
+        {"type": "sphere", "radius": 0.075, "position": [0, -0.06, 0], "material": light}]}
 
 
-objects += [hanging_lamp(-10.3, F0 + 2.0, -5.3, 0.6), hanging_lamp(-11.7, F0 + 2.0, -1.7, 0.6), hanging_lamp(-10.6, F1 + 1.95, -4.0, 0.42)]
+# (one over the table, a candle at the bar; the one upstairs reaches its own
+# floor and no farther: every lamp that reaches a room costs it a ray a pixel,
+# walls or no walls)
+objects += [hanging_lamp(-10.3, F0 + 2.0, -5.3, 0.6), hanging_lamp(-10.6, F1 + 1.95, -4.0, 0.42, "bedroom light")]
 
 
 # ---- the jetty and the boats
@@ -577,7 +580,7 @@ loose = [
     stool(-12.3, -2.75), stool(-12.35, -4.7), stool(-10.6, -2.45), stool(-11.6, -2.5), table("small table", -7.85, -4.1, 0.65, 0.65, 0.72, 12), stool(-7.85, -3.3),
     candle(-7.9, F0 + 0.72, -4.1), mug(-7.7, F0 + 0.72, -3.95), candle(-10.3, F0 + 0.75, -5.3), mug(-9.7, F0 + 0.75, -5.15), mug(-10.85, F0 + 0.75, -5.5), mug(-9.9, F0 + 0.75, -5.52), bottle(-10.6, F0 + 0.75, -5.2, "green bottle"),
     cylinders("plate", [(0.07, 0.12, 0.02, 0, "clay plate")], [-11.0, F0 + 0.75, -5.12], 0.5),
-    bottle(-10.35, F0 + 1.07, -1.7, "brown bottle"), mug(-10.7, F0 + 1.07, -1.75), mug(-12.6, F0 + 1.07, -1.7), mug(-12.45, F0 + 1.07, -1.8),
+    bottle(-10.35, F0 + 1.07, -1.7, "brown bottle"), mug(-10.7, F0 + 1.07, -1.75), candle(-11.6, F0 + 1.07, -1.72), mug(-12.6, F0 + 1.07, -1.7), mug(-12.45, F0 + 1.07, -1.8),
 ]
 for shelf in (0.84, 1.29, 1.74):
     x = -13.45
@@ -585,7 +588,7 @@ for shelf in (0.84, 1.29, 1.74):
         if abs(x + 11.85) > 0.1 and R.random() < 0.55:
             kind = R.random()
             y = F0 + shelf
-            loose.append(bottle(x, y, -0.05, R.choice(["green bottle", "brown bottle", "blue bottle"])) if kind < 0.7 else cylinders("jug", [(0.06, 0.08, 0.1, 0, "glazed clay"), (0.08, 0.045, 0.08, 0.1, "glazed clay")], [x, y, -0.05], 1.2))
+            loose.append({"shadow": False} | (bottle(x, y, -0.05, R.choice(["green bottle", "brown bottle", "blue bottle"])) if kind < 0.7 else cylinders("jug", [(0.06, 0.08, 0.1, 0, "glazed clay"), (0.08, 0.045, 0.08, 0.1, "glazed clay")], [x, y, -0.05], 1.2)))
         x += 0.24
 loose += [
     # a hand cart with a crate on it, its handles on the ground toward the stair
@@ -727,12 +730,13 @@ MATERIALS = {
     "oak stool": {"color": [0.45, 0.29, 0.15], "roughness": 0.7},
     "hearthstone": {"color": [0.3, 0.28, 0.26], "roughness": 0.75},
     "soot": {"color": [0.03, 0.028, 0.026], "roughness": 0.95},
-    "fire": {"color": [1, 0.55, 0.15], "emission": [34, 12, 2.2], "light_range": 7.5},
+    "fire": {"color": [1, 0.55, 0.15], "emission": [34, 12, 2.2], "light_range": 6.5},
     "fire's edge": {"color": [1, 0.5, 0.12], "emission": [30, 9.5, 1.6], "light_range": 0.5},
     "ember bed": {"color": [0.1, 0.05, 0.03], "color2": [1, 0.35, 0.05], "emission2": [6, 1.5, 0.2], "texture": "cracks", "texture_scale": 9, "roughness": 0.9, "light_range": 0.6},
     "charred log": {"color": [0.12, 0.08, 0.06], "color2": [0.04, 0.03, 0.03], "texture": "wood", "texture_scale": 4, "roughness": 0.9},
-    "room light": {"color": [1, 0.8, 0.5], "emission": [60, 34, 13], "light_range": 5},
-    "candlelight": {"color": [1, 0.75, 0.4], "emission": [120, 62, 18], "light_range": 2.2},
+    "room light": {"color": [1, 0.8, 0.5], "emission": [60, 34, 13], "light_range": 4.6},
+    "bedroom light": {"color": [1, 0.8, 0.5], "emission": [60, 34, 13], "light_range": 3},
+    "candlelight": {"color": [1, 0.75, 0.4], "emission": [120, 62, 18], "light_range": 1.8},
     "cart wood": {"color": [0.36, 0.25, 0.16], "color2": [0.22, 0.15, 0.09], "texture": "wood", "texture_scale": 2.5, "roughness": 0.75},
     "rope": {"color": [0.55, 0.43, 0.27], "color2": [0.36, 0.27, 0.16], "texture": "stripes", "texture_scale": 26, "roughness": 0.95},
     "rusty iron": {"color": [0.16, 0.11, 0.09], "color2": [0.27, 0.13, 0.07], "texture": "noise", "texture_scale": 5, "metallic": 0.5, "roughness": 0.65},
