@@ -279,6 +279,8 @@ These are the prototype's numbers. The program's own pictures (640 x 360, the sa
 
 What the passes pay for the plane of squares: probably 3 to 6% of a still view's, which is not shown to be nothing. Against r2-merge's f49e1b8 on the GPU alone, five rounds by turns at a load of 29 to 36, the median of the rounds: cornell at 3840 x 2160 +5.9%, and at 1280 x 720 showcase -5.7%, night +0.4%, island +6.5%, clouds +3.4%. The rounds differ by more than that among themselves (cornell's frames took from 27 to 45 ms). With the setting off: +1.6, -8.6, -2.6, 0.0 and -0.9%; a moving view gathers no squares either, but was not timed itself. The CPU's passes and both devices' together were not timed.
 
+What someone at the controls pays: a filter in hand is given up when the view starts to move. sunbeams on two threads, still for 0.4 to 1 s between the moves, r2-merge's build and this one by turns, 126 and 112 starts: the first moving image came after 33 ms in the median of both, 95% within 39 ms and 51, and the worst after 121 and 209. So half the starts are as before and the slow ones perhaps a frame slower, with two threads; with more it was not measured.
+
 **Against the same time in samples.** How many samples the unfiltered picture needs for the error the filter gets from 4, 16 and 64, and what one takes at 1920 x 1080 on the GPU (an RTX 5080 which others were using too, so on its own it is quicker):
 
 | | a sample, ms | 4 samples | 16 | 64 |
