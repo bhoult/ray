@@ -327,7 +327,7 @@ impl App {
                     });
                 });
                 style::check(ui, "reload on change", "Load a scene again when its file changes on disk (while it has no unsaved edits).", &mut c.auto_reload);
-                style::check(ui, "keep unsaved edits", "A scene with edits not yet saved is written once a minute, and as the window closes, to a file of its own beside these preferences (the scene's file is not touched). The next time the scene is opened, File > Recover unsaved edits brings them back; saving the scene removes the copy.", &mut c.keep_edits);
+                style::check(ui, "keep unsaved edits", "A scene with edits not yet saved is written once a minute, and as the window closes, to a file of its own beside these preferences (the scene's file is not touched). The next time the scene is opened, File > Recover unsaved edits brings them back; saving the scene with them removes the copy.", &mut c.keep_edits);
             });
         });
         style::section(ui, "prefs mouse", "Mouse", true, |ui| {

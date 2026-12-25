@@ -97,7 +97,7 @@ impl Library {
             let _ = std::fs::create_dir_all(dir);
         }
         let text = serde_json::to_string_pretty(&Value::Object(map)).map_err(|e| e.to_string())?;
-        std::fs::write(&self.path, text + "\n").map_err(|e| format!("{}: {e}", self.path.display()))
+        super::doc::write_whole(&self.path, &(text + "\n")).map(|_| ()).map_err(|e| format!("{}: {e}", self.path.display()))
     }
 }
 
