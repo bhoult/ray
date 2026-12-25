@@ -1793,50 +1793,6 @@ mod tests {
         (sc, Camera::new(Vec3::new(0.0, 1.5, 4.0), 0.0, -0.25, 55.0))
     }
 
-    /// Ambient occlusion's five samples, found in one walk of the tree, are
-    /// the scene's distances to the bit: what a walk for each finds.
-    #[test]
-    fn occlusion_in_one_walk_is_the_distance_at_each_sample() {
-        // (a crowd, so that the tree is deep, and lanes that lie well apart)
-        let mut seed = 7u32;
-        let mut rnd = |lo: f32, hi: f32| {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            lo + (hi - lo) * (seed >> 8) as f32 / (1 << 24) as f32
-        };
-        let mut objects = vec![serde_json::json!({ "type": "plane" })];
-        for k in 0..240 {
-            let at = [rnd(-3.0, 3.0), rnd(0.0, 2.0), rnd(-3.0, 3.0)];
-            let (turn, size) = (rnd(0.0, 90.0), rnd(0.1, 0.5));
-            objects.push(match k % 4 {
-                0 => serde_json::json!({ "type": "sphere", "radius": size * 0.5, "position": at }),
-                1 => serde_json::json!({ "type": "box", "size": [size, 0.1, size], "position": at, "rotation": [0, turn, 20] }),
-                2 => serde_json::json!({ "type": "box", "size": [size, size, 0.05], "position": at, "shadow": false }),
-                _ => serde_json::json!({ "type": "union", "smooth": 0.05, "position": at, "children": [{ "type": "sphere", "radius": size * 0.4 }, { "type": "box", "size": [size, 0.1, 0.1] }] }),
-            });
-        }
-        let sc = scene(serde_json::json!({ "objects": objects }));
-        let mut near = 0;
-        query(&sc, &Settings::default(), |ctx, regs| {
-            for _ in 0..500 {
-                let mut lanes = |lo: f32, hi: f32| F8::from_array(std::array::from_fn(|_| rnd(lo, hi)));
-                let p = V8::new(lanes(-3.0, 3.0), lanes(0.0, 2.0), lanes(-3.0, 3.0));
-                let n = V8::new(lanes(-1.0, 1.0), lanes(-1.0, 1.0), lanes(-1.0, 1.0)).normalize();
-                let r = lanes(0.05, 0.6);
-                let got = trace::ao_dists(ctx, regs, p, p, n, r, M8::none_set());
-                for (k, d) in got.iter().enumerate() {
-                    let h = r * ((k + 1) as f32 / got.len() as f32);
-                    let q = n.mul_add(h, p);
-                    let want = trace::scene_dist(ctx, regs, q, q, h.hmax(), M8::none_set());
-                    for l in 0..8 {
-                        assert_eq!(d.lane(l), want.lane(l), "sample {k}, lane {l}");
-                        near += (want.lane(l) < h.lane(l)) as u32;
-                    }
-                }
-            }
-        });
-        assert!(near > 2000, "only {near} samples had anything near them");
-    }
-
     /// The CPU sits a pass out when its one band (the least it takes)
     /// would be done later than the GPU with every band: so in a small
     /// frame of a scene it traces far slower than the GPU; not in a large

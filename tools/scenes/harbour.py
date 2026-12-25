@@ -181,11 +181,17 @@ def lighthouse():
         {"name": "tower", "type": "difference", "position": [0, WALK, 0], "material": "whitewashed stone", "children": [
             {"type": "cone", "radius": 2.95, "top_radius": 2.2, "height": top - 0.12, "position": r([0, (top - 0.12) / 2, 0], 3)},
             {"type": "cylinder", "radius": inner, "height": top + 2, "position": r([0, top / 2, 0], 3)},
-            {"type": "box", "size": [3.4, 2.3, 1.1], "position": [-2.1, 1.15, 0]},
+            {"type": "box", "size": [3.4, 4.2, 1.8], "position": [-2.1, 0.8, 0]},
             {"type": "box", "size": [0.5, 1.0, 8], "position": [0, 5.2, 0]},
             {"type": "box", "size": [8, 1.0, 0.5], "position": [0, 10.6, 0]},
         ]},
         cyl(0.24, top + 1.0, [0, WALK + (top + 1.0) / 2, 0], "iron column"),
+        # the door's stone surround, in a cut much wider than the door: before
+        # a cut the walker feels the uncut wall until it is its own width
+        # inside what cuts it, so a door cut to its size stopped whoever came
+        # to it a hand off its middle; round the corner of a box it slides
+        *[block([1.3, 2.3, 0.45], [-2.35, WALK + 1.15, s * 0.775], "granite kerb") for s in (-1, 1)],
+        block([1.3, 0.7, 2.0], [-2.35, WALK + 2.65, 0], "granite kerb"),
     ]
     # each step a plate from the core into the wall; the first beside the door
     steps = []
