@@ -275,6 +275,8 @@ Of the 96 cases the error is lower in all, and the structural one in all but one
 
 **What it costs.** 1920 x 1080, cores 22 and 23 at the lowest priority of a machine at a load of 19 to 23: 180 ms on one thread, 105 on two (`denoise_speed`, medians of its runs); with the post pass, which has to be run again for it, 116 to 136 ms on two threads over the sixteen cases below. On all cores it was not measured. By arithmetic from those two figures it is 8 ms on 24 threads if it goes on scaling evenly and 36 if what two threads lost is work that cannot be shared. While it is on, a frame has nine planes more (33 MB each at 3840 x 2160, 300 MB together), given back at 1024 samples.
 
+What the passes pay for the plane of squares: a still view's frame against r2-merge's f49e1b8 on the GPU, five rounds by turns at a load of 29 to 36, the median of the rounds: cornell at 3840 x 2160 +5.9%, showcase -5.7%, night +0.4%, island +6.5%, clouds +3.4% (1280 x 720), each inside what the rounds differ by themselves (a frame took from 27 to 45 ms in cornell). With the setting off, as a moving view always is: +1.6, -8.6, -2.6, 0.0 and -0.9%.
+
 **Against the same time in samples.** How many samples the unfiltered picture needs for the error the filter gets from 4, 16 and 64, and what one takes at 1920 x 1080 on the GPU (an RTX 5080 which others were using too, so on its own it is quicker):
 
 | | a sample, ms | 4 samples | 16 | 64 |
