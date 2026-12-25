@@ -28,6 +28,13 @@ def box(lo, hi, mat, **kw):
     return {"type": "box", "size": r([b - a for a, b in zip(lo, hi)], 3), "position": r([(a + b) / 2 for a, b in zip(lo, hi)], 3), "material": mat, **kw}
 
 
+def view(name, at, to, fov):
+    """A saved view from `at` toward `to`: a view is kept as angles, not as
+    what it looks at (forward is -sin yaw, -cos yaw)."""
+    dx, dy, dz = (b - a for a, b in zip(at, to))
+    return {"name": name, "position": r(list(at), 2), "yaw": r([math.degrees(math.atan2(-dx, -dz))], 2)[0], "pitch": r([math.degrees(math.atan2(dy, math.hypot(dx, dz)))], 2)[0], "fov": fov}
+
+
 def block(size, pos, mat, rot=None, **kw):
     o = {"type": "box", "size": r(list(size), 3), "position": r(list(pos), 3), "material": mat}
     if rot:
@@ -194,12 +201,15 @@ def lighthouse():
     # the lantern's floor, open over the last of the steps, and its gallery
     end = 150.0 - (n - 1) * turn - turn / 2
     y = WALK + top
+    # (what cuts the hole is much taller than the plate: a foot over a hole is
+    # as far from a difference as from the plate uncut, unless it is deeper
+    # than that in what cuts it, and the walker stood on the air over it)
     def quarter(a):  # a quarter of the round from the angle a on
         m = math.radians(a + 45)
-        return {"type": "box", "size": [2, 1, 2], "position": r([math.sqrt(2) * math.cos(m), 0, math.sqrt(2) * math.sin(m)], 3), "rotation": r([0, -a, 0], 2)}
+        return {"type": "box", "size": [2, 5, 2], "position": r([math.sqrt(2) * math.cos(m), 0, math.sqrt(2) * math.sin(m)], 3), "rotation": r([0, -a, 0], 2)}
     out.append({"name": "gallery", "type": "difference", "position": r([0, y - 0.07, 0], 3), "material": "iron deck", "children": [
         {"type": "cylinder", "radius": 3.4, "height": 0.14},
-        {"type": "intersection", "children": [{"type": "cylinder", "radius": inner, "height": 1}, {"type": "union", "children": [quarter(end), quarter(end + 60)]}]}]})
+        {"type": "intersection", "children": [{"type": "cylinder", "radius": inner, "height": 5}, {"type": "union", "children": [quarter(end), quarter(end + 60)]}]}]})
     for k in range(8):
         a = math.radians(k * 45 + 22.5)
         out.append(cyl(0.05, 2.5, [2.1 * math.cos(a), y + 1.25, 2.1 * math.sin(a)], "red iron"))
@@ -572,8 +582,11 @@ loose += [
             {"type": "capsule", "a": [0.4, 0.62, 0.8], "b": [0.36, 0.66, 1.75], "radius": 0.028}, {"type": "box", "size": [0.06, 0.6, 0.06], "position": [0.38, 0.3, 0.7]}]}},
         {"type": "cylinder", "radius": 0.035, "height": 1.3, "position": [0, 0.485, 0], "rotation": [0, 0, 90], "material": "hoop iron"}]},
 ]
+# a rowing boat hauled out by the steps: shoved over the edge, it floats
+loose.append({"name": "rowing boat", "type": "union", "position": r([-2.4, QUAY + 1.1 * 0.42, -15.1], 3), "rotation": [0, 14, 0], "scale": 0.42, "mass": 48, "friction": 0.25, "material": "blue hull", "children": [
+    {k: v for k, v in hull("hull")[0].items() if k not in ("material", "name")}, block([2.3, 0.1, 0.55], [0, 0.02, 0.4], "oak bench"), block([1.9, 0.1, 0.5], [0, 0.08, 2.2], "oak bench"), block([1.7, 0.1, 0.5], [0, 0.1, -2.1], "oak bench")]})
 # coils of rope
-for x, y, z in ((-1.5, QUAY, -16.4), (1.2, QUAY - 0.2, JZ + 0.45), (18.5, QUAY, -34.9)):
+for x, y, z in ((-1.2, QUAY, -17.6), (1.2, QUAY - 0.2, JZ + 0.68), (18.5, QUAY, -34.55)):
     loose.append({"name": "coil of rope", "type": "union", "position": r([x, y, z], 3), "mass": 7, "material": "rope", "children": [
         {"type": "torus", "radius": 0.26, "thickness": 0.045, "position": [0, 0.045, 0]}, {"type": "torus", "radius": 0.24, "thickness": 0.045, "position": [0.01, 0.125, 0]}, {"type": "torus", "radius": 0.2, "thickness": 0.045, "position": [-0.01, 0.2, 0.01]}]})
 # round shot beside the old gun at the lighthouse's foot
@@ -645,6 +658,45 @@ wash = [rope([FRONT - 1.0, 5.3, az + 1.0], [FRONT - 3.4, 5.3, az - 1.0], 0.12)] 
     block([0.6, h, 0.02], [FRONT - 1.0 - 2.4 * t, 5.26 - h / 2 - 0.35 * t * (1 - t), az + 1.0 - 2.0 * t], m, [0, 40, 0]) for t, h, m in ((0.22, 0.8, "linen"), (0.5, 0.6, "blue shutter"), (0.78, 0.9, "wool blanket"))]
 objects.append(group("washing", wash))
 
+# ---- behind the houses: a yard, and a stair up the knoll to a terrace over the roofs
+KNOLL = QUAY + 50 * RISE
+kx, kz = -19.4, -30.0
+knoll = stairs([kx, QUAY, kz + 50 * 0.28], "-z", 1.9, 50, "granite steps", foot=QUAY - 1)
+knoll += [box([kx - 0.95, QUAY - 1, kz], [kx + 0.95, KNOLL - 2.2, kz + 3], "harbour wall"),
+          box([-22.4, 0, -35.0], [-16.6, KNOLL, kz], "harbour wall"), box([-22.4, KNOLL, -35.0], [-16.6, KNOLL + 0.012, kz], "quay cobbles"),
+          box([-22.4, KNOLL, -35.0], [-22.0, KNOLL + 0.8, kz], "harbour wall"), box([-22.46, KNOLL + 0.8, -35.06], [-21.94, KNOLL + 0.92, kz], "granite kerb"),
+          box([-22.4, KNOLL, -35.0], [-16.6, KNOLL + 0.8, -34.6], "harbour wall"), box([-22.46, KNOLL + 0.8, -35.06], [-16.54, KNOLL + 0.92, -34.54], "granite kerb"),
+          box([-17.0, KNOLL, -35.0], [-16.6, KNOLL + 0.8, kz], "harbour wall"), box([-17.06, KNOLL + 0.8, -35.06], [-16.54, KNOLL + 0.92, kz], "granite kerb")]
+knoll += [box([-20.9, KNOLL + 0.42, -34.4], [-18.7, KNOLL + 0.48, -33.95], "oak bench"), box([-20.7, KNOLL, -34.35], [-20.6, KNOLL + 0.42, -34.0], "oak bench"), box([-19.0, KNOLL, -34.35], [-18.9, KNOLL + 0.42, -34.0], "oak bench")]
+# the stair's side walls, a block every few steps (nowhere less than 0.9 over
+# the tread beside them: the walker steps up onto what is lower than 0.63)
+for i in range(10):
+    z1 = kz + (50 - 5 * i) * 0.28
+    for x in (kx - 1.2, kx + 0.95):
+        top = QUAY + 5 * (i + 1) * RISE + 0.9
+        knoll.append(box([x, max(QUAY - 1, top - 3.2), z1 - 1.4], [x + 0.25, top, z1], "harbour wall"))
+objects.append(group("knoll stair", knoll))
+objects.append(lamp(kx - 1.5, QUAY, -17.6, 1, 2.8))
+objects.append(lamp(-21.7, KNOLL, -30.4, 1, 2.4))
+
+
+def tree(name, x, y, z, k, turn):
+    """A pine the wind has bent: flat clumps of needles on a leaning trunk."""
+    return {"name": name, "type": "union", "position": r([x, y, z], 3), "rotation": [0, turn, 0], "scale": k, "locked": True, "material": "pine needles", "children": [
+        capsule([0, -0.6, 0], [0.35, 1.9, 0], 0.17, "pine bark"), capsule([0.35, 1.9, 0], [1.1, 3.7, 0.1], 0.13, "pine bark"), capsule([0.5, 2.3, 0], [-0.5, 3.4, 0.3], 0.08, "pine bark"), capsule([0.9, 3.2, 0.05], [2.1, 3.9, -0.4], 0.07, "pine bark"),
+        {"type": "ellipsoid", "radii": [1.5, 0.55, 1.25], "position": [1.25, 4.1, 0.1]}, {"type": "ellipsoid", "radii": [1.0, 0.42, 0.9], "position": [-0.6, 3.65, 0.35]}, {"type": "ellipsoid", "radii": [1.0, 0.4, 0.85], "position": [2.3, 4.05, -0.5]}, {"type": "ellipsoid", "radii": [0.85, 0.4, 0.8], "position": [0.7, 4.75, 0.0]}]}
+
+
+objects += [tree("pine on the knoll", -23.3, KNOLL - 1.0, -32.6, 1.15, 10), tree("pine by the gatehouse", -2.0, TERRACE, 21.2, 0.85, 150), tree("pine in the yard", -22.3, QUAY - 0.2, -9.5, 1.1, -40)]
+# the well, the wood for the winter
+objects.append(group("well", [
+    {"name": "ring", "type": "difference", "material": "harbour wall", "children": [{"type": "cylinder", "radius": 0.75, "height": 0.85, "position": [0, 0.42, 0]}, {"type": "cylinder", "radius": 0.52, "height": 5, "position": [0, 0.5, 0]}]},
+    cyl(0.6, 0.02, [0, 0.12, 0], "puddle"), box([-0.72, 0.8, -0.06], [-0.6, 2.1, 0.06], "tarred beam"), box([0.6, 0.8, -0.06], [0.72, 2.1, 0.06], "tarred beam"), cyl(0.07, 1.3, [0, 1.75, 0], "oak rail", [0, 0, 90]),
+    block([1.7, 0.06, 0.8], [0, 2.28, 0.27], "slate roof", [35, 0, 0]), block([1.7, 0.06, 0.8], [0, 2.28, -0.27], "slate roof", [-35, 0, 0]), cyl(0.012, 0.8, [0, 1.35, 0], "tarred rope"),
+], [-19.6, QUAY, -9.8], [0, 25, 0]))
+wood = [cyl(0.11 + 0.012 * ((3 * i + j) % 4), 0.9, [-16.55, QUAY + 0.13 + 0.225 * j, -11.8 + 0.25 * i + 0.125 * (j % 2)], "pine log", [0, 0, 90]) for j in range(5) for i in range(9 - (j % 2))]
+objects.append(group("woodpile", wood))
+
 MATERIALS = {
     "tavern plaster": {"color": [0.84, 0.7, 0.5], "color2": [0.72, 0.58, 0.4], "texture": "noise", "texture_scale": 1.3, "roughness": 0.92, "space": "world"},
     "tavern flagstones": {"color": [0.34, 0.31, 0.28], "color2": [0.17, 0.155, 0.14], "texture": "bricks", "texture_scale": 1.1, "roughness": 0.72, "bump": 0.4, "space": "world"},
@@ -668,6 +720,9 @@ MATERIALS = {
     "cart wood": {"color": [0.36, 0.25, 0.16], "color2": [0.22, 0.15, 0.09], "texture": "wood", "texture_scale": 2.5, "roughness": 0.75},
     "rope": {"color": [0.55, 0.43, 0.27], "color2": [0.36, 0.27, 0.16], "texture": "stripes", "texture_scale": 26, "roughness": 0.95},
     "rusty iron": {"color": [0.16, 0.11, 0.09], "color2": [0.27, 0.13, 0.07], "texture": "noise", "texture_scale": 5, "metallic": 0.5, "roughness": 0.65},
+    "pine needles": {"color": [0.06, 0.13, 0.06], "color2": [0.025, 0.06, 0.03], "texture": "cells", "texture_scale": 5, "warp": 0.4, "roughness": 0.95, "bump": 2.2},
+    "pine bark": {"color": [0.26, 0.15, 0.09], "color2": [0.13, 0.08, 0.05], "texture": "cracks", "texture_scale": 5, "roughness": 0.95},
+    "pine log": {"color": [0.5, 0.35, 0.2], "color2": [0.3, 0.19, 0.1], "texture": "wood", "texture_scale": 5, "roughness": 0.9},
     "gull white": {"color": [0.85, 0.85, 0.83], "roughness": 0.8},
     "gull grey": {"color": [0.36, 0.38, 0.41], "roughness": 0.8},
     "gull bill": {"color": [0.8, 0.5, 0.1], "roughness": 0.5},
@@ -747,6 +802,15 @@ write('harbour', {
     "camera": {"position": [-4.3, TERRACE + 1.66, 13.6], "look_at": [8.6, 2.6, -14], "fov": 55, "speed": 4},
     "environment": {"preset": "golden", "time_of_day": 17.94, "sun_azimuth": -48, "sun_elevation": 50, "clouds": 0.35, "fog_density": 0.0016},
     "render": {"animate_water": True},
+    "views": [view(n, p, t, f) for n, p, t, f in (
+        ("the harbour", (-4.3, TERRACE + 1.66, 13.6), (8.6, 2.6, -14), 55),
+        ("along the quay", (-2.4, QUAY + 1.66, 6.4), (-3.6, 2.6, -14), 60),
+        ("in the tavern", (-8.3, F0 + 1.6, -6.5), (-13.6, F0 + 1.0, -3.3), 62),
+        ("from the balcony", (-5.95, F1 + 1.62, -3.2), (14, 3.0, -21), 58),
+        ("on the jetty", (1.2, QUAY + 1.45, -25.3), (14, 3.4, -29.6), 60),
+        ("over the roofs", (-17.8, KNOLL + 1.66, -33.2), (18, 5.0, -21), 58),
+        ("up the lighthouse", (37.9, WALK + 5.6, -35.9), (36.0, WALK + 1.0, -36.9), 75),
+        ("from the gallery", (34.7, WALK + 15.84 + 1.66, -34.6), (-8, 3, -9), 52))],
     "materials": MATERIALS,
     "objects": objects,
 })
