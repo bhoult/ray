@@ -909,6 +909,15 @@ fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     (p - (a + ab * t)).length()
 }
 
+/// `App::grip`'s last answer, and what it is the answer for. (Worked out for
+/// every use of it, it took 13 ms of each frame with 1,600 selected.)
+struct Gripped {
+    version: u64,
+    sel: Selection,
+    near: Option<Vec3>,
+    grip: Option<std::rc::Rc<Grip>>,
+}
+
 pub struct App {
     path: PathBuf,
     doc: Doc,
@@ -999,6 +1008,8 @@ pub struct App {
     /// were as it was grabbed (another number: it is let go, its place in
     /// the list may be another object's)
     hold: Option<(Hold, usize)>,
+    /// what the handles of several have hold of, as last worked out
+    gripped: std::cell::RefCell<Option<Gripped>>,
     /// the node last clicked in the view, and where: of a `repeat`'s copies,
     /// the one the handles stand at
     clicked: Option<(Place, Vec3)>,
@@ -1412,6 +1423,7 @@ impl App {
             gesture: None,
             tool: Tool::default(),
             hold: None,
+            gripped: Default::default(),
             clicked: None,
             repeat: None,
             placed: Default::default(),
@@ -3681,6 +3693,21 @@ impl App {
         self.clicked.as_ref().filter(|c| self.sel.has(c.0.0, &c.0.1)).map(|c| c.1)
     }
 
+    /// What the handles have hold of with several selected.
+    fn grip(&self) -> Option<std::rc::Rc<Grip>> {
+        let Selection::Several(places) = &self.sel else { return None };
+        let near = self.near();
+        let mut last = self.gripped.borrow_mut();
+        match &*last {
+            Some(g) if g.version == self.doc.version && g.near == near && g.sel == self.sel => g.grip.clone(),
+            _ => {
+                let grip = Grip::of(self.doc.objects(), places, near).map(std::rc::Rc::new);
+                *last = Some(Gripped { version: self.doc.version, sel: self.sel.clone(), near, grip: grip.clone() });
+                grip
+            }
+        }
+    }
+
     /// The selection's handles: arrows along x, y and z from its position (of
     /// several, from the middle of theirs), about 80 points long however far
     /// away it is. A part has them along the axes of what it is in. Terrain,
@@ -3694,8 +3721,8 @@ impl App {
                 let r = stand.frame.turned();
                 (stand.frame.point(self.position_of(&at)), r, r.mul(self.rotation_of(&at)))
             }
-            Selection::Several(places) => {
-                let g = Grip::of(self.doc.objects(), places, self.near())?;
+            Selection::Several(_) => {
+                let g = self.grip()?;
                 (g.middle(), g.frame.turned(), g.frame.turned())
             }
         };
@@ -3987,9 +4014,7 @@ impl App {
         let painter = ui.painter_at(self.view_rect);
         // several: a dot at each, so that what is hidden behind another, or
         // too small for its outline, shows as one of them
-        if let Selection::Several(places) = &self.sel
-            && let Some(g) = Grip::of(self.doc.objects(), places, self.near())
-        {
+        if let Some(g) = self.grip() {
             for p in g.points().into_iter().filter_map(|p| self.to_screen(p)) {
                 painter.circle(p, 3.0, style::ACCENT, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)));
             }

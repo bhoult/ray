@@ -610,7 +610,8 @@ impl App {
 
     /// What `line` works on: what is selected and has handles, each once.
     pub(super) fn in_line(&self) -> Vec<Place> {
-        several::Grip::of(self.doc.objects(), &self.sel.places(), None).map(|g| g.places()).unwrap_or_default()
+        let one = || several::Grip::of(self.doc.objects(), &self.sel.places(), None).map(std::rc::Rc::new);
+        self.grip().or_else(one).map(|g| g.places()).unwrap_or_default()
     }
 
     pub(super) fn line_up(&mut self, line: Line) {
@@ -705,7 +706,7 @@ impl App {
         let (mut open, mut go) = (true, false);
         egui::Window::new("Repeat").open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
             ui.set_width(320.0);
-            style::note(ui, format!("A row of {what}: copies, each further than the last by the offset. (Modifiers > repeat makes endless copies that stay alike; these are objects of their own.)"));
+            style::note(ui, format!("Copies of {what} in a row, each further than the last by the offset. They are objects of their own. (For endless ones that stay alike: Wrap in > repeat.)"));
             ui.add_space(4.0);
             style::props(ui, "repeat", |ui| {
                 style::row(ui, "copies", "How many are added.", |ui| ui.add(egui::DragValue::new(&mut r.copies).range(1..=several::MOST_COPIES).speed(0.1)));
