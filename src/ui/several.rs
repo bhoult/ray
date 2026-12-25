@@ -153,7 +153,7 @@ fn type_of(n: &Value) -> &str {
     n.get("type").and_then(Value::as_str).unwrap_or("")
 }
 
-fn node<'a>(objects: &'a [Value], at: &Place) -> Option<&'a Value> {
+pub fn node<'a>(objects: &'a [Value], at: &Place) -> Option<&'a Value> {
     at.1.iter().try_fold(objects.get(at.0)?, |n, &k| doc::child(n, k))
 }
 
@@ -470,7 +470,7 @@ fn shift(n: &mut Value, frame: &Frame, d: V3) {
 
 /// The frame of the node at `at` (inside a twist or a bend, as if it were
 /// straight).
-fn frame_of(objects: &[Value], at: &Place) -> Frame {
+pub fn frame_of(objects: &[Value], at: &Place) -> Frame {
     let mut frame = Frame::WORLD;
     let mut n = objects.get(at.0);
     for &k in &at.1 {
@@ -527,12 +527,19 @@ pub fn duplicate(objects: &[Value], places: &[Place], by: V3) -> Option<Done> {
     copies(objects, places, 1, by, false)
 }
 
-/// The most copies `repeat` makes of anything at once.
-pub const MOST_COPIES: usize = 500;
+/// The most copies `repeat` makes of one thing, and of all together.
+const MOST_COPIES: usize = 500;
+pub const MOST_MADE: usize = 2000;
+
+/// How many copies of each of `n` things `repeat` makes at most. (Five
+/// hundred of each of all the objects of a large scene were 800 000.)
+pub fn most_copies(n: usize) -> usize {
+    (MOST_MADE / n.max(1)).clamp(1, MOST_COPIES)
+}
 
 /// A row of them: `times` copies, each `by` further than the last.
 pub fn repeat(objects: &[Value], places: &[Place], times: usize, by: V3) -> Option<Done> {
-    copies(objects, places, times.clamp(1, MOST_COPIES), by, true)
+    copies(objects, places, times.clamp(1, most_copies(there(objects, places).len())), by, true)
 }
 
 /// What a node has from what it is in, where it has none of its own.
@@ -655,6 +662,18 @@ fn hiding(objects: &[Value], places: &[Place]) -> Vec<Place> {
 
 fn is(n: Option<&Value>, key: &str) -> bool {
     n.and_then(|n| n.get(key)).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// Whether the node at `at` is held in place: locked itself, or something
+/// it is in is.
+pub fn held(objects: &[Value], at: &Place) -> bool {
+    (0..=at.1.len()).any(|k| is(node(objects, &(at.0, at.1[..k].to_vec())), "locked"))
+}
+
+/// Every object of the list that shows. (Hidden with the rest and shown
+/// again, those that were hidden before would show too.)
+pub fn all(objects: &[Value]) -> Vec<Place> {
+    (0..objects.len()).filter(|&i| !is(objects.get(i), "disabled")).map(|i| (i, vec![])).collect()
 }
 
 /// Whether every one of them is hidden, so that they are to be shown.
@@ -985,24 +1004,26 @@ impl Grip {
     }
 }
 
-/// Moves a list of objects to be pasted aside, all of them by the same way,
-/// until none stands where one of `objects` stands; they are named copies
-/// then. (Each moved on its own, two copied side by side came down one on the
-/// other's place.)
+/// Of a list of objects to be pasted, moves those aside that would stand
+/// where one of `objects` stands, all of them by the same way, until none
+/// stands where another does; they are named copies then. (Each moved on its
+/// own, two copied side by side came down one on the other's place.) The
+/// others come back where they were: with one of ten copied still there, the
+/// nine that were deleted since are put back as they stood.
 pub fn aside(nodes: &mut [Value], objects: &[Value]) {
     let taken: Vec<V3> = objects.iter().map(|n| pose(n).0).collect();
     let at: Vec<V3> = nodes.iter().map(|n| pose(n).0).collect();
-    let mut by = 0;
     let off = |k: i32| [0.6 * k as f64, 0.0, 0.6 * k as f64];
     let same = |a: V3, b: V3| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-4);
-    while by < 10_000 && at.iter().any(|p| taken.iter().any(|t| same(add(*p, off(by)), *t))) {
+    let there = |p: V3| taken.iter().any(|t| same(p, *t));
+    let (go, stay): (Vec<usize>, Vec<usize>) = (0..nodes.len()).partition(|&i| there(at[i]));
+    let mut by = 1;
+    while by < 10_000 && go.iter().map(|&i| add(at[i], off(by))).any(|p| there(p) || stay.iter().any(|&j| same(p, at[j]))) {
         by += 1;
     }
-    if by > 0 {
-        for n in nodes {
-            shift(n, &Frame::WORLD, off(by));
-            rename(n, None);
-        }
+    for i in go {
+        shift(&mut nodes[i], &Frame::WORLD, off(by));
+        rename(&mut nodes[i], None);
     }
 }
 
@@ -1407,6 +1428,47 @@ mod tests {
         let mut elsewhere = vec![json!({ "type": "box", "name": "b", "position": [9, 9, 9] })];
         aside(&mut elsewhere, &o);
         assert_eq!(elsewhere[0].to_string(), r#"{"type":"box","name":"b","position":[9,9,9]}"#);
+        // one of them there still: that one goes aside, not onto another of
+        // them, and the rest come back where they were, by their names
+        let was = [json!({ "type": "box", "name": "b", "position": [9, 9, 9] }), json!({ "type": "box", "name": "a", "position": [0, 1, 0] }), json!({ "type": "box", "name": "c", "position": [1.2, 1, 1.2] })];
+        let mut some = was.to_vec();
+        aside(&mut some, &o);
+        assert_eq!((&some[0], &some[2]), (&was[0], &was[2]));
+        assert_eq!((&some[1]["position"], &some[1]["name"]), (&json!([1.8, 1.0, 1.8]), &json!("a copy")));
+    }
+
+    /// However many are selected, Repeat makes no more than a scene can hold.
+    #[test]
+    fn repeat_has_an_end() {
+        let many = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({ "type": "box", "position": [i, 0, 0] })).collect() };
+        for (n, times, want) in [(1, 9000, 500), (4, 500, 2000), (3, 9000, 1500), (7, 500, 1995), (1600, 500, 1600), (1, 7, 7)] {
+            let o = many(n);
+            let places: Vec<Place> = (0..n).map(|i| (i, vec![])).collect();
+            assert_eq!(repeat(&o, &places, times, [0.0, 1.0, 0.0]).unwrap().objects.len(), n + want, "{n} things, {times} times");
+        }
+    }
+
+    /// What a lock holds: the node, and all that is in it.
+    #[test]
+    fn a_lock_holds_what_is_in_it() {
+        let o = vec![
+            json!({ "type": "group", "locked": true, "children": [{ "type": "group", "children": [{ "type": "box" }] }] }),
+            json!({ "type": "group", "children": [{ "type": "box", "locked": true }, { "type": "union", "children": [{ "type": "box" }] }] }),
+        ];
+        for (at, want) in [((0, vec![]), true), ((0, vec![0]), true), ((0, vec![0, 0]), true), ((1, vec![]), false), ((1, vec![0]), true), ((1, vec![1, 0]), false)] {
+            assert_eq!(held(&o, &at), want, "{at:?}");
+        }
+    }
+
+    /// All are all that show: hidden and shown again, the scene is as it was.
+    #[test]
+    fn all_leaves_the_hidden_ones_out() {
+        let o = vec![json!({ "type": "plane" }), json!({ "type": "box", "disabled": true }), json!({ "type": "sphere", "disabled": false })];
+        assert_eq!(all(&o), [(0, vec![]), (2, vec![])]);
+        let sel = Selection::of(all(&o));
+        let hidden = hide(&o, &sel).unwrap();
+        let shown = hide(&hidden.objects, &sel).unwrap();
+        assert_eq!(shown.objects[1], o[1]);
     }
 
     /// A part copied on its own stands where it was seen, in the colour it

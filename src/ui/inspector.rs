@@ -557,6 +557,13 @@ fn outline_rows(objects: &[Value], is_open: &dyn Fn(usize, &[usize]) -> bool) ->
     out
 }
 
+/// The rows of the object list a click can take in a run of them (not the
+/// modifiers', which go with their shapes), and whether it does: with a
+/// filter those it found, not what is there to show what they are in.
+fn to_take(rows: &[OutlineRow], filtering: bool) -> Vec<(doc::Place, bool)> {
+    rows.iter().filter(|r| r.whole.is_some()).map(|r| ((r.top, r.path.clone()), r.found || !filtering)).collect()
+}
+
 /// The node whose row the node at `path` of `objects[top]` shows under in
 /// the object list (its doc path; none for a row at the top): a modifier's
 /// is what it modifies, its child; anything else's is the node above the
@@ -893,8 +900,7 @@ impl App {
             // picked last to this one
             let m = ctx.input(|i| i.modifiers);
             self.sel = if m.shift && m.command {
-                let rows: Vec<doc::Place> = rows.iter().filter(|r| r.whole.is_some()).map(|r| (r.top, r.path.clone())).collect();
-                let more = super::arrange::between(&rows, last.as_ref(), &at);
+                let more = super::arrange::between(&to_take(&rows, filtering), last.as_ref(), &at);
                 Selection::of(self.sel.places().into_iter().filter(|p| *p != at).chain(more.into_iter().filter(|p| *p != at)).chain([at.clone()]).collect())
             } else if m.shift || m.command {
                 self.sel.toggled(at)
@@ -1780,6 +1786,12 @@ mod tests {
         assert_eq!(names("box"), vec![row("lamp", false), row("shade", true), row("pair", false), row("box", true), row("crate", true)]);
         assert!(names("nothing").is_empty());
         assert_eq!(names("").len(), all().len());
+        // all from one that was found to another: those found, not the lamp
+        // and the pair, which only show what they are in
+        let found = |r: &OutlineRow| Some(r.name == "shade" || r.name == "ball two");
+        let (rows, last, to) = (outline_matching(all(), &found), (1, vec![0]), (2, vec![1]));
+        assert_eq!(super::super::arrange::between(&to_take(&rows, true), Some(&last), &to), [last.clone(), to.clone()]);
+        assert_eq!(super::super::arrange::between(&to_take(&all(), false), Some(&last), &to), [last, (1, vec![1, 0]), (2, vec![])]);
     }
 
     /// The object list's tree: every object; under an open one its parts

@@ -4,18 +4,16 @@
 //! up, and the panel that says what is selected.
 
 use super::actions::{self, Act};
-use super::doc::{Place, Selection};
+use super::doc::{self, Place, Selection};
 use super::icons::{self, Icon};
+use super::measure::{self, Found, Measured, Time};
 use super::several::{self, Done};
 use super::{App, Gesture, Hold, emitter, physics, style};
 use crate::math::{Aabb, Vec3};
-use crate::render::trace;
-use crate::scene::{Scene, TerrainCache};
-use crate::settings::Settings;
-use crate::simd::{F8, M8, V8};
+use crate::scene::Scene;
 use eframe::egui;
 use rayon::prelude::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -60,225 +58,6 @@ pub const LINES: [(Line, &str, &str); 12] = [
 pub struct Repeat {
     copies: usize,
     by: [f64; 3],
-}
-
-/// Points of a surface looked at along each side of what is measured, before
-/// the best of them is looked at more closely.
-const GRID: usize = 25;
-
-/// How far down something to stand on is looked for, metres.
-const DOWN: f32 = 1000.0;
-
-/// How far from each of `from` along `d` the surface is whose distance `dist`
-/// gives (8 at a time; from inside it, back to where it ends): infinity where
-/// there is none within `most`. Found to within `eps` (see `fine`).
-fn hits(from: &[Vec3], d: Vec3, most: f32, eps: f32, dist: &mut dyn FnMut(V8) -> F8) -> Vec<f32> {
-    let mut out = Vec::with_capacity(from.len());
-    for eight in from.chunks(8) {
-        let p = |i: usize| eight[i.min(eight.len() - 1)];
-        let mut t = [0.0f32; 8];
-        let mut done = [false; 8];
-        let mut last = [f32::INFINITY; 8];
-        for _ in 0..400 {
-            let at: [Vec3; 8] = std::array::from_fn(|i| p(i) + d * t[i]);
-            let h = dist(V8::new(F8::from_array(at.map(|p| p.x)), F8::from_array(at.map(|p| p.y)), F8::from_array(at.map(|p| p.z))));
-            for i in 0..8 {
-                let h = h.lane(i);
-                if done[i] {
-                    continue;
-                }
-                last[i] = h.abs();
-                if !h.is_finite() || t[i] > most {
-                    (t[i], done[i]) = (f32::INFINITY, true);
-                } else if h.abs() < eps {
-                    done[i] = true;
-                } else {
-                    t[i] += h * 0.9;
-                }
-            }
-            if done.iter().all(|d| *d) {
-                break;
-            }
-        }
-        // (one still on its way: as good as there, or along a surface)
-        out.extend((0..eight.len()).map(|i| if done[i] || last[i] < eps * 50.0 { t[i] } else { f32::INFINITY }));
-    }
-    out
-}
-
-/// How closely a surface of what is in `b` can be found: a hundred thousandth
-/// of its size, and no closer than its numbers are told apart that far out.
-fn fine(b: &Aabb) -> f32 {
-    b.size().max_comp().max(1e-9) * 1e-5 + b.min.abs().max(b.max.abs()).max_comp() * 5e-7
-}
-
-/// The least of `f` over the rectangle from `lo` to `hi`: on a grid, then
-/// closer and closer round the best of it. (The lowest point of a ball lies
-/// between any grid's.)
-fn least(lo: [f32; 2], hi: [f32; 2], f: &mut dyn FnMut(&[[f32; 2]]) -> Vec<f32>) -> f32 {
-    let size = [hi[0] - lo[0], hi[1] - lo[1]];
-    let mut best = (f32::INFINITY, [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5]);
-    // (a hair inside the edge: along the edge itself a ray may miss)
-    let within = |c: [f32; 2]| -> [f32; 2] { std::array::from_fn(|i| c[i].clamp(lo[i] + size[i] * 1e-4, hi[i] - size[i] * 1e-4)) };
-    let mut look = |points: Vec<[f32; 2]>, best: &mut (f32, [f32; 2])| {
-        for (v, p) in f(&points).into_iter().zip(points) {
-            if v < best.0 {
-                *best = (v, p);
-            }
-        }
-    };
-    let n = GRID - 1;
-    let share = |k: usize| k as f32 / n as f32;
-    look((0..GRID * GRID).map(|k| within([lo[0] + size[0] * share(k % GRID), lo[1] + size[1] * share(k / GRID)])).collect(), &mut best);
-    let mut step = [size[0] / n as f32, size[1] / n as f32];
-    for _ in 0..8 {
-        if !best.0.is_finite() {
-            break;
-        }
-        step = step.map(|s| s * 0.45);
-        let c = best.1;
-        look((0..25).map(|k| within([c[0] + step[0] * (k % 5) as f32 - step[0] * 2.0, c[1] + step[1] * (k / 5) as f32 - step[1] * 2.0])).collect(), &mut best);
-    }
-    best.0
-}
-
-/// Things standing where they do, compiled on their own to be measured: each
-/// by its place among the selection's.
-struct Measured {
-    scene: Scene,
-    places: Vec<Place>,
-}
-
-impl Measured {
-    /// Those of `places` that can be moved.
-    fn of(d: &Value, objects: &[Value], places: Vec<Place>) -> Option<Measured> {
-        let nodes = several::on_their_own(objects, &places);
-        if nodes.len() != places.len() {
-            return None;
-        }
-        let nodes: Vec<Value> = nodes
-            .into_iter()
-            .map(|mut n| {
-                // (hidden, it has its size all the same)
-                if let Some(o) = n.as_object_mut() {
-                    o.shift_remove("disabled");
-                }
-                n
-            })
-            .collect();
-        let v = json!({ "materials": d.get("materials").cloned().unwrap_or_else(|| json!({})), "objects": nodes });
-        Some(Measured { scene: Scene::from_value_least(&v, &mut TerrainCache::default()).ok()?, places })
-    }
-
-    /// The compiled objects of the `k`th.
-    fn parts(&self, k: usize) -> Vec<usize> {
-        (0..self.scene.objects.len()).filter(|&i| self.scene.objects[i].doc_index == k).collect()
-    }
-
-    /// The boxes the `k`th is within.
-    fn bounds(&self, k: usize) -> Option<Aabb> {
-        let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == k).map(|v| v.aabb);
-        self.parts(k).into_iter().map(|i| self.scene.objects[i].aabb).chain(clouds).reduce(|a, b| a.union(b)).filter(|b| b.is_finite() && !b.is_empty())
-    }
-
-    /// From where to where the `k`th reaches along `axis`. (Looked for: the
-    /// box of a ball in something turned is that of a turned box's corners.)
-    fn reach(&self, s: &Settings, k: usize, axis: usize) -> Option<(f32, f32)> {
-        let b = self.bounds(k)?;
-        let parts = self.parts(k);
-        let (lo, hi) = (b.min.get(axis), b.max.get(axis));
-        // (a cloud is its box)
-        if self.scene.volumes.iter().any(|v| v.doc_index == k) {
-            return Some((lo, hi));
-        }
-        let size = b.size().max_comp().max(1e-9);
-        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-        let end = |plus: bool| {
-            let (start, way) = if plus { (hi + size * 0.01, -1.0) } else { (lo - size * 0.01, 1.0) };
-            let t = crate::render::query(&self.scene, s, |ctx, regs| {
-                let mut d = [0.0; 3];
-                d[axis] = way;
-                least([b.min.get(u), b.min.get(v)], [b.max.get(u), b.max.get(v)], &mut |points| {
-                    let from: Vec<Vec3> = points
-                        .iter()
-                        .map(|p| {
-                            let mut a = [0.0; 3];
-                            (a[axis], a[u], a[v]) = (start, p[0], p[1]);
-                            Vec3::from_array(a)
-                        })
-                        .collect();
-                    hits(&from, Vec3::from_array(d), hi - lo + size * 0.03, fine(&b), &mut |p| parts_dist(ctx, regs, &parts, p))
-                })
-            });
-            // (nothing met: its box)
-            if t.is_finite() { start + way * t } else if plus { hi } else { lo }
-        };
-        Some((end(false), end(true)))
-    }
-}
-
-/// The distance at `p` to the nearest of the compiled objects `parts`, as far
-/// as a ray may safely step.
-fn parts_dist(ctx: &crate::render::Ctx, regs: &mut crate::render::vm::Regs, parts: &[usize], p: V8) -> F8 {
-    parts.iter().fold(F8::splat(1e6), |best, &i| {
-        let d = trace::object_dist(ctx, regs, i, p, p - V8::splat(ctx.anchor), best, M8::from_bits(0), false);
-        best.min(d * ctx.scene.objects[i].step.clamp(0.05, 1.0))
-    })
-}
-
-/// How far down the `k`th of `m`, whose underside is at `lo`, can go before it
-/// meets what `dist` gives the distance to: less than nothing where it is sunk
-/// in it. Infinity: there is nothing below it.
-fn gap(m: &Measured, k: usize, s: &Settings, lo: f32, dist: &mut dyn FnMut(V8) -> F8) -> f32 {
-    let Some(b) = m.bounds(k) else { return f32::INFINITY };
-    let parts = m.parts(k);
-    let size = b.size().max_comp().max(1e-9);
-    let (under, middle, eps) = (lo - size * 0.01, (lo + b.max.y) * 0.5, fine(&b));
-    crate::render::query(&m.scene, s, |ctx, regs| {
-        least([b.min.x, b.min.z], [b.max.x, b.max.z], &mut |points| {
-            let mut out = vec![f32::INFINITY; points.len()];
-            let from: Vec<Vec3> = points.iter().map(|p| Vec3::new(p[0], under, p[1])).collect();
-            // (a cloud's underside is its box's)
-            let up = if parts.is_empty() { vec![lo - under; points.len()] } else { hits(&from, Vec3::Y, b.max.y - under + size * 0.02, eps, &mut |p| parts_dist(ctx, regs, &parts, p)) };
-            // (what is below is looked for only where there is an underside)
-            let there: Vec<usize> = (0..points.len()).filter(|&i| up[i].is_finite()).collect();
-            let from: Vec<Vec3> = there.iter().map(|&i| Vec3::new(points[i][0], middle, points[i][1])).collect();
-            for (i, down) in there.into_iter().zip(hits(&from, -Vec3::Y, DOWN, eps, dist)) {
-                out[i] = (under + up[i]) - (middle - down);
-            }
-            out
-        })
-    })
-}
-
-/// How far down each of `m` goes to stand on what is below it in `scene`
-/// (whose objects `own` are the selection's, and count for nothing), or on one
-/// of the others set down before it: less than nothing, up, for what is sunk
-/// in the ground. None: there is nothing below it.
-fn settle(m: &Measured, scene: &Scene, own: &[u32], s: &Settings) -> Vec<Option<f32>> {
-    let found: Vec<Option<(f32, f32)>> = (0..m.places.len())
-        .into_par_iter()
-        .map(|k| {
-            let lo = m.reach(s, k, 1)?.0;
-            Some((lo, crate::render::query(scene, s, |ctx, regs| gap(m, k, s, lo, &mut |p| trace::dist_query(ctx, regs, p, 4.0, M8::from_bits(0), own).0))))
-        })
-        .collect();
-    // the lowest first: what stands on it comes down onto it
-    let mut order: Vec<(usize, f32, f32, Aabb)> = found.into_iter().enumerate().filter_map(|(k, f)| f.and_then(|(lo, gap)| Some((k, lo, gap, m.bounds(k)?)))).collect();
-    order.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let mut out: Vec<Option<f32>> = vec![None; m.places.len()];
-    for (n, &(k, lo, mut by, b)) in order.iter().enumerate() {
-        for &(j, _, _, below) in &order[..n] {
-            // (one of them below it, by where that is now)
-            if b.min.x < below.max.x && below.min.x < b.max.x && b.min.z < below.max.z && below.min.z < b.max.z {
-                let parts = m.parts(j);
-                let down = V8::splat(Vec3::Y * out[j].unwrap_or(0.0));
-                by = by.min(crate::render::query(&m.scene, s, |ctx, regs| gap(m, k, s, lo, &mut |p| parts_dist(ctx, regs, &parts, p + down))));
-            }
-        }
-        out[k] = by.is_finite().then_some(by);
-    }
-    out
 }
 
 impl App {
@@ -365,12 +144,17 @@ impl App {
 
     /// `carry_out`, and says what was done, and to how many it was not.
     fn carry_out_and_say(&mut self, done: Option<Done>, nothing: &str, why_left: &str) -> bool {
+        self.carry_out_saying(done, nothing, why_left, "")
+    }
+
+    /// `carry_out_and_say`, with a `note` of how it was done.
+    fn carry_out_saying(&mut self, done: Option<Done>, nothing: &str, why_left: &str, note: &str) -> bool {
         let Some(done) = done else {
             self.say(nothing);
             return false;
         };
         let left = if done.left > 0 { format!("; {} stayed: {why_left}", done.left) } else { String::new() };
-        let what = format!("{}{left}", done.name);
+        let what = format!("{}{left}{note}", done.name);
         let did = self.carry_out(done);
         if did {
             self.say(what);
@@ -411,15 +195,54 @@ impl App {
     }
 
     pub(super) fn group(&mut self) {
-        match several::group(self.doc.objects(), &self.sel.places()) {
-            Ok(done) => _ = self.carry_out_and_say(Some(done), "", ""),
-            Err(why) => self.say(format!("not grouped: {why}")),
+        let done = match several::group(self.doc.objects(), &self.sel.places()) {
+            Ok(done) => done,
+            Err(why) => return self.say(format!("not grouped: {why}")),
+        };
+        // (what was falling falls on as the group, with the speed they had
+        // between them; each on its own is no object any more, and the group
+        // hung in the air)
+        let (mut mass, mut speed) = (0.0, Vec3::ZERO);
+        for b in self.world.bodies.iter().filter(|b| done.from.get(b.top) == Some(&None)) {
+            (mass, speed) = (mass + b.mass, speed + b.v * b.mass);
+        }
+        if self.carry_out_and_say(Some(done), "", "")
+            && mass > 0.0
+            && let Selection::Node { top, .. } = self.sel
+        {
+            self.fall_on(top, speed / mass);
         }
     }
 
     pub(super) fn take_apart(&mut self) {
         let done = several::ungroup(self.doc.objects(), &self.sel.places());
-        self.carry_out_and_say(done, "no group is selected", "no groups");
+        // (and the members of one that was falling fall on)
+        let mut falling = Vec::new();
+        if let Some(done) = &done {
+            let mut next = 0;
+            for (top, to) in done.from.iter().enumerate() {
+                let n = if to.is_some() { 1 } else { self.doc.node(top, &[]).map_or(0, |n| doc::children(n).len()) };
+                if to.is_none()
+                    && let Some(i) = self.world.find(top)
+                {
+                    falling.extend((next..next + n).map(|t| (t, self.world.bodies[i].v)));
+                }
+                next += n;
+            }
+        }
+        if self.carry_out_and_say(done, "no group is selected", "no groups") {
+            for (top, v) in falling {
+                self.fall_on(top, v);
+            }
+        }
+    }
+
+    /// Sets `top` falling, at the speed `v`.
+    fn fall_on(&mut self, top: usize, v: Vec3) {
+        self.refresh_body(top);
+        if let Some(i) = self.world.find(top) {
+            self.world.bodies[i].v = v;
+        }
     }
 
     pub(super) fn hide_selected(&mut self) {
@@ -603,11 +426,6 @@ impl App {
         Measured::of(&self.doc.v, self.doc.objects(), places)
     }
 
-    /// Whether the node at `at` is held in place.
-    fn held(&self, at: &Place) -> bool {
-        self.doc.node(at.0, &at.1).and_then(|n| n.get("locked")).and_then(Value::as_bool) == Some(true)
-    }
-
     /// What `line` works on: what is selected and has handles, each once.
     pub(super) fn in_line(&self) -> Vec<Place> {
         let one = || several::Grip::of(self.doc.objects(), &self.sel.places(), None).map(std::rc::Rc::new);
@@ -621,8 +439,12 @@ impl App {
             return self.say(line.why_not());
         }
         let Some(m) = self.measured(places) else { return self.say("these cannot be measured") };
-        let spans: Vec<Option<(f32, f32)>> = (0..m.places.len()).into_par_iter().map(|k| m.reach(&self.settings, k, axis)).collect();
-        let (places, spans): (Vec<Place>, Vec<(f64, f64)>) = m.places.into_iter().zip(spans).filter_map(|(p, s)| s.map(|s| (p, (s.0 as f64, s.1 as f64)))).unzip();
+        let time = Time::from_now();
+        let found: Vec<Option<Found<(f32, f32)>>> = (0..m.places.len()).into_par_iter().map(|k| m.reach(&self.settings, k, axis, &time)).collect();
+        let about = found.iter().flatten().filter(|f| !f.known).count();
+        // (nearer than they can be measured is in line)
+        let least = (0..m.places.len()).map(|k| m.fine(k) * 4.0).fold(1e-5, f32::max) as f64;
+        let (places, spans): (Vec<Place>, Vec<(f64, f64)>) = m.places.into_iter().zip(found).filter_map(|(p, f)| f.map(|f| (p, (f.is.0 as f64, f.is.1 as f64)))).unzip();
         let by = match line {
             Line::Up(_, side) => several::line_up(&spans, side),
             Line::Space(_) => several::space_out(&spans),
@@ -633,24 +455,30 @@ impl App {
             let mut d = [0.0; 3];
             // (to a hundredth of a millimetre: what is in line already stays)
             d[axis] = (by * 1e5).round() / 1e5;
-            if d[axis] == 0.0 {
+            if d[axis].abs() < least {
                 continue;
             }
             // (what is locked is measured with the rest, and stays)
-            if self.held(p) { left += 1 } else { moves.push((p.clone(), d)) }
+            if several::held(self.doc.objects(), p) { left += 1 } else { moves.push((p.clone(), d)) }
         }
         let name = format!("{} {}", if matches!(line, Line::Up(..)) { "line up" } else { "space out" }, several::said(self.doc.objects(), &places));
-        self.put_there(&moves, name, left, "in line already");
+        self.put_there(&moves, name, left, "in line already", about);
     }
 
     /// Moves each of `moves` as one step, and leaves it where it is put.
-    fn put_there(&mut self, moves: &[(Place, [f64; 3])], name: String, left: usize, nothing: &str) {
+    /// `about`: so many of them could not be measured in their time.
+    fn put_there(&mut self, moves: &[(Place, [f64; 3])], name: String, left: usize, nothing: &str, about: usize) {
         let mut done = several::moved(self.doc.objects(), &self.sel, moves, name);
         if let Some(d) = &mut done {
             d.left = left;
         }
         let nothing = if left > 0 { "it is locked (Ctrl+L unlocks it)" } else { nothing };
-        if self.carry_out_and_say(done, nothing, "locked") {
+        let note = match about {
+            0 => String::new(),
+            1 if moves.len() == 1 => "; only about there: it takes too long to measure".into(),
+            n => format!("; {n} only about there: they take too long to measure"),
+        };
+        if self.carry_out_saying(done, nothing, "locked", &note) {
             let tops: HashSet<usize> = moves.iter().map(|m| m.0.0).collect();
             self.world.bodies.retain(|b| !tops.contains(&b.top));
             self.placed.0.extend(tops);
@@ -669,22 +497,25 @@ impl App {
             return self.say("the ground is what things are set down on");
         }
         // (what is locked stays, and is something to stand on)
-        let (still, whole): (Vec<Place>, Vec<Place>) = whole.into_iter().partition(|p| self.held(p));
+        let (still, whole): (Vec<Place>, Vec<Place>) = whole.into_iter().partition(|p| several::held(objects, p));
         let Some(m) = self.measured(whole) else { return self.say("these cannot be measured") };
         // what they are now, and the emitters' copies in flight, is nothing
         // to stand on
-        let own: Vec<u32> = (0..self.scene.objects.len())
-            .filter(|&i| {
-                let o = &self.scene.objects[i];
-                o.doc_index >= emitter::BASE || m.places.iter().any(|(top, sub)| *top == o.doc_index && o.path.starts_with(sub))
-            })
-            .map(|i| i as u32)
-            .collect();
-        let gaps = settle(&m, &self.scene, &own, &self.settings);
-        let moves: Vec<(Place, [f64; 3])> = m.places.iter().zip(&gaps).filter_map(|(p, g)| Some((p.clone(), [0.0, -(*g)? as f64, 0.0]))).filter(|m| m.1[1].abs() > 2e-5).collect();
-        let name = format!("set down {}", several::said(self.doc.objects(), &m.places));
-        let nothing = if gaps.iter().all(Option::is_none) { "there is nothing below to set it down on" } else { "it stands on something already" };
-        self.put_there(&moves, name, still.len(), nothing);
+        let own: Vec<bool> = self.scene.objects.iter().map(|o| o.doc_index >= emitter::BASE || m.places.iter().any(|(top, sub)| *top == o.doc_index && o.path.starts_with(sub))).collect();
+        let gaps = measure::settle(&m, &self.scene, objects, &own, &self.settings, &Time::from_now());
+        // (what stands but for a hair is left as it is written)
+        let least = |k: usize| m.bounds(k).map_or(0.0, |b| measure::still(b.size().max_comp()));
+        let moves: Vec<(Place, [f64; 3])> = (0..gaps.len()).filter_map(|k| gaps[k].filter(|g| g.is.abs() > least(k)).map(|g| (m.places[k].clone(), [0.0, -g.is as f64, 0.0]))).collect();
+        let about = gaps.iter().flatten().filter(|g| !g.known).count();
+        let name = format!("set down {}", several::said(objects, &m.places));
+        let nothing = if gaps.iter().all(Option::is_none) {
+            "there is nothing below to set it down on"
+        } else if about > 0 {
+            "not set down: it takes too long to measure"
+        } else {
+            "it stands on something already"
+        };
+        self.put_there(&moves, name, still.len(), nothing, about);
     }
 
     /// The Repeat window as it opens: a few copies side by side along x.
@@ -703,13 +534,15 @@ impl App {
             return;
         }
         let what = several::said(self.doc.objects(), &self.sel.places());
+        let most = several::most_copies(self.sel.places().len());
+        r.copies = r.copies.min(most);
         let (mut open, mut go) = (true, false);
         egui::Window::new("Repeat").open(&mut open).collapsible(false).resizable(false).pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center()).show(ctx, |ui| {
             ui.set_width(320.0);
             style::note(ui, format!("Copies of {what} in a row, each further than the last by the offset. They are objects of their own. (For endless ones that stay alike: Wrap in > repeat.)"));
             ui.add_space(4.0);
             style::props(ui, "repeat", |ui| {
-                style::row(ui, "copies", "How many are added.", |ui| ui.add(egui::DragValue::new(&mut r.copies).range(1..=several::MOST_COPIES).speed(0.1)));
+                style::row(ui, "copies", &format!("How many are added of each: {most} at most (no more than {} objects at once).", several::MOST_MADE), |ui| ui.add(egui::DragValue::new(&mut r.copies).range(1..=most).speed(0.1)));
                 style::row(ui, "offset", "How far each copy is from the one before, in metres along x, y and z.", |ui| {
                     ui.horizontal(|ui| {
                         for (v, name) in r.by.iter_mut().zip(["x ", "y ", "z "]) {
@@ -821,18 +654,41 @@ impl App {
 const ROWS: usize = 8;
 
 /// The rows of the object list from the one picked last to `to`, for a click
-/// that takes all between (Ctrl + Shift): `rows` as they show, without what
-/// stands under another of them.
-pub fn between(rows: &[Place], from: Option<&Place>, to: &Place) -> Vec<Place> {
-    let at = |p: &Place| rows.iter().position(|r| r == p);
+/// that takes all between (Ctrl + Shift): `rows` as they show, each with
+/// whether it is one to take (one that a filter shows only for what is under
+/// it is not), without what stands under another of them.
+pub fn between(rows: &[(Place, bool)], from: Option<&Place>, to: &Place) -> Vec<Place> {
+    let at = |p: &Place| rows.iter().position(|r| r.0 == *p);
     let Some(b) = at(to) else { return vec![to.clone()] };
     let a = from.and_then(at).unwrap_or(b);
-    several::roots(rows[a.min(b)..=a.max(b)].to_vec())
+    several::roots(rows[a.min(b)..=a.max(b)].iter().filter(|r| r.1 || r.0 == *to).map(|r| r.0.clone()).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::TerrainCache;
+    use crate::settings::Settings;
+    use serde_json::json;
+    use std::time::{Duration, Instant};
+
+    /// (all the time there is: what is measured here is where, not how fast)
+    fn time() -> Time {
+        Time { one: Duration::from_secs(60), all: Instant::now() + Duration::from_secs(600) }
+    }
+
+    fn known<T: std::fmt::Debug>(f: Found<T>) -> T {
+        assert!(f.known, "{f:?}");
+        f.is
+    }
+
+    fn reach(m: &Measured, k: usize, axis: usize) -> Option<(f32, f32)> {
+        m.reach(&Settings::default(), k, axis, &time()).map(known)
+    }
+
+    fn settle(m: &Measured, scene: &Scene, below: &Value) -> Vec<Option<f32>> {
+        measure::settle(m, scene, below.as_array().map_or(&[], Vec::as_slice), &[], &Settings::default(), &time()).into_iter().map(|f| f.map(known)).collect()
+    }
 
     fn measured(objects: Value) -> Measured {
         let v = json!({ "objects": objects });
@@ -843,7 +699,6 @@ mod tests {
     /// How far a turned shape reaches is how far it does, not its turned box.
     #[test]
     fn things_are_measured_as_they_are() {
-        let s = Settings::default();
         let near = |a: Option<(f32, f32)>, b: (f32, f32)| {
             let a = a.unwrap();
             assert!((a.0 - b.0).abs() < 2e-4 && (a.1 - b.1).abs() < 2e-4, "{a:?}, not {b:?}");
@@ -857,22 +712,21 @@ mod tests {
         ]));
         for axis in 0..3 {
             let c = [3.0, 1.0, 0.0][axis];
-            near(m.reach(&s, 0, axis), (c - 0.5, c + 0.5));
+            near(reach(&m, 0, axis), (c - 0.5, c + 0.5));
         }
         let h = 30f32.to_radians().sin() + 0.5 * 30f32.to_radians().cos();
-        near(m.reach(&s, 1, 1), (1.0 - h, 1.0 + h));
+        near(reach(&m, 1, 1), (1.0 - h, 1.0 + h));
         let d = 2.0 / 2f32.sqrt();
-        near(m.reach(&s, 2, 0), (-1.0, d + 0.5));
-        near(m.reach(&s, 3, 0), (-1.0, 1.0));
-        near(m.reach(&s, 3, 1), (4.5, 5.5));
-        assert!(m.reach(&s, 4, 1).is_some_and(|r| r.0 > 30.0 && r.1 < 60.0));
+        near(reach(&m, 2, 0), (-1.0, d + 0.5));
+        near(reach(&m, 3, 0), (-1.0, 1.0));
+        near(reach(&m, 3, 1), (4.5, 5.5));
+        assert!(reach(&m, 4, 1).is_some_and(|r| r.0 > 30.0 && r.1 < 60.0));
     }
 
     /// Set down: onto the ground, onto a table, onto one another in the order
     /// they stand, and up out of the ground.
     #[test]
     fn things_are_set_down_on_what_is_below() {
-        let s = Settings::default();
         let below = json!([{ "type": "plane" }, { "type": "box", "size": [2, 0.2, 2], "position": [10, 1, 0] }, { "type": "sphere", "radius": 1, "position": [20, 1, 0] }]);
         let things = json!([
             { "type": "box", "position": [0, 3, 0] },
@@ -884,19 +738,243 @@ mod tests {
             { "type": "box", "position": [0, -3, 9] },
         ]);
         let scene = Scene::from_value(&json!({ "objects": below }), &mut TerrainCache::default()).unwrap();
-        let got = settle(&measured(things), &scene, &[], &s);
+        let got = settle(&measured(things), &scene, &below);
         let want = [Some(2.5), Some(2.65), Some(-0.3), Some(5.5), Some(3.5), Some(6.5), Some(-3.5)];
         for (g, w) in got.iter().zip(want) {
             assert!(g.is_some() == w.is_some() && (g.unwrap_or(0.0) - w.unwrap_or(0.0)).abs() < 1e-3, "{got:?}, not {want:?}");
         }
         // nothing below: nowhere to go
         let empty = Scene::from_value(&json!({ "objects": [{ "type": "sphere", "position": [50, 0, 0] }] }), &mut TerrainCache::default()).unwrap();
-        assert_eq!(settle(&measured(json!([{ "type": "box" }])), &empty, &[], &s), [None]);
+        assert_eq!(settle(&measured(json!([{ "type": "box" }])), &empty, &json!([{ "type": "sphere", "position": [50, 0, 0] }])), [None]);
+    }
+
+    /// How far down each of `things` goes to stand on `below` (whose list it
+    /// is, as in a scene of both).
+    fn set(things: Value, below: Value) -> Vec<Option<f32>> {
+        let scene = Scene::from_value(&json!({ "objects": below }), &mut TerrainCache::default()).unwrap();
+        settle(&measured(things), &scene, &below)
+    }
+
+    fn goes(what: &str, got: Vec<Option<f32>>, want: &[f32]) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.is_some_and(|g| (g - w).abs() < 5e-4), "{what}: {got:?}, not {want:?}");
+        }
+    }
+
+    /// What stands in a thing or on a low part of it is not under it: a
+    /// bookcase with a book on its low board, a slab with a post at one corner
+    /// and a crate loose on it. (Looked for from half the height of the thing,
+    /// they were: it went up onto them.)
+    #[test]
+    fn what_stands_in_a_thing_does_not_hold_it_up() {
+        let bookcase = |y: f32| {
+            json!([{ "type": "union", "position": [0, y, 0], "children": [
+                { "type": "box", "size": [0.04, 2, 0.3], "position": [-0.5, 1, 0] },
+                { "type": "box", "size": [0.04, 2, 0.3], "position": [0.5, 1, 0] },
+                { "type": "box", "size": [1, 0.04, 0.3], "position": [0, 0.18, 0] },
+                { "type": "box", "size": [1, 0.04, 0.3], "position": [0, 1.0, 0] },
+                { "type": "box", "size": [1, 0.04, 0.3], "position": [0, 1.98, 0] },
+            ]}])
+        };
+        let book = json!([{ "type": "plane" }, { "type": "box", "size": [0.05, 0.2, 0.15], "position": [0.1, 0.3, 0] }]);
+        goes("a bookcase that stands", set(bookcase(0.0), book.clone()), &[0.0]);
+        let slab = json!([{ "type": "union", "children": [
+            { "type": "box", "size": [2, 0.1, 2], "position": [0, 0.05, 0] },
+            { "type": "box", "size": [0.1, 1.5, 0.1], "position": [0.9, 0.75, 0.9] },
+        ]}]);
+        goes("a slab with a post", set(slab, json!([{ "type": "plane" }, { "type": "box", "size": [0.4, 0.4, 0.4], "position": [0, 0.3, 0] }])), &[0.0]);
+        // (the book itself comes down onto the board, not onto the ground)
+        goes("the book", set(json!([{ "type": "box", "size": [0.05, 0.2, 0.15], "position": [0.1, 0.5, 0] }]), json!([{ "type": "plane" }, bookcase(0.0)[0]])), &[0.2]);
+    }
+
+    /// What a thing touches at its side does not hold it: a wall flush with
+    /// it, a hair away, or a little way in it.
+    #[test]
+    fn a_wall_beside_a_thing_does_not_hold_it() {
+        for by in [0.0, 1e-4, -1e-4, 0.003, -0.05] {
+            let wall = json!({ "type": "box", "size": [0.2, 3, 3], "position": [0.6 + by, 1.5, 0] });
+            for ground in [json!({ "type": "plane" }), json!({ "type": "box", "size": [20, 1, 20], "position": [0, -0.5, 0] })] {
+                goes(&format!("a wall {by} away"), set(json!([{ "type": "box", "position": [0, 2, 0] }]), json!([ground, wall])), &[1.5]);
+                // sunk in the ground as well: up out of that, not up the wall
+                goes(&format!("sunk, a wall {by} away"), set(json!([{ "type": "box", "position": [0, 0.2, 0] }]), json!([ground, wall])), &[-0.3]);
+            }
+            // (the wall and the floor one shape)
+            let room = json!([{ "type": "union", "children": [{ "type": "box", "size": [6, 0.2, 6], "position": [0, -0.1, 0] }, { "type": "box", "size": [0.2, 3, 3], "position": [0.6 + by, 1.5, 0] }] }]);
+            goes(&format!("a room's wall {by} away"), set(json!([{ "type": "box", "position": [0, 2, 0] }]), room), &[1.5]);
+        }
+        // between two that touch it, as Line up and Repeat leave them
+        let row = json!([{ "type": "plane" }, { "type": "box", "position": [-1, 0.5, 0] }, { "type": "box", "position": [1, 0.5, 0] }]);
+        goes("one of a row", set(json!([{ "type": "box", "position": [0, 0.8, 0] }]), row.clone()), &[0.3]);
+        goes("one above a row", set(json!([{ "type": "box", "position": [0, 5, 0] }]), row), &[4.5]);
+    }
+
+    /// Thin parts are found wherever they are: a table's legs, posts under a
+    /// plate, an antenna's tip.
+    #[test]
+    fn thin_parts_are_not_missed() {
+        for k in 0..20 {
+            let at = 0.005 + k as f32 * 0.0137;
+            let leg = |x: f32, z: f32| json!({ "type": "box", "size": [0.01, 0.7, 0.01], "position": [x * (1.0 - at), 0.35, z * (0.5 - at)] });
+            let table = json!([{ "type": "union", "position": [0.3, 0.5, 0], "children": [{ "type": "box", "size": [2, 0.04, 1], "position": [0, 0.72, 0] }, leg(-1.0, -1.0), leg(1.0, -1.0), leg(-1.0, 1.0), leg(1.0, 1.0)] }]);
+            goes(&format!("a table, its legs {at} in"), set(table.clone(), json!([{ "type": "plane" }])), &[0.5]);
+            let post = |x: f32, z: f32| json!({ "type": "cylinder", "radius": 0.01, "height": 1, "position": [x * (0.5 - at), 0.5, z * (0.5 - at)] });
+            goes(&format!("a plate, posts {at} in"), set(json!([{ "type": "box", "size": [1, 0.05, 1], "position": [0, 2.025, 0] }]), json!([{ "type": "plane" }, post(-1.0, -1.0), post(1.0, 1.0), post(1.0, -1.0)])), &[1.0]);
+            // the posts one shape, repeated
+            let row = json!([{ "type": "plane" }, { "type": "repeat", "period": [0.31, 0, 0], "count": [3, 0, 0], "position": [at, 0.5, 0], "child": { "type": "cylinder", "radius": 0.01, "height": 1 } }]);
+            goes(&format!("a plate, a row of posts {at} on"), set(json!([{ "type": "box", "size": [0.6, 0.05, 1], "position": [0, 2.025, 0] }]), row), &[1.0]);
+            let m = measured(json!([{ "type": "union", "children": [{ "type": "box", "size": [2, 1, 1] }, { "type": "cylinder", "radius": 0.005, "height": 1, "position": [1.0 - at * 3.0, 1, 0.3] }] }]));
+            let top = reach(&m, 0, 1).unwrap().1;
+            assert!((top - 1.5).abs() < 5e-4, "an antenna {at} in: its top at {top}");
+            // a thin rod leaning, whose low end is the corner of its box
+            let (s, c) = (20.0 + k as f32 * 2.0).to_radians().sin_cos();
+            let rod = json!([{ "type": "cylinder", "radius": 0.005, "height": 1, "position": [0, 2, 0], "rotation": [0, 30, (20.0 + k as f32 * 2.0)] }]);
+            goes(&format!("a rod leaning, {k}"), set(rod, json!([{ "type": "plane" }])), &[2.0 - 0.5 * c - 0.005 * s]);
+        }
+    }
+
+    /// Up out of what a thing is sunk in, however thin the thing is.
+    #[test]
+    fn sunk_things_come_up() {
+        let ground = json!([{ "type": "plane" }]);
+        goes("a lamp post", set(json!([{ "type": "cylinder", "radius": 0.01, "height": 2, "position": [0, 0.95, 0] }]), ground.clone()), &[-0.05]);
+        goes("a table", set(json!([{ "type": "union", "position": [0, -0.1, 0], "children": [{ "type": "box", "size": [1, 0.04, 1], "position": [0, 0.7, 0] }, { "type": "box", "size": [0.02, 0.7, 0.02], "position": [0.4, 0.35, 0.4] }, { "type": "box", "size": [0.02, 0.7, 0.02], "position": [-0.4, 0.35, -0.4] }] }]), ground.clone()), &[-0.1]);
+        goes("a ball", set(json!([{ "type": "sphere", "radius": 0.5, "position": [3, 0.1, 2] }]), ground), &[-0.4]);
+        // (a slab thinner than the way up is long, and a post under its middle)
+        goes("in a board", set(json!([{ "type": "box", "position": [0, 0.65, 0] }]), json!([{ "type": "box", "size": [4, 0.2, 4], "position": [0, 0.2, 0] }])), &[-0.15]);
+        goes("on a post", set(json!([{ "type": "box", "position": [0, 1.45, 0] }]), json!([{ "type": "plane" }, { "type": "cylinder", "radius": 0.01, "height": 1, "position": [0, 0.5, 0] }])), &[-0.05]);
+    }
+
+    /// A surface of revolution is measured in no time (its distance takes
+    /// 0.1 ms to work out: a chess rook was 22 s of the processor's), and one
+    /// that stands is left as it is.
+    #[test]
+    fn a_chess_piece_is_set_down_at_once() {
+        let rook = |y: f32| json!([{ "type": "revolve", "position": [-1.05, y, 1.05], "degree": 2, "profile": [[0, 0], [0.105, 0], [0.11, 0.02], [0.1, 0.035], [0.08, 0.045], [0.06, 0.07], [0.055, 0.2], [0.075, 0.22], [0.075, 0.28], [0.06, 0.28], [0.055, 0.26], [0, 0.26]] }]);
+        let mut board = json!([{ "type": "plane" }, { "type": "box", "size": [2.4, 0.03, 2.4], "position": [0, 0.765, 0] }, rook(0.78)[0]]);
+        board[2]["position"][0] = json!(-0.75);
+        let t = std::time::Instant::now();
+        let got = set(rook(0.78), board.clone());
+        assert!(got[0].is_some_and(|g| g.abs() < 2e-5), "it stood: {got:?}");
+        goes("a rook", set(rook(1.0), board), &[0.22]);
+        let m = measured(rook(1.0));
+        let (lo, hi) = reach(&m, 0, 1).unwrap();
+        assert!((lo - 1.0).abs() < 1e-3 && (hi - 1.28).abs() < 5e-3, "{lo} to {hi}");
+        assert!(t.elapsed().as_secs_f32() < 6.0, "{:.1} s", t.elapsed().as_secs_f32());
+    }
+
+    /// Legs of any size at any height over blocks of any size: down by the
+    /// least gap of any leg over any block, worked out by hand.
+    #[test]
+    fn many_legs_on_many_blocks() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = |lo: f32, hi: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            lo + (hi - lo) * (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        for case in 0..60 {
+            let mut boxes = |n: usize, y: (f32, f32)| -> Vec<([f32; 3], [f32; 3])> {
+                (0..n)
+                    .map(|_| {
+                        let size = |r: &mut dyn FnMut(f32, f32) -> f32| if r(0.0, 1.0) < 0.5 { r(0.01, 0.04) } else { r(0.2, 1.2) };
+                        ([rnd(-1.0, 1.0), rnd(y.0, y.1), rnd(-1.0, 1.0)], [size(&mut rnd), rnd(0.05, 0.3), size(&mut rnd)])
+                    })
+                    .collect()
+            };
+            let (legs, blocks) = (boxes(4, (3.0, 4.0)), boxes(5, (0.3, 1.5)));
+            let part = |b: &([f32; 3], [f32; 3])| json!({ "type": "box", "position": b.0, "size": b.1 });
+            // (one that a leg meets by a hair only is no case for this)
+            let over = |a: &([f32; 3], [f32; 3]), b: &([f32; 3], [f32; 3]), i: usize| (a.1[i] + b.1[i]) * 0.5 - (a.0[i] - b.0[i]).abs();
+            let pairs: Vec<(f32, f32)> = legs
+                .iter()
+                .flat_map(|a| blocks.iter().map(move |b| (a, b)))
+                .map(|(a, b)| (over(a, b, 0).min(over(a, b, 2)), a.0[1] - a.1[1] * 0.5 - b.0[1] - b.1[1] * 0.5))
+                .collect();
+            if pairs.iter().any(|p| p.0.abs() < 0.006) {
+                continue;
+            }
+            // (a leg under another is what the other stands on: the lowest
+            // face at each place counts, and here all legs are above all blocks)
+            let floor = legs.iter().map(|a| a.0[1] - a.1[1] * 0.5).fold(f32::INFINITY, f32::min);
+            let want = pairs.iter().filter(|p| p.0 > 0.0).map(|p| p.1).fold(floor, f32::min);
+            let scene: Vec<Value> = std::iter::once(json!({ "type": "plane" })).chain(blocks.iter().map(part)).collect();
+            let got = set(json!([{ "type": "union", "children": legs.iter().map(part).collect::<Vec<_>>() }]), json!(scene));
+            // (two legs one over the other: the upper's gap is the lower's to answer for)
+            let shaded = legs.iter().enumerate().any(|(i, a)| legs.iter().skip(i + 1).any(|b| over(a, b, 0) > 0.0 && over(a, b, 2) > 0.0));
+            assert!(got[0].is_some_and(|g| if shaded { g > want - 1e-3 } else { (g - want).abs() < 1e-3 }), "case {case}: {got:?}, not {want}: {legs:?} over {blocks:?}");
+        }
+    }
+
+    /// What cannot be measured in its time is set down as far as its box says
+    /// it can go at least, and that it is a guess is told.
+    #[test]
+    fn a_guess_is_called_one() {
+        let below = json!([{ "type": "plane" }, { "type": "box", "size": [1, 1, 1], "position": [0, 0.5, 0] }]);
+        let scene = Scene::from_value(&json!({ "objects": below }), &mut TerrainCache::default()).unwrap();
+        let none = Time { one: Duration::ZERO, all: Instant::now() };
+        let m = measured(json!([{ "type": "sphere", "radius": 0.5, "position": [0, 4, 0] }, { "type": "sphere", "radius": 0.5, "position": [9, 4, 0] }]));
+        let got = measure::settle(&m, &scene, below.as_array().unwrap(), &[], &Settings::default(), &none);
+        for (g, want) in got.iter().zip([2.5, 3.5]) {
+            assert!(g.is_some_and(|g| !g.known && (g.is - want).abs() < 1e-3), "{got:?}");
+        }
+        let r = m.reach(&Settings::default(), 0, 1, &none).unwrap();
+        assert!(!r.known && (r.is.0 - 3.5).abs() < 1e-3 && (r.is.1 - 4.5).abs() < 1e-3, "{r:?}");
+    }
+
+    /// Each object of each scene in saves/ set down, one at a time: how long
+    /// the window would stand still for it, and how many could not be
+    /// measured in their time (those of the scenes named in RAY_SCENES, if any
+    /// are).
+    #[test]
+    #[ignore = "a measurement"]
+    fn what_setting_down_costs() {
+        let only = std::env::var("RAY_SCENES").unwrap_or_default();
+        let mut files: Vec<_> = std::fs::read_dir("saves").unwrap().filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+        files.sort();
+        for path in files {
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            if !only.is_empty() && !only.split(',').any(|n| n == name) {
+                continue;
+            }
+            let Ok((v, _)) = crate::scene::read_doc(&path) else { continue };
+            let Ok(scene) = Scene::from_value_least(&v, &mut TerrainCache::default()) else { continue };
+            let objects = v["objects"].as_array().unwrap();
+            let (mut worst, mut all, mut about, mut moved, mut n) = ((0.0f32, String::new()), 0.0, 0, 0, 0);
+            for top in (0..objects.len()).filter(|&t| several::movable(objects, &(t, vec![]))) {
+                let own: Vec<bool> = scene.objects.iter().map(|o| o.doc_index == top).collect();
+                let t = Instant::now();
+                let Some(m) = Measured::of(&v, objects, vec![(top, vec![])]) else { continue };
+                let got = measure::settle(&m, &scene, objects, &own, &Settings::default(), &Time::from_now());
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                n += 1;
+                all += ms;
+                about += got.iter().flatten().filter(|g| !g.known).count();
+                moved += got.iter().flatten().filter(|g| g.is.abs() > 0.001).count();
+                if ms > worst.0 {
+                    worst = (ms, format!("{} {got:?}", doc::label(&objects[top])));
+                }
+            }
+            println!("{name}: {n} objects, {:.1} ms each, {moved} would move, {about} only about; the longest {:.0} ms, {}", all / n.max(1) as f32, worst.0, worst.1);
+        }
+    }
+
+    /// With a filter, a row that is there only to show what is in it is not
+    /// taken with those between: Delete took a table no word had been said of.
+    #[test]
+    fn what_a_filter_did_not_find_is_not_taken() {
+        let p = |top: usize, sub: &[usize]| (top, sub.to_vec());
+        // (a table with a leg that matches, twice, and a lamp's)
+        let rows = vec![(p(0, &[]), false), (p(0, &[1]), true), (p(3, &[]), false), (p(3, &[0]), true), (p(5, &[]), true)];
+        assert_eq!(between(&rows, Some(&p(0, &[1])), &p(5, &[])), [p(0, &[1]), p(3, &[0]), p(5, &[])]);
+        // (one clicked itself is meant)
+        assert_eq!(between(&rows, Some(&p(5, &[])), &p(3, &[])), [p(3, &[]), p(5, &[])]);
     }
 
     #[test]
     fn all_between_two_rows() {
-        let rows: Vec<Place> = vec![(0, vec![]), (1, vec![]), (1, vec![0]), (1, vec![1]), (2, vec![])];
+        let rows: Vec<(Place, bool)> = vec![((0, vec![]), true), ((1, vec![]), true), ((1, vec![0]), true), ((1, vec![1]), true), ((2, vec![]), true)];
         assert_eq!(between(&rows, Some(&(0, vec![])), &(2, vec![])), [(0, vec![]), (1, vec![]), (2, vec![])]);
         assert_eq!(between(&rows, Some(&(1, vec![1])), &(1, vec![0])), [(1, vec![0]), (1, vec![1])]);
         // (from nothing, or from a row that does not show: the one clicked)

@@ -96,6 +96,7 @@ pub struct Doc {
     pub v: Value,
     undo: Vec<Step>,
     redo: Vec<Step>,
+    edits: u64,
     last_edit: Option<Instant>,
     pub dirty: bool,
     /// new on every change (recompile), and never the same as any other
@@ -174,6 +175,7 @@ impl Doc {
             v,
             undo: Vec::new(),
             redo: Vec::new(),
+            edits: 0,
             last_edit: None,
             dirty: false,
             version,
@@ -320,7 +322,19 @@ impl Doc {
         self.edited(false);
     }
 
+    /// How many edits of the scene have begun: with more of them than there
+    /// were, somebody made one.
+    pub fn edits(&self) -> u64 {
+        self.edits
+    }
+
+    /// The scene as it was before the last `n` of them.
+    pub fn before(&self, n: u64) -> Option<&Value> {
+        self.undo.iter().rev().filter_map(|s| s.v.as_ref()).nth(n.checked_sub(1)? as usize)
+    }
+
     fn push(&mut self, step: Step) {
+        self.edits += step.v.is_some() as u64;
         self.undo.push(step);
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);

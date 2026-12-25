@@ -59,6 +59,21 @@ pub enum Act {
     Palette,
 }
 
+impl Act {
+    /// Whether it changes the scene (or puts another in its place), or takes
+    /// something from it. Such a key does nothing while the help, the file
+    /// window or the preferences are open: End is meant for the text there,
+    /// and Delete for a letter of it.
+    pub fn edits(self) -> bool {
+        use Act::*;
+        match self {
+            New | QuickLoad | Revert | Recover | Undo | Redo | Duplicate | Delete | Copy | Cut | Paste | Group | TakeApart | Hide | Lock | Repeat | SetDown | Drop | DropAll | Reset => true,
+            Open | Save | SaveAs | QuickSave | Screenshot | Deselect | SelectAll | Up | Next | Previous | Pause | Frame | StartView | GoAround | GetOut | Panels | Heat | Outline | Isolate | Device | Tool | Help | Library
+            | Modifiers | Headlight | Sound | Game | Record | RecordAround | Preferences | Palette => false,
+        }
+    }
+}
+
 pub struct Action {
     pub act: Act,
     pub name: &'static str,
@@ -134,7 +149,7 @@ pub const ACTIONS: &[Action] = &[
         act: Act::Paste,
         name: "Paste",
         keys: &[cmd(Key::V)],
-        tip: "Add the object on the clipboard to the scene: one copied here or in another scene, or an object's JSON from anywhere (a list of them adds them all). A copy pasted where its original stands goes a little aside.",
+        tip: "Add the object on the clipboard to the scene: one copied here or in another scene, or an object's JSON from anywhere (a list of them adds them all). One that would stand where an object stands already goes a little aside; the others go where they were copied.",
     },
     Action {
         act: Act::Deselect,
@@ -142,7 +157,7 @@ pub const ACTIONS: &[Action] = &[
         keys: &[cmd_shift(Key::A)],
         tip: "Select nothing: the outline and the handles go. Esc does the same once no window is open, and so does a click on empty sky; inside a room every click lands on something.",
     },
-    Action { act: Act::SelectAll, name: "Select all", keys: &[cmd(Key::A)], tip: "Every object in the list, the ground too. Shift + click (or Ctrl + click) in the view or in the list takes one away again, or adds one; Ctrl + drag in the view adds what is in the box you draw." },
+    Action { act: Act::SelectAll, name: "Select all", keys: &[cmd(Key::A)], tip: "Every object in the list that shows, the ground too. Shift + click (or Ctrl + click) in the view or in the list takes one away again, or adds one; Ctrl + drag in the view adds what is in the box you draw." },
     Action { act: Act::Up, name: "Select what it is in", keys: &[key(Key::Backspace)], tip: "From a part to the group or shape it is in, and from there further up to the whole object: a click in the view selects the part under the cursor, and the handles are those of what is selected." },
     Action { act: Act::Next, name: "Select next", keys: &[key(Key::PageDown)], tip: "The next object in the list (with a part of one selected, the next part). The full stop key frames it; Ctrl+K and a name selects any object." },
     Action { act: Act::Previous, name: "Select previous", keys: &[key(Key::PageUp)], tip: "The previous object in the list (with a part of one selected, the previous part)." },
@@ -156,7 +171,7 @@ pub const ACTIONS: &[Action] = &[
     Action { act: Act::Hide, name: "Hide selection", keys: &[cmd(Key::H)], tip: "Hide what is selected (left out of the scene, as with the eye in the list), or show it again when all of it is hidden." },
     Action { act: Act::Lock, name: "Lock selection", keys: &[cmd(Key::L)], tip: "Hold the objects selected in place: they are not picked up, do not fall and are not knocked about. Again, when all of them are locked, lets them go." },
     Action { act: Act::Repeat, name: "Repeat…", keys: &[], tip: "A row of copies of what is selected, each further than the last by the same offset: how many and how far is asked." },
-    Action { act: Act::SetDown, name: "Set down", keys: &[key(Key::End)], tip: "Move each object selected straight down until it touches what is below it, as it stands: it does not fall over, bounce or slide. One sunk into the ground comes up onto it." },
+    Action { act: Act::SetDown, name: "Set down", keys: &[key(Key::End)], tip: "Move each object selected straight down until it touches what is below it, as it stands: it does not fall over, bounce or slide. One sunk into the ground comes up onto it. Water is not stood on: it goes to the bottom." },
     Action { act: Act::Drop, name: "Drop selection", keys: &[], tip: "Let what is selected fall and settle under the physics, as Drop all does everything." },
     Action {
         act: Act::DropAll,

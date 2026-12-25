@@ -168,6 +168,18 @@ pub fn intersect(ctx: &Ctx, regs: &mut Regs, ray: &Ray, tmax: F8, active: M8, co
     hit
 }
 
+/// `intersect`, of the objects `keep` picks alone.
+pub fn intersect_some(ctx: &Ctx, regs: &mut Regs, ray: &Ray, tmax: F8, active: M8, cone: f32, keep: &dyn Fn(u32) -> bool) -> Hit {
+    let mut hit = Hit { t: F8::select(active, tmax, F8::splat(-1.0)), obj: I8::splat(-1), steps: I8::zero() };
+    traverse(ctx.scene, ray, hit.t, active, |i, _, act| {
+        if keep(i) {
+            object(ctx, regs, i, ray, &mut hit, cone);
+        }
+        (hit.t, act)
+    });
+    hit
+}
+
 /// Intersects object `idx`, keeping nearer hits in `hit`; returns the 8-lane
 /// evaluations it took.
 fn object(ctx: &Ctx, regs: &mut Regs, idx: u32, ray: &Ray, hit: &mut Hit, cone: f32) -> u64 {

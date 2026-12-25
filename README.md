@@ -145,14 +145,16 @@ Rendering runs on its own thread, so the panels stay smooth while a heavy scene 
 Shift + click (or Ctrl + click) in the view or in the object list adds to what is selected or takes away; Ctrl + drag in the view adds what is in a box. Each has its outline, and the scene panel lists them (a click there selects one alone, the cross takes it out). What is done then is done to all of them, as one undo step that says how many (*Undo move 3 objects*), and undo and redo select them again:
 
 - **The handles** stand at their common middle. Moved, turned and resized they keep their arrangement: turned about that middle, resized evenly from it (Ctrl: by steps of 10 cm or 15 degrees). Parts of one object go along the axes of what they are in, whole objects along the world's.
-- **Duplicate, delete, copy, cut and paste** keep the arrangement too, and select the copies. A part copied out of a group that is turned or scaled is pasted where it was seen, as an object of its own; duplicated, its copy is another part beside it.
+- **Duplicate, delete, copy, cut and paste** keep the arrangement too, and select the copies. A part copied out of a group that is turned or scaled is pasted where it was seen, as an object of its own; duplicated, its copy is another part beside it. What is pasted goes where it was copied; only what would stand where an object stands already goes aside, as a named copy.
 - **Hide, lock, drop, set down, frame, isolate**, and a material from the library.
 - **Group (Ctrl+G)** puts whole objects into one group where they stand, or members of a group into a group within it; **Take apart (Ctrl+Shift+G)** makes a group's members objects of their own again, with the material and the settings they had from it. Neither moves anything.
 - **Edit > Arrange** (or *line up* in the palette): their left sides, middles or right sides level along x, and the same for y and z; or spaced out, the same gap from each to the next. By how far each shape really reaches, turned or not, not by a box round it.
-- **Set down (End, Edit > Arrange)** moves each straight down until it touches what is below it, as it stands, without the physics: it does not fall over, bounce or slide. What is sunk into the ground comes up onto it.
-- **Edit > Arrange > Repeat…** makes a row of copies, each further than the last by the same offset (for one object as well).
+- **Set down (End, Edit > Arrange)** moves each straight down until it touches what is below it, as it stands, without the physics: it does not fall over, bounce or slide. What is sunk into the ground comes up onto it, and what already stands (to a millimetre) is left as it is. What only touches it at its side, a wall or the next one in a row, does not hold it, nor does water: over a lake it goes to the bottom. Each is measured for a quarter of a second at most, all of them for two; one that takes longer is set down by what is known of it by then, and the message says that it is only about there.
+- **Edit > Arrange > Repeat…** makes a row of copies, each further than the last by the same offset (for one object as well): 500 of one at most, and 2000 objects in all.
 
-What is locked is not nudged, dropped, set down or lined up with the rest, and the message says how many stayed (the handles do move it, as they do a locked object alone); what is both selected itself and part of something selected is moved once. An edit after which something that was fine would no longer compile is not made, and says why.
+What is locked, or in something that is, is not nudged, dropped, set down or lined up with the rest, and the message says how many stayed (the handles do move it, as they do a locked object alone); what is both selected itself and part of something selected is moved once. An edit after which something that was fine would no longer compile is not made, and says why. What is falling falls on when it is grouped or its group is taken apart.
+
+A command given in the middle of a handle's drag ends the drag, and so does an assistant's edit of what is dragged: each is an undo step of its own. While Help, the file window or Preferences is open, no key changes the scene.
 
 A part of an object has **handles of its own**, along the axes of what it is in: turn a group and its members' arrows turn with it. Inside a `repeat` every copy follows the one you drag, and in a `mirror` the image follows; inside a `twist` or a `bend`, and in what an emitter has sent out, there are none, and a line where the tools would be says so.
 
@@ -619,7 +621,7 @@ A light is any object whose material has emission. The scene panel's **+ Light**
 | `src/render/pattern.rs` | procedural patterns (Voronoi, marble, wood, bricks, ...) as points and as a pixel sees them, and bump |
 | `src/ui/mod.rs` | the editor: state, view controls, drag and drop, menus |
 | `src/ui/fresh.rs` | a new scene, and what the scene panel says with nothing selected |
-| `src/ui/several.rs`, `arrange.rs` | several objects or parts at once: what each edit makes of the list of objects (no window needed); picking them, lining them up, setting them down, and their panel |
+| `src/ui/several.rs`, `arrange.rs`, `measure.rs` | several objects or parts at once: what each edit makes of the list of objects (no window needed); picking them, lining them up, setting them down, and their panel; how far things reach and how far each is from standing on what is below it |
 | `src/ui/browser.rs`, `thumbs.rs` | the scene browser; its pictures, drawn in the background and kept in the cache |
 | `src/ui/palette.rs`, `looks.rs`, `toasts.rs`, `hud.rs`, `icons.rs` | the command palette; the looks; messages; game mode's instruments; the icons, drawn by the painter |
 | `src/ui/inspector.rs` | outliner, inspector, material section |

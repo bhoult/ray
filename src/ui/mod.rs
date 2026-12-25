@@ -26,6 +26,7 @@ mod history;
 mod inspector;
 mod library;
 mod materials;
+mod measure;
 mod motion;
 mod pace;
 mod panel;
@@ -1004,10 +1005,9 @@ pub struct App {
     gesture: Option<Gesture>,
     /// what the selected object's handles do
     pub(super) tool: Tool,
-    /// what the handle being dragged has hold of, and how many objects there
-    /// were as it was grabbed (another number: it is let go, its place in
-    /// the list may be another object's)
-    hold: Option<(Hold, usize)>,
+    /// what the handle being dragged has hold of, and how many edits of the
+    /// scene there had been when its step began (more: `still_held`)
+    hold: Option<(Hold, u64)>,
     /// what the handles of several have hold of, as last worked out
     gripped: std::cell::RefCell<Option<Gripped>>,
     /// the node last clicked in the view, and where: of a `repeat`'s copies,
@@ -3536,6 +3536,7 @@ impl App {
             ctx.input(|i| (i.pointer.button_down(B::Primary), i.pointer.button_down(B::Secondary), i.pointer.any_down()));
         let (mut shift, mut ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.command));
         let (mut latest, mut motion) = (latest, motion);
+        self.still_held();
         if let Some(t) = &mut self.test_drag
             && self.hold.is_some()
         {
@@ -3793,30 +3794,56 @@ impl App {
         // it stops moving on its own while it is placed by hand
         let tops = hold.tops();
         self.world.bodies.retain(|b| !tops.contains(&b.top));
-        if self.sel.several() {
-            let verb = match self.tool {
-                Tool::Move => "move",
-                Tool::Rotate => "turn",
-                Tool::Scale => "scale",
+        self.gesture = Some(gesture);
+        self.take_hold(hold);
+        if let Some(note) = note {
+            self.say(note);
+        }
+    }
+
+    /// What the drag does from here on is a step of its own.
+    fn take_hold(&mut self, hold: Hold) {
+        if let Hold::Several(g) = &hold {
+            let verb = match self.gesture {
+                Some(Gesture::Turn { .. }) => "turn",
+                Some(Gesture::Size { .. }) => "scale",
+                _ => "move",
             };
-            let name = format!("{verb} {}", several::said(objects, &hold.places()));
+            let name = format!("{verb} {}", several::said(self.doc.objects(), &g.places()));
             self.doc.step_of(name, &self.sel);
         } else {
             self.doc.checkpoint(true);
         }
-        self.hold = Some((hold, self.doc.objects().len()));
-        self.gesture = Some(gesture);
-        if let Some(note) = note {
-            self.say(note);
-        }
+        self.hold = Some((hold, self.doc.edits()));
     }
 
     /// The handle being dragged is let go, with what it has done so far (the
     /// document changed under it: its place in the list may be another
     /// object's).
     fn let_go(&mut self) {
-        if self.hold.take().is_some() {
+        if let Some((hold, _)) = self.hold.take() {
+            self.placed.0.extend(hold.tops());
             self.gesture = None;
+        }
+    }
+
+    /// Someone may have edited the scene while a handle is dragged: a
+    /// command's key, an assistant over the control socket. If that changed
+    /// what is held, it is let go: the drag goes by what it was as it was
+    /// grabbed, and wrote that back over the edit. If not the drag goes on, as
+    /// another step: undone, that edit takes nothing of the drag with it.
+    fn still_held(&mut self) {
+        let Some((hold, edits)) = &self.hold else { return };
+        if self.doc.edits() == *edits {
+            return;
+        }
+        let since = self.doc.edits().wrapping_sub(*edits);
+        let (now, was) = (self.doc.objects(), self.doc.before(since).and_then(|v| v.get("objects")).and_then(serde_json::Value::as_array));
+        let same = was.is_some_and(|was| was.len() == now.len() && hold.tops().iter().all(|&t| was.get(t).is_some() && was.get(t) == now.get(t)));
+        if !same {
+            self.let_go();
+        } else if let Some((hold, _)) = self.hold.take() {
+            self.take_hold(hold);
         }
     }
 
@@ -3826,8 +3853,8 @@ impl App {
     fn drag_handle(&mut self, g: Gesture, pos: egui::Pos2, motion: egui::Vec2, (shift, ctrl): (bool, bool)) {
         let (c, d) = self.view_ray(pos);
         let App { doc, hold, .. } = self;
-        let Some((hold, count)) = hold else { return };
-        if *count != doc.objects().len() || hold.places().iter().any(|p| doc.node(p.0, &p.1).is_none_or(|n| !n.is_object())) {
+        let Some((hold, _)) = hold else { return };
+        if hold.places().iter().any(|p| doc.node(p.0, &p.1).is_none_or(|n| !n.is_object())) {
             return self.let_go();
         }
         let mut say = None;
@@ -4277,6 +4304,9 @@ impl App {
         // the desktop's, for its workspaces.)
         // (with Shift first: a press with it would pass for one without,
         // as egui matches keys)
+        // (none of what changes the scene while a window to read or to fill
+        // in is open: End is pressed there to come to the end of the text)
+        let reading = self.help || self.file_dialog.is_some() || self.show_prefs;
         for (extra, step) in [(egui::Modifiers::SHIFT, 0.01f32), (egui::Modifiers::NONE, 0.1)] {
             let m = egui::Modifiers::COMMAND | extra;
             let count = |key: egui::Key| ctx.input_mut(|i| i.count_and_consume_key(m, key)) as i32;
@@ -4285,14 +4315,14 @@ impl App {
                 count(egui::Key::ArrowUp) - count(egui::Key::ArrowDown),
                 count(egui::Key::PageUp) - count(egui::Key::PageDown),
             );
-            if (right, away, up) != (0, 0, 0) {
+            if (right, away, up) != (0, 0, 0) && !reading {
                 self.nudge(right, away, up, step);
             }
         }
         // the clipboard (egui hands Ctrl+C, Ctrl+X and Ctrl+V on as events of
         // their own, the last with the clipboard's text)
         let clips: Vec<egui::Event> = ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))).cloned().collect());
-        for e in clips {
+        for e in clips.into_iter().filter(|_| !reading) {
             match e {
                 egui::Event::Copy => self.run_act(Act::Copy),
                 egui::Event::Cut => self.run_act(Act::Cut),
@@ -4349,7 +4379,7 @@ impl App {
             let turn = 1.6 * dt;
             self.cam.look(look.0 * turn, look.1 * turn);
         }
-        for act in actions::pressed(ctx) {
+        for act in actions::pressed(ctx).into_iter().filter(|a| !(reading && a.edits())) {
             self.run_act(act);
         }
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.command);
@@ -4392,7 +4422,10 @@ impl App {
         let digits = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
         for (slot, key) in digits.into_iter().enumerate() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, key)) {
-                self.save_view(slot, None);
+                // (a saved view is the scene's)
+                if !reading {
+                    self.save_view(slot, None);
+                }
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
                 self.go_to_view(slot);
             }
@@ -4479,7 +4512,7 @@ impl App {
                 self.say(shown);
             }
             Act::SelectAll => {
-                self.sel = Selection::of((0..self.doc.objects().len()).map(|i| (i, vec![])).collect());
+                self.sel = Selection::of(several::all(self.doc.objects()));
                 self.say(format!("{} selected", several::said(self.doc.objects(), &self.sel.places())));
             }
             Act::Up => {
@@ -4780,7 +4813,7 @@ impl App {
     /// in, as its handles do, and several go together.
     fn nudge(&mut self, right: i32, away: i32, up: i32, step: f32) {
         let Some((top, sub)) = self.sel.last() else { return };
-        let locked = |at: &Place| self.doc.node(at.0, &at.1).and_then(|n| n.get("locked")).and_then(serde_json::Value::as_bool) == Some(true);
+        let locked = |at: &Place| several::held(self.doc.objects(), at);
         let [f, r, _] = self.cam.basis();
         // the frame's axes nearest up, right and away (the world's: y, and
         // of x and z whichever the direction is nearer)
@@ -4816,7 +4849,7 @@ impl App {
                 }
             };
             if locked(&at) {
-                self.say("this object is locked (its inspector unlocks it)");
+                self.say(if at.1.is_empty() { "this object is locked (its inspector unlocks it)" } else { "this part is held in place: what it is in is locked (Ctrl+L unlocks that)" });
                 return;
             }
             let turned = frame.turned();

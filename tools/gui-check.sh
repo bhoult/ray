@@ -349,7 +349,8 @@ cat > "$tmp/several.json" <<'JSON'
       { "type": "box", "name": "arm", "size": [0.5, 0.5, 0.5], "position": [0, 0.5, 0] },
       { "type": "sphere", "name": "hand", "radius": 0.3, "position": [0, 1.2, 0] } ] },
     { "type": "twist", "name": "screw", "amount": 60, "position": [0, 0, -5], "child": { "type": "union", "children": [
-      { "type": "box", "size": [0.3, 1.4, 0.3], "position": [0, 0.7, 0] }, { "type": "sphere", "radius": 0.3, "position": [0, 1.6, 0] } ] } }
+      { "type": "box", "size": [0.3, 1.4, 0.3], "position": [0, 0.7, 0] }, { "type": "sphere", "radius": 0.3, "position": [0, 1.6, 0] } ] } },
+    { "type": "box", "name": "put away", "size": [0.5, 0.5, 0.5], "position": [0, 4, -8], "disabled": true }
   ] }
 JSON
 prefs "$tmp/several"
@@ -377,6 +378,11 @@ many click 150 "20:%0.5,0.5;40:Shift+@row left box;60:Shift+@row right box;80:Sh
 is click "Shift + click adds one in the view and in the list, and takes it away" 2 2+1 2+1+3 1+3 1+3+2 2
 many range 130 "20:@row left box;40:Ctrl+Shift+@row turned;60:Shift+%0.5,0.02;80:Escape;100:Ctrl+A"
 is range "Ctrl + Shift + click in the list takes all between, sky changes nothing, Ctrl + A takes all" 1 1+2+3+4 1+2+3+4 nothing 0+1+2+3+4+5
+many hidden 100 "20:F4;35:Ctrl+A;55:Ctrl+H;80:Ctrl+H"
+if same hidden 1 4 && ! same hidden 1 3; then pass "all hidden and shown again is the scene it was, what was hidden before too"; else fail "all hidden and shown again is the scene it was, what was hidden before too" "$(grep '^test: after' "$tmp/in-hidden.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
+# (the group's row shows for the arm in it, whose type was found)
+many filtered 80 "30:@row left box;50:Ctrl+Shift+@row arm" RAY_TEST_FILTER=box
+is filtered "with a filter, Ctrl + Shift + click takes what it found, not what that is in" 1 1+3+4/0
 many box 90 "20:Ctrl+%0.03,0.15>0.97,0.62;50:Ctrl+Z"
 is box "a box drawn with Ctrl selects what is in it, not the ground" 1+2+3+4+5
 
@@ -399,9 +405,9 @@ if [ -z "$wrong" ]; then pass "each command on three objects is one step, undone
 # grouped and taken apart they are where they were
 many apart 90 "20:F4;35:Ctrl+G;50:Ctrl+Shift+G;70:Ctrl+Z" RAY_TEST_SELECT=1+2
 is apart "a group is made of two and taken apart" 1+2 1 1+2 1
-# pasted, all of them are selected (6 objects: the copies are 6 and 7)
+# pasted, all of them are selected (7 objects: the copies are 7 and 8)
 run in-pasted "$tmp/several.json" 60 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=1+3 RAY_TEST_PASTE=selection RAY_TEST_INPUT="45:F4"
-is pasted "two copied and pasted are selected" 6+7
+is pasted "two copied and pasted are selected" 7+8
 
 # the handles of several: one step, each by the same way; of a part of a
 # turned group: along the group's own axis; of a part of what is twisted: none
@@ -427,7 +433,7 @@ if grep -q "drag frame 55: .*gesture false" "$tmp/in-twisted.log" && ! grep -q "
 many line 120 "20:F4;30:Ctrl+K;45:=line up undersides;60:Enter;85:Ctrl+Z" RAY_TEST_SELECT=1+2+3
 if [ "$(steps line)" = "undone: line up 3 objects;" ] && same line 1 5; then pass "undersides are lined up from the palette"; else fail "undersides are lined up from the palette" "$(steps line) $(grep '^test: after' "$tmp/in-line.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
 many row 130 "20:Ctrl+K;35:=repeat;50:Enter;70:@make the row;100:Ctrl+Z" RAY_TEST_SELECT=1
-if [ "$(steps row)" = "undone: repeat left box 4 times;" ] && [ "$(grep '^test: after @make the row' "$tmp/in-row.log" | grep -o '[0-9]* objects')" = "10 objects" ]; then pass "Repeat makes a row of copies"; else fail "Repeat makes a row of copies" "$(steps row) $(grep '^test: after @make' "$tmp/in-row.log" | cut -c1-120)"; fi
+if [ "$(steps row)" = "undone: repeat left box 4 times;" ] && [ "$(grep '^test: after @make the row' "$tmp/in-row.log" | grep -o '[0-9]* objects')" = "11 objects" ]; then pass "Repeat makes a row of copies"; else fail "Repeat makes a row of copies" "$(steps row) $(grep '^test: after @make' "$tmp/in-row.log" | cut -c1-120)"; fi
 # what is falling goes on as itself when the list of objects changes: copied
 # (one, then two), and two of them deleted, in the air. (One duplicated, what
 # fell further down the list wrote its place into the object before it)
@@ -448,6 +454,130 @@ PY
 )"
 done
 if [ -z "$fell" ]; then pass "what falls goes on as itself when the list of objects changes"; else fail "what falls goes on as itself when the list of objects changes" "$(echo "$fell" | cut -c1-300)"; fi
+# and grouped or taken apart in the air: the group falls on, and its members do
+for what in "1+2|Ctrl+G|grouped" "1|Ctrl+Shift+G|apart"; do
+  IFS='|' read -r sel key name <<< "$what"
+  if [ "$name" = grouped ]; then cp "$tmp/falling.json" "$tmp/fell.json"; else
+    printf '{ "camera": { "position": [0, 3, 12], "look_at": [0, 2, 0], "fov": 50 }, "objects": [{ "type": "plane", "locked": true }, { "type": "group", "name": "pair", "position": [0, 7, 0], "children": [{ "type": "box", "name": "a", "size": [0.4, 0.4, 0.4], "position": [-2, 0, 0] }, { "type": "box", "name": "b", "size": [0.4, 0.4, 0.4], "position": [2, 0, 0] }] }] }\n' > "$tmp/fell.json"
+  fi
+  run "in-fell-$name" "$tmp/fell.json" 220 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=$sel RAY_TEST_DROP=all RAY_TEST_INPUT="34:$key" RAY_TEST_SAVE=210
+  judge "what falls goes on falling $name in the air" "$tmp/fell.json" "$name" <<'PY'
+import json, sys
+objects = json.load(open(sys.argv[1]))["objects"][1:]
+first = objects[0]
+low = first["position"][1] + (min(c["position"][1] for c in first["children"]) if "children" in first else 0)
+print(", ".join(f"{o.get('name', o['type'])} at {o['position'][1]:.2f}" for o in objects))
+sys.exit(0 if ("children" in first) == (sys.argv[2] == "grouped") and low < 0.8 and objects[1]["position"][1] < 0.8 else 1)
+PY
+done
+# carried with several selected, one goes and the others stay, and it is one step
+many carry 150 "20:F4;40:%0.5,0.5>0.5,0.3;75:F4;90:Ctrl+Z;110:F4" RAY_TEST_SELECT=1+2+3 RAY_TEST_SAVE=140
+if [ "$(steps carry | grep -o undone | wc -l)" = 1 ] && same carry 1 5 && ! same carry 1 3 && [ "$(after carry 3 | cut -d' ' -f1)" = 1+2+3 ]; then pass "one of several is carried alone, as one step"; else fail "one of several is carried alone, as one step" "$(steps carry) $(grep '^test: after' "$tmp/in-carry.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
+
+# a lock holds what is in it: a member of a locked group is not nudged, set
+# down or lined up; one beside it is, and it is said how many stayed
+cat > "$tmp/locked.json" <<'JSON'
+{ "camera": { "position": [0, 3, 10], "look_at": [0, 0.5, 0], "fov": 50 },
+  "objects": [
+    { "type": "plane", "name": "ground", "locked": true },
+    { "type": "group", "name": "fixed", "locked": true, "position": [0, 1, 0], "children": [
+      { "type": "box", "name": "shelf", "position": [0, 1, 0] }, { "type": "union", "name": "lamp", "position": [2, 1, 0], "children": [{ "type": "box", "size": [0.4, 0.4, 0.4] }] } ] },
+    { "type": "box", "name": "loose", "position": [-3, 3, 0], "gravity": false }
+  ] }
+JSON
+run in-locked "$tmp/locked.json" 120 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=1/0 RAY_TEST_INPUT="20:F4;35:Ctrl+ArrowRight;50:End;65:Shift+@row loose;80:End;100:Ctrl+Z"
+if same locked 1 2 3 4 6 && ! same locked 1 5 && [ "$(steps locked)" = "undone: set down loose;" ]; then pass "a member of a locked group stays where it is"; else fail "a member of a locked group stays where it is" "$(steps locked) $(grep '^test: after' "$tmp/in-locked.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
+run in-locked-line "$tmp/locked.json" 100 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=1/0+1/1+2 RAY_TEST_INPUT="20:F4;30:Ctrl+K;45:=line up tops;60:Enter;80:Ctrl+Z"
+if [ -z "$(steps locked-line)" ] && same locked-line 1 4; then pass "nor is it lined up with others"; else fail "nor is it lined up with others" "$(steps locked-line)"; fi
+
+# a command in the middle of a handle's drag ends it: undone, the command is
+# taken back and the drag is not, and then the drag
+wrong=
+for what in "4/1|Ctrl+D|duplicate hand|move hand" "1+2|Ctrl+G|group 2 objects|move 2 objects" "4/1|Ctrl+H|hide hand|move hand" "4/1|Ctrl+ArrowRight|move hand|move hand"; do
+  IFS='|' read -r sel key first second <<< "$what"
+  many mid 130 "20:F4;40:$key;62:F4;75:Ctrl+Z;90:F4;105:Ctrl+Z" RAY_TEST_SELECT=$sel RAY_TEST_DRAG=move,1,0,-90
+  { [ "$(steps mid)" = "undone: $first;undone: $second;" ] && same mid 2 3 && same mid 1 6 && ! same mid 1 5; } || wrong="$wrong $key of $sel: $(steps mid) $(grep '^test: after' "$tmp/in-mid.log" | grep -o 'document.*' | cut -d' ' -f2 | tr '\n' ' ')"
+done
+if [ -z "$wrong" ]; then pass "a command in the middle of a drag is a step of its own"; else fail "a command in the middle of a drag is a step of its own" "$(echo "$wrong" | cut -c1-300)"; fi
+
+# others at work while a handle is dragged. MEDDLE does its part once it sees
+# the object move: an assistant's edit of what is held (the drag is over, and
+# the edit stays as it was made), one of another object (the drag goes on, and
+# each is undone without the other), and the file written anew by another
+# program (the drag goes on, its edits are kept, and so is that file)
+cat > "$tmp/meddle.py" <<'PY'
+import json, socket, sys, time
+sock, what, path = sys.argv[1:4]
+def ask(cmd, **args):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(20)
+    s.connect(sock)
+    s.sendall((json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+    return json.loads(s.makefile().readline())
+def held():
+    return ask("scene")["result"]["document"]["objects"][4]["children"][1]
+end, was = time.time() + 90, None
+while time.time() < end:
+    try:
+        now = held()
+    except OSError:
+        time.sleep(0.005)
+        continue
+    was = was or now
+    if now != was:
+        break
+else:
+    sys.exit("the drag was never seen")
+if what == "held":
+    r = ask("update", object="turned", set={"children": json.loads(open(path).read())})
+elif what == "other":
+    r = ask("update", object="left box", set={"size": [2, 1, 1]})
+else:
+    v = json.load(open(path))
+    v["objects"][1]["size"] = [3, 1, 1]
+    json.dump(v, open(path, "w"))
+    r = {"ok": True}
+print("meddled" if r["ok"] else r)
+PY
+# mid NAME WHAT PATH STEPS [VARIABLE=...]: that, in a drag of the hand
+mid() {
+  local name=$1 what=$2 path=$3 input=$4
+  shift 4
+  [ $on = 1 ] || return 1
+  cp "$tmp/several.json" "$tmp/$name.json"
+  python3 "$tmp/meddle.py" "$tmp/$name.sock" "$what" "$path" > "$tmp/$name.said" 2>&1 &
+  run "in-$name" "$tmp/$name.json" 200 RAY_TEST_CONFIG="$tmp/several" RAY_SOCKET="$tmp/$name.sock" RAY_TEST_SELECT=4/1 RAY_TEST_INPUT="$input" "$@"
+  wait
+}
+echo '[{ "type": "box", "name": "new arm", "size": [1, 1, 1], "position": [0, 0.5, 0] }, { "type": "cylinder", "name": "new hand", "position": [0, 2.5, 0] }]' > "$tmp/children.json"
+for tool in scale move; do
+  mid "held-$tool" held "$tmp/children.json" "20:F4;80:F4" RAY_TEST_DRAG=$tool,1,0,-90 RAY_TEST_SAVE=120
+  judge "an assistant's edit of what is dragged stays as it made it ($tool)" "$tmp/held-$tool.json" "$tmp/children.json" "$tmp/held-$tool.said" <<'PY'
+import json, sys
+got, sent = json.load(open(sys.argv[1]))["objects"][4]["children"], json.load(open(sys.argv[2]))
+print(open(sys.argv[3]).read().strip(), "|", json.dumps(got[1]))
+sys.exit(0 if got == sent else 1)
+PY
+done
+mid other other - "20:F4;80:Ctrl+Z;100:Ctrl+Z;120:Ctrl+Z" RAY_TEST_DRAG=move,1,0,-90
+if [ "$(steps other | sed 's/undone: [^;]*left box;/undone: left box;/')" = "undone: move hand;undone: left box;undone: move hand;" ] && same other 1 4; then pass "an assistant's edit of another object takes nothing of a drag with it"; else fail "an assistant's edit of another object takes nothing of a drag with it" "$(cat "$tmp/other.said" 2> /dev/null) $(steps other)"; fi
+mid file file "$tmp/file.json" "20:F4;150:F4;170:Ctrl+Z" RAY_TEST_DRAG=move,1,0,-90
+if [ "$(steps file)" = "undone: move hand;" ] && same file 1 3 && ! same file 1 2 && grep -q '"size": \[3, 1, 1\]' "$tmp/file.json"; then pass "a file written anew during a drag takes nothing of it"; else fail "a file written anew during a drag takes nothing of it" "$(cat "$tmp/file.said" 2> /dev/null) $(steps file) $(grep '^test: after' "$tmp/in-file.log" | grep -o 'document.*' | cut -d' ' -f2 | tr '\n' ' ')"; fi
+
+# no key changes the scene while a window to read or to fill in is open (End
+# is pressed for the end of the help's text), and what is selected stays
+wrong=
+for window in HELP PREFS OPEN; do
+  # (a click in the file window: its field for the search no longer has the keys)
+  many "reading-$window" 190 "20:%0.5,0.5;35:F4;50:End;65:Delete;80:Ctrl+D;95:Ctrl+ArrowRight;110:Ctrl+Shift+1;125:Ctrl+G;140:Ctrl+Z;160:F4" RAY_TEST_SELECT=3 RAY_TEST_$window=1
+  same "reading-$window" 2 3 4 5 6 7 8 9 10 && [ "$(after "reading-$window" 10 | cut -d' ' -f1)" = "$(after "reading-$window" 2 | cut -d' ' -f1)" ] || wrong="$wrong $window: $(grep '^test: after' "$tmp/in-reading-$window.log" | grep -o 'selected.*' | tr '\n' ' ')"
+done
+if [ -z "$wrong" ]; then pass "no key changes the scene under an open window"; else fail "no key changes the scene under an open window" "$(echo "$wrong" | cut -c1-400)"; fi
+
+# a chess piece that stands on its board is left as it is, and at once (it was
+# written 0.07 mm further up, half a minute later)
+run in-rook saves/glass.json 90 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=3 RAY_TEST_INPUT="20:F4;35:End;60:F4"
+if same rook 1 2 3 && [ "$(grep '^test: after' "$tmp/in-rook.log" | grep -c 'unsaved false')" = 3 ]; then pass "a chess piece that stands is not set down again"; else fail "a chess piece that stands is not set down again" "$(grep '^test: after' "$tmp/in-rook.log" | grep -o 'unsaved [a-z]*' | tr '\n' ' ')"; fi
 # an edit of several is unsaved work like any other: the scene says so until
 # it is undone, and closed with it, the edit is kept and recovered
 prefs "$tmp/several-kept"
@@ -455,7 +585,7 @@ cp "$tmp/several.json" "$tmp/several-kept.json"
 run in-unsaved "$tmp/several-kept.json" 70 RAY_TEST_CONFIG="$tmp/several-kept" RAY_TEST_SELECT=1+2+3 RAY_TEST_INPUT="20:F4;30:Ctrl+G;45:Ctrl+Z;60:Ctrl+Shift+Z"
 run in-recovered "$tmp/several-kept.json" 25 RAY_TEST_CONFIG="$tmp/several-kept" RAY_TEST_RECOVER=1
 unsaved=$(grep "^test: after " "$tmp/in-unsaved.log" | grep -o "unsaved [a-z]*" | cut -d' ' -f2 | tr '\n' ' ')
-if [ "$unsaved" = "false true false true " ] && cmp -s "$tmp/several.json" "$tmp/several-kept.json" && grep -q "test: recover: recovered: 4 objects, unsaved edits true" "$tmp/in-recovered.log"; then pass "an edit of several is unsaved work, kept and recovered"; else fail "an edit of several is unsaved work, kept and recovered" "unsaved: $unsaved$(grep 'test: recover' "$tmp/in-recovered.log" | cut -c1-150 | tr '\n' ' ')"; fi
+if [ "$unsaved" = "false true false true " ] && cmp -s "$tmp/several.json" "$tmp/several-kept.json" && grep -q "test: recover: recovered: 5 objects, unsaved edits true" "$tmp/in-recovered.log"; then pass "an edit of several is unsaved work, kept and recovered"; else fail "an edit of several is unsaved work, kept and recovered" "unsaved: $unsaved$(grep 'test: recover' "$tmp/in-recovered.log" | cut -c1-150 | tr '\n' ' ')"; fi
 # the view keeps its size with several selected
 views=$(grep -ho "view [0-9]*x[0-9]*" "$tmp"/in-{click,range,box,all-hide,apart}.log | sort -u | wc -l)
 if [ "$views" = 1 ]; then pass "the view keeps its size with several selected"; else fail "the view keeps its size with several selected" "$views sizes"; fi
