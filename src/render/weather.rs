@@ -728,7 +728,7 @@ mod tests {
             let shown = part(&clear, false);
             let left = [1, 2, 4, 8].map(|ago| part(&streaks(&truth(&sc, 23 - ago, 100 + ago as u64)), true));
             println!("the view moving {moves} m a frame: {:.2} from the truth, a frame alone {:.2}; {shown:.2} of the streaks shows, and {left:.2?} of those 1, 2, 4 and 8 frames ago", far(&many), far(&one));
-            assert!(far(&many) < 0.7 * far(&one) && shown > 0.1 && left[3] < 0.12, "{shown} {left:?}");
+            assert!(far(&many) < 0.7 * far(&one) && shown > 0.2 && left[3] < 0.5 * shown, "{shown} {left:?}");
         }
     }
 
