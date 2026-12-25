@@ -1531,10 +1531,7 @@ impl App {
                 let b = style::slider(ui, "sun elevation", "Height of the sun above the horizon, degrees. Low suns give long shadows (with a time of day: its height at noon).", &mut el, -10.0..=90.0, false);
                 if a || b {
                     self.doc.checkpoint(false);
-                    let o = self.doc.object_mut("environment");
-                    o.remove("sun_direction");
-                    o.insert("sun_azimuth".into(), json!(round(az as f64)));
-                    o.insert("sun_elevation".into(), json!(round(el as f64)));
+                    set_sun(self.doc.object_mut("environment"), az as f64, el as f64, b);
                     self.doc.touch();
                 }
                 for (key, name, tip) in [
@@ -1639,6 +1636,22 @@ impl App {
             });
         }
         let _ = sun_from_angles;
+    }
+}
+
+/// The sun where its two sliders have it, of which one was moved: the
+/// elevation's if `height`. The other angle is written down only where the
+/// scene has neither, the sun standing by its direction or the preset; and
+/// after the one moved, by which the undo step is called.
+fn set_sun(env: &mut serde_json::Map<String, Value>, az: f64, el: f64, height: bool) {
+    let mut angles = [("sun_azimuth", az), ("sun_elevation", el)];
+    if height {
+        angles.reverse();
+    }
+    let neither = angles.iter().all(|(k, _)| env.get(*k).is_none_or(Value::is_null));
+    env.remove("sun_direction");
+    for (key, v) in &angles[..if neither { 2 } else { 1 }] {
+        env.insert(key.to_string(), json!(round(*v)));
     }
 }
 
@@ -1884,5 +1897,25 @@ mod tests {
         let mut n = json!({"type": "nurbs", "degree": [3, 3], "points": vec![vec![[0, 0, 0]; 5]; 4], "knots_u": [0, 0, 0, 0, 0.5, 1, 1, 1, 1], "knots_v": [0, 0, 0, 0, 0.5, 1, 1, 1, 1]});
         assert!(fit_knots(&mut n).is_some());
         assert!(n.get("knots_u").is_none() && n.get("knots_v").is_some());
+    }
+
+    /// Each of the sun's sliders is a step of its own name, in a new scene
+    /// (its angles are whole numbers) as anywhere; and where the scene says
+    /// where the sun is some other way, both angles are written down.
+    #[test]
+    fn a_suns_slider_is_its_own_step() {
+        let named = |env: Value, az: f64, el: f64, height: bool| {
+            let a = json!({ "environment": env });
+            let mut b = a.clone();
+            set_sun(b["environment"].as_object_mut().unwrap(), az, el, height);
+            (super::super::history::change(&a, &b).unwrap().what, b["environment"].clone())
+        };
+        let new = super::super::fresh::scene()["environment"].clone();
+        assert_eq!(named(new.clone(), -40.0, 12.0, true).0, "sun elevation");
+        assert_eq!(named(new, 15.0, 38.0, false).0, "sun azimuth");
+        let (what, env) = named(json!({ "preset": "golden" }), 20.0, 12.0, true);
+        assert_eq!((what.as_str(), env["sun_azimuth"].as_f64(), env["sun_elevation"].as_f64()), ("sun elevation", Some(20.0), Some(12.0)));
+        let (_, env) = named(json!({ "sun_direction": [0, 1, 1] }), 20.0, 12.0, true);
+        assert_eq!((env.get("sun_direction"), env["sun_azimuth"].as_f64()), (None, Some(20.0)));
     }
 }

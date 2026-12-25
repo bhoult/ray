@@ -387,8 +387,9 @@ mod tests {
         let mut on = own;
         LOOKS[5].apply(&own, &mut on);
         let a = Aside { under: Some(Under { saved: on, own }), before: Some(by_hand) };
-        super::super::recover::write(&dir, scene, "{}", serde_json::to_string(&a).ok().as_deref()).unwrap();
-        let (copy, _) = super::super::recover::take(&dir, scene).unwrap();
+        let held = || super::super::recover::Held::of(&dir, scene);
+        held().mine().write(1, "{}", serde_json::to_string(&a).ok().as_deref()).unwrap();
+        let (copy, _) = held().left().remove(0);
         let back = Aside::read(&copy).unwrap();
         assert!(same_picture(&back.under.unwrap().own, &own) && same_picture(&back.under.unwrap().saved, &on) && same_picture(&back.before.unwrap(), &by_hand));
         assert_eq!(Aside::read(Path::new("/nowhere/b.json")), None);
