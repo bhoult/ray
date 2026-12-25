@@ -28,7 +28,7 @@ pub fn socket_path() -> PathBuf {
 /// (always before the assistant, where most of the rest is only fetched
 /// when it is looked for; Claude Code cuts it at 2,048 characters, or 4,096)
 const INSTRUCTIONS: &str = "Tools for the ray viewer, a real-time ray tracer of mesh-free scenes (distance shapes, NURBS, fractals, terrain, water) with physics. The user watches the same window.\n\
-Start: viewer_status (launch_viewer if none runs), then run_command new_scene for an empty one (over unsaved edits it asks, in `said`: call it again at once, they are kept; it has no file until save_scene gives it a path); describe_scene_format once before building: a page with the conventions, every shape, the materials and an example.\n\
+Start: viewer_status (launch_viewer if none runs), then run_command new_scene for an empty one (over unsaved edits it asks, in `said`: call it again at once, they are kept; while the status says `unnamed` the file it shows is not there: save_scene with a path makes one); describe_scene_format once before building: a page with the conventions, every shape, the materials and an example.\n\
 Build: metres, y up, front is +z. Name everything. One add_objects call takes many nodes, a thing of several parts being one \"union\" of \"children\". Do not work out heights: give a node \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below), {\"against\": \"back wall\", \"gap\": 0.05}. Library materials go by name.\n\
 Read the answers: they say what an object touches and what floats or has sunk in, with the move that puts it right.\n\
 Look: screenshot with views, object or position is a picture from anywhere, or a sheet of several, that leaves the user's camera alone (set_camera moves it: once, at the end, for a good view of the result); with no arguments it is what the user sees. check_scene finds what a picture hides: small gaps, hidden, dark or burnt-out objects. Look and check once the main things stand, and again at the end.\n\
@@ -53,7 +53,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
     let part = json!({"description": "An object's index or name; or a part of it by its path: \"cart/left wheel\", \"cart/3\".", "oneOf": [{"type": "integer"}, {"type": "string"}]});
     let place = json!({"type": "object", "description": "{\"on\": object or true (what is below)} or {\"under\": ...}, and/or {\"against\": object, \"side\": left / right / front / back of it (default: the nearest), \"gap\": metres}. A shelf by its part's name: {\"on\": \"bookcase/middle shelf\"}."});
     let vec3 = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
-    let set = |what: &str| json!({"type": "object", "description": format!("Fields to set on {what}; an object merges into an object, null removes a field.")});
+    let set = |what: &str| json!({"type": "object", "description": format!("Fields to set on {what}; an object merges into an object (a material, or a \"child\" with a type, replaces it), null removes a field.")});
     vec![
         (
             "viewer_status",
@@ -83,7 +83,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ("list_objects", "The scene's objects: index, name, type, position, rotation, scale, material and world bounds.", json!({"type": "object", "properties": {}}), "objects"),
         (
             "add_object",
-            "Add an object (a scene node as JSON, e.g. {\"type\":\"box\",\"size\":[1,0.5,2],\"position\":[0,1,0],\"material\":\"oak\"}). A \"union\" node with \"children\" makes a compound object. \"place\" in the node puts it: {\"on\": object or true}, {\"under\": object}, {\"against\": object, \"side\": \"left\" / \"right\" / \"front\" / \"back\", \"gap\": metres}. drop: let it fall and settle with the physics. Returns its index, where it is, what it touches and what is wrong with that.",
+            "Add an object (a scene node as JSON, e.g. {\"type\":\"box\",\"size\":[1,0.5,2],\"position\":[0,1,0],\"material\":\"oak\"}). A \"union\" node with \"children\" makes a compound object. \"place\" in the node puts it: {\"on\": object or true}, {\"under\": object}, {\"against\": object, \"side\": \"left\" / \"right\" / \"front\" / \"back\", \"gap\": metres}. drop: let it fall and settle with the physics. Returns its index, where it is, what it touches and what is wrong with that. It is then the selected object, outlined for the user (run_command deselect).",
             json!({"type": "object", "properties": {"node": {"type": "object"}, "drop": {"type": "boolean"}}, "required": ["node"]}),
             "add",
         ),
@@ -101,7 +101,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "add_objects",
-            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, and what floats or has sunk in.",
+            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, what each touches, and what floats or has sunk in.",
             json!({"type": "object", "properties": {"nodes": {"type": "array", "items": {"type": "object"}}}, "required": ["nodes"]}),
             "add_many",
         ),
@@ -144,8 +144,10 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "raycast",
-            "Cast a ray into the scene: with x and z, straight down from high above (the ground's height there); or from origin along direction. Returns the hit point, normal, distance and object.",
-            json!({"type": "object", "properties": {"x": {"type": "number"}, "z": {"type": "number"}, "origin": vec3, "direction": vec3}}),
+            "Cast a ray into the scene: with x and z, straight down from high above (the ground's height there); or from origin along direction. Returns the hit point, normal, distance and object. With points, many places in one call: the `heights` there, and the object or objects they are of.",
+            json!({"type": "object", "properties": {"x": {"type": "number"}, "z": {"type": "number"}, "origin": vec3, "direction": vec3,
+                "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[x, z], ...], 200 at most."},
+                "object": {"description": "Only the height of this one, whatever is over it: \"ground\", under a roof or a tree.", "oneOf": [{"type": "integer"}, {"type": "string"}]}}}),
             "raycast",
         ),
         (
@@ -160,6 +162,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
                 "position": vec3, "look_at": vec3, "fov_degrees": {"type": "number", "description": "With position (default 50)."},
                 "light": {"type": "boolean", "description": "With a light at the camera, for dark places."},
                 "width": {"type": "integer", "description": "Pixels (default 800; aside 640, a sheet 960)."},
+                "height": {"type": "integer", "description": "For a picture of just this shape, drawn aside (default: eight to five; the user's view: the window's)."},
                 "samples": {"type": "integer", "description": "Samples per pixel (default 16; aside 4)."},
                 "timeout": {"type": "number", "description": "Seconds at most (default 15; aside 20)."}
             }}),
@@ -167,7 +170,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "check_scene",
-            "What is wrong with the scene, measured: what floats just above what it was to stand on, has sunk into something, is hidden inside another object, shows black or burnt out, or could not be compiled; each with the move that puts it right. Notes: what hangs in the air, what neither the camera nor a saved view sees.",
+            "What is wrong with the scene, measured: what floats just above what it was to stand on, has sunk into something, is hidden inside another object, shows black or burnt out, or could not be compiled; each with the move that puts it right. What is meant to be sunk in what is below it (a rock in the ground) is passed over once it is locked: true. Notes: what hangs in the air, what neither the camera nor a saved view sees.",
             json!({"type": "object", "properties": {"objects": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Only these (default: all)."}, "timeout": {"type": "number", "description": "Seconds at most (default 8)."}}}),
             "check",
         ),

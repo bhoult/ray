@@ -18,13 +18,13 @@ One thing of several parts: a \"union\" with \"children\" in its own coordinates
 A wheel is a cylinder (or torus) with rotation [90,0,0]: its axle then lies along z; [0,0,90]: along x.
 
 PLACING (add_object, add_objects, update_object work the heights out)
-A top-level node may have \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below it), {\"under\": \"ceiling\"}, {\"against\": \"back wall\"}, {\"against\": \"table\", \"side\": \"left\", \"gap\": 0.1}, {\"on\": \"floor\", \"against\": \"back wall\"}. Its position then says where along the others (left out: the middle); a node may be placed on one before it in the same call. The gap is to the wall where there is one. \"on\" a thing comes down onto its top; for a shelf name the board ({\"on\": \"bookcase/middle board\"}) or give a height just above it (position y). Answers say what an object touches, and what floats or has sunk in; of several with the same name \"apple #15\" (its index) is one.
+A top-level node may have \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below it), {\"under\": \"ceiling\"}, {\"against\": \"back wall\"}, {\"against\": \"table\", \"side\": \"left\", \"gap\": 0.1}, {\"on\": \"floor\", \"against\": \"back wall\"}. Its position then says where along the others (left out: the middle); a node may be placed on one before it in the same call. The gap is to the wall where there is one. \"on\" a thing comes down onto its top; for a shelf name the board ({\"on\": \"bookcase/middle board\"}) or give a height just above it (position y). Answers say what an object touches, and what floats or has sunk in (what is meant to stand in the ground: \"locked\": true ends that); of several with the same name \"apple #15\" (its index) is one.
 A new scene has a flat ground called \"floor\" at y 0, 2 km wide: build on it, or delete it first.
 ";
 
 /// (one call's nodes; `the_pages_example_is_sound` in check.rs builds them)
 pub const EXAMPLE: &str = r#"[
-{"type":"union","name":"table","place":{"on":true},"position":[0,0,-0.5],"material":"walnut","children":[
+{"type":"union","name":"table","place":{"on":true},"position":[0,0,-0.5],"material":{"color":[0.3,0.17,0.08],"roughness":0.5},"children":[
  {"type":"box","name":"top","size":[1.2,0.04,0.7],"position":[0,0.73,0],"rounding":0.005},
  {"type":"mirror","axes":"xz","child":{"type":"box","size":[0.05,0.71,0.05],"position":[0.55,0.355,0.3]}}]},
 {"type":"union","name":"lamp","place":{"on":"table"},"position":[0.4,0,-0.6],"children":[
@@ -38,7 +38,7 @@ const MATERIALS: &str = "\
 MATERIAL: a scene material's name, a library one's (copied into the scene by itself), or an object: color [r,g,b] 0..1, roughness 0..1, metallic 0..1, emission [r,g,b], transmission 0..1 (glass 1, ior 1.5), texture with color2, texture_scale (per metre), roughness2, warp, bump, space (\"object\", or \"world\" for floors).
 Colours are linear light, darker than a paint chart's: grass [0.05,0.12,0.03], leaves [0.03,0.09,0.02], wood [0.3,0.17,0.08], brick [0.35,0.12,0.07], white wall [0.75,0.73,0.7].
 Anything with emission lights what is round it: a lamp that lights a room at night is a sphere of radius 0.05 at about [600,430,250] (half the radius: four times that), a third of it by day; a sign or a screen 1 to 5. A bulb inside a closed shade gives no light: leave the shade open below.
-\"wood\" has its rings round the object's own y axis: circles on a table top. For boards a plain wood colour, or \"bricks\" with two wood colours, texture_scale 1, space \"world\".
+\"wood\" (oak, walnut) has its rings round the y axis of the whole object: circles on a table top. For grain along boards lay the object on its side, its y along them. A deck, 13 boards 3 m long: {\"type\":\"repeat\",\"rotation\":[90,0,0],\"period\":[0.15,0,0],\"count\":[6,0,0],\"child\":{\"type\":\"box\",\"size\":[0.14,3,0.04]},\"material\":{\"color\":[0.3,0.17,0.08],\"color2\":[0.17,0.09,0.04],\"texture\":\"wood\",\"texture_scale\":4}}. \"bricks\" are blocks of 2 by 0.5 m at texture_scale 1, of 25 by 6 cm at 8.
 ";
 
 /// A default as the short list writes it: 0.1, not 0.10000000149011612.
@@ -84,7 +84,7 @@ pub fn page(library: &[String], own: &[String]) -> String {
     if !own.is_empty() {
         let _ = writeln!(t, "The scene's own: {}.", own.join(", "));
     }
-    t += "\nENVIRONMENT (set_environment): sky \"day\" / \"stars\" / \"off\", time_of_day 0..24 (6 sunrise, 12 noon), sun_azimuth (degrees from -z toward +x: 90 is from the right, 180 from the front), sun_elevation, sun_level and ambient_level (1 as it is), clouds 0..1, fog_density, haze_density.\n";
+    t += "\nENVIRONMENT (set_environment): sky \"day\" / \"stars\" / \"off\", sun_azimuth (degrees from -z toward +x: 90 is from the right, 180 from the front), sun_elevation, time_of_day 0..24 (6 sunrise, 18 sunset; those two are then the sun's place at 12), sun_level and ambient_level (1 as it is), clouds 0..1, fog_density, haze_density.\n";
     t += "\nMORE: about: a list of shapes (every field, with an example), \"materials\", \"textures\", \"environment\", \"objects\" (friction, mass, locked...), \"fractals\", or \"all\" (110,000 characters).";
     t
 }
@@ -165,6 +165,12 @@ mod tests {
         for w in ["box size=[1,1,1] rounding=0:", "bricks", "my red", "Library: oak, glass."] {
             assert!(t.contains(w), "{w}");
         }
+        // (the deck in it is one: 13 boards, 3 m long, lying flat)
+        let deck = MATERIALS.split_once("3 m long: ").unwrap().1;
+        let deck = serde_json::Deserializer::from_str(deck).into_iter::<Value>().next().unwrap().unwrap();
+        let s = crate::scene::Scene::from_value(&json!({ "objects": [deck] }), &mut Default::default()).unwrap();
+        let size = s.objects[0].aabb.size();
+        assert!(s.problems.is_empty() && (size.x - 1.94).abs() < 0.02 && (size.y - 0.04).abs() < 0.01 && (size.z - 3.0).abs() < 0.01, "{size:?}");
         let v = about(&["box", "materials", "fractals"]).unwrap();
         assert_eq!(v["box"]["defaults"]["size"], json!([1.0, 1.0, 1.0]));
         assert!(v["materials"]["roughness"].is_string() && v["fractals"]["mandelbulb"].is_string());

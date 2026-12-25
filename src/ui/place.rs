@@ -6,7 +6,7 @@
 //! means what Edit > Arrange > Set down means by it (`Solids::rest`).
 
 use super::doc;
-use super::solid::{DOWN, Other, Solids, UP, Way};
+use super::solid::{DOWN, Other, Solids, UP, Way, still};
 use crate::math::Vec3;
 use serde_json::Value;
 
@@ -114,6 +114,10 @@ pub fn put(s: &mut Solids, a: usize, p: &Place, stood: bool, name: &dyn Fn(usize
         };
         // (beside a wall on the floor the gap is the wall's)
         let gap = if p.against.is_some() { 0.0 } else { p.gap };
+        // (it stands there, but for a hair: its numbers stay as they are)
+        if to == To::Any && gap == 0.0 && w.travel.abs() <= still(own.size().max_comp()) {
+            return Ok(());
+        }
         s.shift(a, way.dir() * (w.travel - gap));
         Ok(())
     };

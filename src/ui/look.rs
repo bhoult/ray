@@ -82,7 +82,9 @@ pub struct Look {
     pub hide_parts: Vec<Part>,
     /// under the headlight
     pub light: bool,
+    /// of the whole sheet; the height (none: eight to five) too
     pub width: usize,
+    pub height: Option<usize>,
     pub samples: u32,
     pub within: Duration,
 }
@@ -331,7 +333,7 @@ fn look(now: &Now, l: &Look, cache: &mut TerrainCache) -> Result<Value, String> 
     let columns = if l.eyes.len() <= 2 { l.eyes.len().max(1) } else { (l.eyes.len() as f32).sqrt().ceil() as usize };
     let rows = l.eyes.len().div_ceil(columns);
     let w = (l.width / columns).max(64);
-    let size = (w, w * 5 / 8);
+    let size = (w, l.height.map_or(w * 5 / 8, |h| (h / rows).max(40)));
     // what the sides look at, and points on it, to see what is in the way
     let sides = l.eyes.iter().any(|e| matches!(e, Eye::Side(_)));
     let (of, whole) = if asked.is_empty() { everything(&solids, n) } else { (l.of.iter().copied().chain(n..n + l.parts.len()).collect(), None) };
@@ -472,7 +474,7 @@ mod tests {
     }
 
     fn ask(eyes: Vec<Eye>, of: Vec<usize>) -> Look {
-        Look { eyes, of, parts: vec![], alone: false, hide: vec![], hide_parts: vec![], light: false, width: 160, samples: 1, within: Duration::from_secs(20) }
+        Look { eyes, of, parts: vec![], alone: false, hide: vec![], hide_parts: vec![], light: false, width: 160, height: None, samples: 1, within: Duration::from_secs(20) }
     }
 
     /// Every side has the whole box in the picture, and no more room round
@@ -511,6 +513,9 @@ mod tests {
         assert!(note.contains("without ceiling"), "{note}");
         assert_eq!(note.matches("without").count(), 1, "{note}");
         assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(160), Some(50)));
+        // (a height given is that of the whole sheet)
+        let r = look(&now, &Look { height: Some(120), ..ask(sides(&["top", "front", "left"]), vec![]) }, &mut TerrainCache::default()).unwrap();
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(160), Some(120)));
         let r = look(&now, &ask(sides(&["below"]), vec![2]), &mut TerrainCache::default()).unwrap();
         assert!(r["note"].as_str().unwrap().contains("without plane #0"), "{}", r["note"]);
         let only = Look { of: vec![0], ..ask(sides(&["front"]), vec![0]) };

@@ -322,6 +322,18 @@ reqs = [
     ("list_objects", {}),
     ("update_object", {"object": "lamp", "move": [1e300, 0, 0]}),
     ("screenshot", {"object": "lamp/foot", "views": ["front"], "width": 200, "samples": 1}),
+    # what a session that built a lake stumbled over: nothing to deselect, a
+    # picture of a shape, one field of what a mirror mirrors
+    ("run_command", {"name": "deselect"}),
+    ("run_command", {"name": "deselect"}),
+    ("screenshot", {"width": 256, "height": 144, "samples": 1}),
+    ("update_object", {"object": "table/1", "set": {"child": {"size": [0.06, 0.71, 0.06]}}}),
+    ("get_scene", {"object": "table/1"}),
+    # heights at many places in one call: of what is highest there, and of the
+    # floor under it
+    ("raycast", {"points": [[0, -0.5], [5, 5], [1.7, -0.5]]}),
+    ("raycast", {"points": [[0, -0.5], [5, 5], [1.7, -0.5]], "object": "floor"}),
+    ("raycast", {"points": [[0, -0.5], [5]]}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -769,6 +781,16 @@ check(200, "moved up with things on it, the answer says that all of it floats", 
 check(202, "one of two with the same name, by its index", not err(202) and (data(202) or {}).get("name") == "apple #7" and [o.get("position")[0] for o in (data(203) or []) if o["name"].startswith("apple")] == [-0.2, 0.15], text(202)[:300])
 check(204, "a move out of the world is refused", err(204) and "km away" in text(204), text(204)[:200])
 check(205, "a screenshot of a part frames the part, and says so", not err(205) and "Framed: lamp/foot" in text(205) and size(205) == (200, 125), text(205)[:300])
+check(206, "what each of several added objects touches", ((data(172) or {}).get("touches") or {}).get("cup") == "table", text(172)[:300])
+check(207, "with nothing selected a deselect does nothing, and is no fault", not err(206) and not err(207) and (data(207) or {"selected": "?"}).get("selected") is None, text(207)[:200])
+check(207, "a scene without a file says so, one that is saved does not", (data(192) or {}).get("unnamed") is True and "unnamed" not in (data(207) or {"unnamed": 1}))
+check(208, "a screenshot of a height given has that shape, from the user's camera", not err(208) and size(208) == (256, 144) and "the user's camera" in text(208), f"{size(208)} {text(208)[:200]}")
+child = (((data(210) or {}).get("object") or data(210) or {}).get("child")) or {}
+check(210, "one field of what a mirror mirrors is changed, the rest of it stays", not err(209) and child.get("size") == [0.06, 0.71, 0.06] and child.get("type") == "box" and child.get("position") == [0.55, 0.355, 0.3], f"{text(209)[:150]} {text(210)[:200]}")
+h211, h212 = data(211) or {}, data(212) or {}
+check(211, "a raycast at many places gives the height and the name of each", not err(211) and near(h211.get("heights"), [0.75, 0, 1.2], 1e-3) and h211.get("objects") == ["table", "floor", "bookcase"], text(211)[:200])
+check(212, "or of one object, whatever stands over it", not err(212) and near(h212.get("heights"), [0, 0, 0], 1e-3) and h212.get("object") == "floor", text(212)[:200])
+check(213, "a place that is none is refused", err(213) and "[x, z]" in text(213), text(213)[:200])
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if slows:

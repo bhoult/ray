@@ -109,6 +109,12 @@ fn hair(wide: f32) -> f32 {
     (wide * 0.002).min(0.002)
 }
 
+/// A move shorter than this is none, of a thing so large: what stands a hair
+/// off is left as it is written (as Set down leaves it).
+pub fn still(size: f32) -> f32 {
+    (size * 0.01).clamp(0.0, 0.0015)
+}
+
 /// Two objects, one beside the other: metres between them, less than nothing
 /// where one is in the other (how deep). `buried`: all of the one's surface
 /// is inside the other, or (the second) all of the other's inside the one.
@@ -172,17 +178,36 @@ fn lanes(p: &[Vec3]) -> V8 {
 
 /// Eight rays at once from `o` along `d` to where `dist` is nothing: how far
 /// each went (none: it met nothing within `far`), and which began inside.
-fn march(dist: &mut dyn FnMut(V8) -> F8, o: V8, d: V8, far: F8) -> ([Option<f32>; 8], M8) {
+/// `sure`: the distance is one, and no estimate; a ray that runs along the
+/// side of a thing has then not come to it, and one that has to go on so to
+/// the end meets nothing.
+fn march(dist: &mut dyn FnMut(V8) -> F8, sure: bool, o: V8, d: V8, far: F8) -> ([Option<f32>; 8], M8) {
     let mut t = F8::zero();
     let mut hit = M8::none_set();
     let mut inside = M8::none_set();
-    for step in 0..200 {
+    // (no step is shorter than what tells two such places apart)
+    let least = o.abs().max_comp() * F8::splat(2.5e-7);
+    // (up in a wall, a finger's breadth in from its side, that far at a time)
+    for step in 0..if sure { 1000 } else { 200 } {
         let r = dist(V8::at(o, d, t));
         if step == 0 {
             inside = r.lt(F8::splat(-HIT));
         }
-        hit |= r.lt(F8::splat(HIT));
-        t = F8::select(hit, t, t + r.max(F8::splat(HIT * 0.5)));
+        let near = r.lt(F8::splat(HIT)).and_not(hit);
+        let mut there = near;
+        let mut least = least;
+        if sure && near.any() {
+            // (into it or, a sheet, through it: a little further on it is not
+            // as near still)
+            let mut leaves = M8::none_set();
+            for on in [10.0, 50.0] {
+                leaves |= dist(V8::at(o, d, t + F8::splat(HIT * on))).abs().gt(F8::splat(HIT * 1.5));
+            }
+            there = near & leaves;
+            least = F8::select(near.and_not(leaves), F8::splat(HIT * 50.0), least);
+        }
+        hit |= there;
+        t = F8::select(hit, t, t + r.max(F8::splat(HIT * 0.5)).max(least).max(t * 2.5e-7));
         // (written so that a NaN counts as past the end)
         if (hit | !t.lt(far)).all() {
             break;
@@ -315,6 +340,11 @@ impl<'a> Solids<'a> {
         best
     }
 
+    /// Whether its distance is one everywhere (`march`).
+    fn sure(&self, top: usize) -> bool {
+        self.step(top) >= 1.0
+    }
+
     /// How far `a` goes along `way` until it touches `other`. One object:
     /// from where it stands; if it stands in the other, or past it, as if it
     /// came from outside. All of them: `rest`. None where nothing of the
@@ -346,8 +376,9 @@ impl<'a> Solids<'a> {
     /// from a little behind the surface that comes to stand, at every place of
     /// it, so what stands on the thing or in it is no floor of its. What that
     /// is in there it is sunk in, and comes back out of; but of two things in
-    /// one another the lower is the floor, and one it is in only by its side
-    /// (out of it sooner sideways) is beside it.
+    /// one another the lower is the floor, and what it is in only by its side
+    /// does not hold it (`held_by`). Where the time is up first it is as far as
+    /// is known by then, and never back: a guess lifts nothing.
     fn rest(&self, a: usize, but: &[usize], way: Way) -> Option<Sweep> {
         let mut last: Option<Sweep> = None;
         let mut out = vec![false; self.parts.len()];
@@ -376,19 +407,18 @@ impl<'a> Solids<'a> {
             });
             // (no time to find anything: as far as the boxes say it can go)
             if best.is_none() && last.is_none() && self.late() {
-                let p = pairs.first()?;
-                let s = p.boxes_meet();
-                return Some(Sweep { travel: s.travel.max(0.0), ..s });
+                last = pairs.first().map(Pair::boxes_meet);
+                break;
             }
             match best {
                 Some(b) if last.is_none() || b.travel < 0.0 => last = Some(Sweep { travel: gone + b.travel, ..b }),
-                _ => return last,
+                _ => break,
             }
-            if best.is_none_or(|b| b.travel > -4.0 * HIT) || self.late() {
+            if best.is_none_or(|b| b.travel > -4.0 * HIT) {
                 break;
             }
         }
-        last
+        last.map(|l| if self.late() { Sweep { travel: l.travel.max(0.0), ..l } } else { l })
     }
 
     /// Whether `a` is level with the end of `b` along the way or past it: at
@@ -415,24 +445,31 @@ impl<'a> Solids<'a> {
                 return None;
             }
         }
-        let ((rear, front), (first, last)) = (way.span(ab), way.span(bb));
+        let ((rear, front), (mut first, last)) = (way.span(ab), way.span(bb));
+        // (a level ground has no box, but a height)
+        if let [i] = self.parts[b][..]
+            && let Shape::Plane { n, d } = &self.scene.objects[i as usize].shape
+            && n.dot(way.dir()) < -0.999_999
+        {
+            first = -(d + n.dot(self.moved(b)));
+        }
         Some(Pair { a, b, way, off, lo, hi, rear, front, first, last, size: ab.size().max_comp().max(1e-3) })
     }
 
     /// What each of these columns has: how far `a` can go there.
-    fn columns(&self, ctx: &Ctx, regs: &mut Regs, p: &Pair, start: Start, side: &mut Option<f32>, at: &[[f32; 2]]) -> Seen {
+    fn columns(&self, ctx: &Ctx, regs: &mut Regs, p: &Pair, start: Start, most: &mut Option<f32>, at: &[[f32; 2]]) -> Seen {
         let mut seen = Seen { found: Vec::with_capacity(at.len()), mine: false, within: false };
         let (way, dir) = (p.way, V8::splat(p.way.dir()));
         let off = V8::splat(p.off);
         let room = p.size * 0.01 + 1e-4;
         let ground = self.ground(p.b) && way == DOWN;
-        let step = self.parts[p.b].iter().map(|&i| self.scene.objects[i as usize].step.clamp(0.05, 1.0)).fold(1.0, f32::min);
+        let step = self.step(p.b);
         for eight in at.chunks(8) {
             if self.late() {
                 break;
             }
             let along = |x: &dyn Fn(usize) -> f32| lanes(&eight.iter().enumerate().map(|(i, c)| way.point(x(i), c[0], c[1])).collect::<Vec<_>>());
-            let (hits, _) = march(&mut |q| self.dist(ctx, regs, p.a, q - off), along(&|_| p.front + room), -dir, F8::splat(p.front - p.rear + room * 2.0));
+            let (hits, _) = march(&mut |q| self.dist(ctx, regs, p.a, q - off), self.sure(p.a), along(&|_| p.front + room), -dir, F8::splat(p.front - p.rear + room * 2.0));
             if hits.iter().take(eight.len()).all(Option::is_none) {
                 seen.found.extend(eight.iter().map(|_| None));
                 continue;
@@ -446,36 +483,29 @@ impl<'a> Solids<'a> {
             };
             let from: [f32; 8] = std::array::from_fn(|i| if let Start::At(f) = start { f } else { mine[i] - back });
             let far = if p.last.is_finite() { (p.last - from.iter().copied().fold(f32::INFINITY, f32::min)).max(0.0) + p.size * 0.1 } else { 1e4 };
-            let (theirs, inside) = march(&mut |q| self.dist(ctx, regs, p.b, q), along(&|i| from[i]), dir, F8::splat(far));
+            let (theirs, inside) = march(&mut |q| self.dist(ctx, regs, p.b, q), self.sure(p.b), along(&|i| from[i]), dir, F8::splat(far));
             let mut on = theirs.map(|t| t.unwrap_or(f32::INFINITY));
             let within: [bool; 8] = std::array::from_fn(|i| i < eight.len() && hits[i].is_some() && inside.lane(i));
-            // (begun on the very surface of it: that is a floor if it goes on
-            // into it, else the side of what stands beside it)
-            if let Start::Own = start
-                && (0..8).any(|i| on[i] < HIT && !within[i])
-            {
-                let deeper = self.dist(ctx, regs, p.b, along(&|i| from[i] + HIT * 10.0));
-                on = std::array::from_fn(|i| if on[i] < HIT && !within[i] && deeper.lane(i) > -HIT * 2.0 { f32::INFINITY } else { on[i] });
-            }
             if within.contains(&true) {
                 seen.within = true;
                 if let Start::Own = start {
                     // how far that goes from there, on and back
-                    let mut out = |d: V8| march(&mut |q| self.dist(ctx, regs, p.b, q) * -step, along(&|i| from[i]), d, F8::splat(1e4)).0.map(|t| t.unwrap_or(f32::INFINITY));
+                    let mut out = |d: V8| march(&mut |q| self.dist(ctx, regs, p.b, q) * -step, self.sure(p.b), along(&|i| from[i]), d, F8::splat(1e4)).0.map(|t| t.unwrap_or(f32::INFINITY));
                     let (up, down) = (out(-dir), if ground { [f32::INFINITY; 8] } else { out(dir) });
-                    let (tops, _) = march(&mut |q| self.dist(ctx, regs, p.a, q - off), along(&|_| p.rear - room), dir, F8::splat(p.front - p.rear + room * 2.0));
+                    let (tops, _) = march(&mut |q| self.dist(ctx, regs, p.a, q - off), self.sure(p.a), along(&|_| p.rear - room), dir, F8::splat(p.front - p.rear + room * 2.0));
                     let mut past = [false; 8];
+                    let here: Vec<[f32; 2]> = (0..8).filter(|&i| within[i] && up[i].is_finite()).map(|i| eight[i]).collect();
                     for i in (0..8).filter(|&i| within[i]) {
                         let (its_first, its_last) = (from[i] - up[i], from[i] + down[i]);
                         let my_first = p.rear - room + tops[i].unwrap_or(room);
                         // (the ground is a floor in any case)
                         past[i] = !ground && (its_last < mine[i] + hair(p.size) || its_first + its_last < my_first + mine[i]);
-                        let beside = |side: &mut Option<f32>, regs: &mut Regs| *side.get_or_insert_with(|| self.sideways(ctx, regs, p)) < up[i];
-                        on[i] = if past[i] || !up[i].is_finite() || (!ground && beside(side, regs)) { f32::INFINITY } else { -up[i] };
+                        let mut beside = || !ground && *most.get_or_insert_with(|| self.held_by(ctx, regs, p, back, &here)) < up[i];
+                        on[i] = if past[i] || !up[i].is_finite() || beside() { f32::INFINITY } else { -up[i] };
                     }
                     if past.contains(&true) {
                         let next = std::array::from_fn::<f32, 8, _>(|i| if past[i] && down[i].is_finite() { down[i] + HIT * 4.0 } else { 0.0 });
-                        let (theirs, _) = march(&mut |q| self.dist(ctx, regs, p.b, q), along(&|i| from[i] + next[i]), dir, F8::splat(far));
+                        let (theirs, _) = march(&mut |q| self.dist(ctx, regs, p.b, q), self.sure(p.b), along(&|i| from[i] + next[i]), dir, F8::splat(far));
                         for i in (0..8).filter(|&i| past[i] && next[i] > 0.0) {
                             on[i] = theirs[i].map_or(f32::INFINITY, |t| next[i] + t);
                         }
@@ -487,31 +517,106 @@ impl<'a> Solids<'a> {
         seen
     }
 
-    /// The least way out of `b` for `a` across the way they are on.
-    fn sideways(&self, ctx: &Ctx, regs: &mut Regs, p: &Pair) -> f32 {
-        let across = Way::all().into_iter().filter(|w| w.axis != p.way.axis).filter_map(|w| self.pair(p.a, p.b, w, p.off));
-        let mut least = f32::INFINITY;
-        for q in across {
-            if let Some(s) = self.seek(ctx, regs, &q, q.outside()).0 {
-                least = least.min((-s.travel).max(0.0));
+    /// How far back out of `b` it has to come at most, `a` being in it: where
+    /// only its side is in it, that is out of it sooner sideways than over
+    /// the top (a crate a little way in a wall), and by a wall and a floor of
+    /// one shape it is held by the floor. Infinity: as far as it is in it
+    /// anywhere. `here`: columns where it is in it, which a first look may have
+    /// none of. (`beside` in Set down's measure.rs, for any of the six ways.)
+    fn held_by(&self, ctx: &Ctx, regs: &mut Regs, p: &Pair, back: f32, here: &[[f32; 2]]) -> f32 {
+        const FEW: usize = 96;
+        let (way, dir, off, step) = (p.way, V8::splat(p.way.dir()), V8::splat(p.off), self.step(p.b));
+        let few = |n: usize| n.div_ceil(FEW).max(1);
+        let place = |some: &[(f32, [f32; 2])], along: f32, by: [f32; 2]| lanes(&some.iter().map(|(t, c)| way.point(t + along, c[0] + by[0], c[1] + by[1])).collect::<Vec<_>>());
+        // where the surface that comes to stand is at some places, infinity
+        // back where there is none of it
+        let room = p.size * 0.01 + 1e-4;
+        let front = |regs: &mut Regs, at: &[[f32; 2]]| -> Vec<f32> {
+            let mut out = Vec::with_capacity(at.len());
+            for eight in at.chunks(8) {
+                let o = lanes(&eight.iter().map(|c| way.point(p.front + room, c[0], c[1])).collect::<Vec<_>>());
+                let (hits, _) = march(&mut |q| self.dist(ctx, regs, p.a, q - off), self.sure(p.a), o, -dir, F8::splat(p.front - p.rear + room * 2.0));
+                out.extend(hits.iter().take(eight.len()).map(|t| t.map_or(f32::NEG_INFINITY, |t| p.front + room - t)));
+            }
+            out
+        };
+        let at = [&self.first_look(p), here].concat();
+        // (behind it, as it is looked for from)
+        let under: Vec<(f32, [f32; 2])> = front(regs, &at).into_iter().zip(at).filter(|x| x.0.is_finite()).map(|(t, c)| (t - back, c)).collect();
+        let mut deep: Vec<((f32, [f32; 2]), f32)> = Vec::new();
+        for eight in under.chunks(8) {
+            if self.late() {
+                return f32::INFINITY;
+            }
+            let o = place(eight, 0.0, [0.0; 2]);
+            let d = self.dist(ctx, regs, p.b, o);
+            if d.lt(F8::zero()).any() {
+                let (ups, _) = march(&mut |q| self.dist(ctx, regs, p.b, q) * -step, self.sure(p.b), o, -dir, F8::splat(1e4));
+                deep.extend((0..eight.len()).filter(|&i| d.lane(i) < 0.0).map(|i| (eight[i], ups[i].unwrap_or(f32::INFINITY))));
             }
         }
-        least
+        let highest = deep.iter().map(|d| d.1).filter(|u| u.is_finite()).fold(0.0, f32::max);
+        // back by none, or by as much as frees some of it, a few of those
+        let hair = HIT * 10.0 + p.size * 2e-4;
+        let mut by_some: Vec<f32> = deep.iter().map(|d| d.1).filter(|u| u.is_finite()).collect();
+        by_some.sort_by(f32::total_cmp);
+        by_some.dedup_by(|a, b| *a - *b < hair);
+        let every = by_some.len().div_ceil(8).max(1);
+        by_some = by_some.into_iter().rev().step_by(every).collect();
+        let some: Vec<(f32, [f32; 2])> = under.iter().copied().step_by(few(under.len())).chain(deep.iter().map(|d| d.0).step_by(few(deep.len()))).collect();
+        for h in std::iter::once(0.0).chain(by_some.into_iter().rev()) {
+            if highest - h <= hair {
+                break;
+            }
+            // what of it would be in it still, so far back
+            let held: Vec<(f32, [f32; 2])> = deep.iter().filter(|(_, u)| *u > h + hair).map(|d| d.0).collect();
+            let held: Vec<(f32, [f32; 2])> = held.iter().copied().step_by(few(held.len())).collect();
+            for k in 0..8 {
+                let far = (highest - h) / (1u32 << (7 - k)) as f32;
+                for turn in 0..8 {
+                    if self.late() {
+                        return f32::INFINITY;
+                    }
+                    let (y, x) = (turn as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    let by = [x * far, y * far];
+                    // moved so, is nothing of it in there (looked at from
+                    // both: a thin post is missed by a wide thing's points)
+                    if some.chunks(8).all(|e| !self.dist(ctx, regs, p.b, place(e, -h - hair, by)).lt(F8::zero()).any()) {
+                        let its = front(regs, &held.iter().map(|(_, c)| [c[0] - by[0], c[1] - by[1]]).collect::<Vec<_>>());
+                        if its.iter().zip(&held).all(|(t, h)| *t < h.0) {
+                            return h + hair;
+                        }
+                    }
+                }
+            }
+        }
+        f32::INFINITY
+    }
+
+    /// In how short steps its estimate is to be marched.
+    fn step(&self, top: usize) -> f32 {
+        self.parts[top].iter().map(|&i| self.scene.objects[i as usize].step.clamp(0.05, 1.0)).fold(1.0, f32::min)
+    }
+
+    /// Columns over what the two share: a grid, and one through the middle of
+    /// every part of either.
+    fn first_look(&self, p: &Pair) -> Vec<[f32; 2]> {
+        let mut at: Vec<[f32; 2]> = (0..GRID * GRID).map(|i| [i % GRID, i / GRID]).map(|c| [0, 1].map(|k| p.lo[k] + (p.hi[k] - p.lo[k]) * (c[k] as f32 + 0.5) / GRID as f32)).collect();
+        let axis = |k: usize| (p.way.axis + 1 + k) % 3;
+        for (top, off) in [(p.a, p.off), (p.b, Vec3::ZERO)] {
+            at.extend(self.leaves(top, 96).iter().map(|b| b.center() + off).map(|c| [c.get(axis(0)), c.get(axis(1))]).filter(|c| (0..2).all(|k| c[k] > p.lo[k] && c[k] < p.hi[k])));
+        }
+        at
     }
 
     /// Where `a` first meets `b` along the way, over all the columns the two
     /// share; and whether it was looked for from inside `b` anywhere.
     fn seek(&self, ctx: &Ctx, regs: &mut Regs, p: &Pair, start: Start) -> (Option<Sweep>, bool) {
-        let mut side = None;
+        let mut most = None;
         let mut within = false;
         let wide = [0, 1].map(|k| p.hi[k] - p.lo[k]);
-        let mut at: Vec<[f32; 2]> = (0..GRID * GRID).map(|i| [i % GRID, i / GRID]).map(|c| [0, 1].map(|k| p.lo[k] + wide[k] * (c[k] as f32 + 0.5) / GRID as f32)).collect();
-        // (and one through the middle of every part)
-        let axis = |k: usize| (p.way.axis + 1 + k) % 3;
-        for (top, off) in [(p.a, p.off), (p.b, Vec3::ZERO)] {
-            at.extend(self.leaves(top, 96).iter().map(|b| b.center() + off).map(|c| [c.get(axis(0)), c.get(axis(1))]).filter(|c| (0..2).all(|k| c[k] > p.lo[k] && c[k] < p.hi[k])));
-        }
-        let mut seen = self.columns(ctx, regs, p, start, &mut side, &at);
+        let mut at = self.first_look(p);
+        let mut seen = self.columns(ctx, regs, p, start, &mut most, &at);
         within |= seen.within;
         // (what stands on it: nothing of that is before any of its surface)
         if matches!(start, Start::Own) && seen.mine && seen.found.iter().all(Option::is_none) {
@@ -526,7 +631,7 @@ impl<'a> Solids<'a> {
         if !self.plain(p.b) {
             tips.extend(self.tips(ctx, regs, p, false));
         }
-        let more = self.columns(ctx, regs, p, start, &mut side, &tips);
+        let more = self.columns(ctx, regs, p, start, &mut most, &tips);
         within |= more.within;
         at.truncate(seen.found.len());
         at.extend(&tips[..more.found.len()]);
@@ -548,7 +653,7 @@ impl<'a> Solids<'a> {
                     break;
                 }
                 let round: Vec<[f32; 2]> = (0..9).filter(|i| *i != 4).map(|i| [i % 3, i / 3]).map(|o| [0, 1].map(|k| (c[k] + step[k] * (o[k] as f32 - 1.0)).clamp(p.lo[k], p.hi[k]))).collect();
-                let near = self.columns(ctx, regs, p, start, &mut side, &round);
+                let near = self.columns(ctx, regs, p, start, &mut most, &round);
                 let better = near.found.iter().zip(&round).filter_map(|(s, c)| Some(((*s)?, *c))).min_by(|x, y| x.0.travel.total_cmp(&y.0.travel)).filter(|n| n.0.travel < s.travel - 1e-7);
                 match better {
                     Some(n) => (s, c) = n,
@@ -646,7 +751,7 @@ impl<'a> Solids<'a> {
                         out.clear();
                         return;
                     }
-                    let (hits, _) = march(&mut |p| self.dist(ctx, regs, top, p), lanes(eight), V8::splat(way.dir()), F8::splat(to - from + room * 2.0));
+                    let (hits, _) = march(&mut |p| self.dist(ctx, regs, top, p), self.sure(top), lanes(eight), V8::splat(way.dir()), F8::splat(to - from + room * 2.0));
                     out.extend(eight.iter().zip(hits).filter_map(|(p, t)| Some(*p + way.dir() * t?)));
                 }
             }
@@ -738,6 +843,39 @@ impl<'a> Solids<'a> {
             .map(|x| (x.0, x.1))
     }
 
+    /// How high its upper side is at these places (x, z), whatever is over it;
+    /// none where there is nothing of it.
+    pub fn heights(&self, top: usize, at: &[[f32; 2]]) -> Vec<Option<f32>> {
+        let Some(b) = self.bounds(top) else { return vec![None; at.len()] };
+        let end = |y: f32, none: f32| if y.is_finite() { y } else { none };
+        let (from, to) = (end(b.max.y, 900.0) + 0.1, end(b.min.y, -1e4) - 0.1);
+        let mut out = Vec::with_capacity(at.len());
+        query(self.scene, &self.s, |ctx, regs| {
+            for eight in at.chunks(8) {
+                let mut y = [Some(from); 8];
+                // (again from just above it: from far up the numbers are coarse)
+                for _ in 0..2 {
+                    let start = y.map(|y| y.map_or(from, |y| (y + 0.5).min(from)));
+                    let o = lanes(&eight.iter().zip(start).map(|(c, y)| Vec3::new(c[0], y, c[1])).collect::<Vec<_>>());
+                    let (t, _) = march(&mut |q| self.dist(ctx, regs, top, q), self.sure(top), o, V8::splat(DOWN.dir()), F8::splat(from - to));
+                    y = std::array::from_fn(|i| y[i].and(t[i]).map(|t| start[i] - t));
+                }
+                // (a landscape's distance goes on beyond its edge)
+                out.extend(eight.iter().zip(y).map(|(c, y)| y.filter(|_| c[0] >= b.min.x && c[0] <= b.max.x && c[1] >= b.min.z && c[1] <= b.max.z)));
+            }
+        });
+        out
+    }
+
+    /// How steep its surface is about here: metres up for every one along;
+    /// without end where it is upright, or looked at from below.
+    pub fn slope(&self, top: usize, at: Vec3) -> f32 {
+        let by = [Vec3::new(0.01, 0.0, 0.0), Vec3::new(0.0, 0.01, 0.0), Vec3::new(0.0, 0.0, 0.01)];
+        let d = query(self.scene, &self.s, |ctx, regs| self.dist(ctx, regs, top, lanes(&by.map(|b| [at + b, at - b]).concat())));
+        let n = Vec3::new(d.lane(0) - d.lane(1), d.lane(2) - d.lane(3), d.lane(4) - d.lane(5));
+        if n.y > 0.0 { n.x.hypot(n.z) / n.y } else { f32::INFINITY }
+    }
+
     /// How many of `points` it hides from `eye`.
     pub fn hides(&self, top: usize, eye: Vec3, points: &[Vec3]) -> usize {
         let Some(b) = self.bounds(top) else { return 0 };
@@ -759,7 +897,7 @@ impl<'a> Solids<'a> {
                 .map(|eight| {
                     let to = lanes(eight) - V8::splat(eye);
                     let far = to.length();
-                    let (hits, inside) = march(&mut |p| self.dist(ctx, regs, top, p), V8::splat(eye), to * far.recip(), far * 0.995);
+                    let (hits, inside) = march(&mut |p| self.dist(ctx, regs, top, p), self.sure(top), V8::splat(eye), to * far.recip(), far * 0.995);
                     (0..eight.len()).filter(|&i| hits[i].is_some() || inside.lane(i)).count()
                 })
                 .sum()
@@ -932,5 +1070,178 @@ mod tests {
         // a fitted box is the object's own
         let b = Solids::fitted(&p[2]).unwrap();
         assert!(near(b.max.y, 1.3, 5e-3) && near(b.min.x, 0.7, 5e-3), "{b:?}");
+    }
+
+    /// How far `thing` goes down to stand on what is `below` it, by the words
+    /// of Edit > Arrange > Set down: these cases are those of its tests
+    /// (arrange.rs), with their numbers. What is below is the same to both.
+    fn goes(what: &str, thing: Value, below: &Value, want: f32) {
+        let mut l = below.as_array().unwrap().clone();
+        l.push(thing);
+        let (s, n) = scene(json!(l));
+        let got = Solids::new(&s, n).sweep(n - 1, Other::AllBut(&[n - 1]), DOWN).map(|w| w.travel);
+        assert!(got.is_some_and(|g| near(g, want, 5e-4)), "{what}: {got:?}, not {want}");
+    }
+
+    #[test]
+    fn what_stands_in_a_thing_does_not_hold_it_up() {
+        let bx = |size: [f32; 3], at: [f32; 3]| json!({ "type": "box", "size": size, "position": at });
+        let plane = json!({ "type": "plane" });
+        let bookcase = json!({ "type": "union", "children": [bx([0.04, 2.0, 0.3], [-0.5, 1.0, 0.0]), bx([0.04, 2.0, 0.3], [0.5, 1.0, 0.0]), bx([1.0, 0.04, 0.3], [0.0, 0.18, 0.0]), bx([1.0, 0.04, 0.3], [0.0, 1.0, 0.0]), bx([1.0, 0.04, 0.3], [0.0, 1.98, 0.0])] });
+        goes("a bookcase that stands", bookcase.clone(), &json!([plane, bx([0.05, 0.2, 0.15], [0.1, 0.3, 0.0])]), 0.0);
+        goes("the book", bx([0.05, 0.2, 0.15], [0.1, 0.5, 0.0]), &json!([plane, bookcase]), 0.2);
+        let slab = json!({ "type": "union", "children": [bx([2.0, 0.1, 2.0], [0.0, 0.05, 0.0]), bx([0.1, 1.5, 0.1], [0.9, 0.75, 0.9])] });
+        goes("a slab with a post", slab, &json!([plane, bx([0.4, 0.4, 0.4], [0.0, 0.3, 0.0])]), 0.0);
+        for up in [0.0, 1.0] {
+            let asphalt = bx([6.0, 0.04, 6.0], [0.0, 0.02 + up, 0.0]);
+            for low in [0.0, -0.01] {
+                let car = json!([plane, bx([1.6, 1.4, 4.0], [0.0, 0.7 + low + up, 0.0])]);
+                goes(&format!("a car park {up} up, a car {low} in it"), asphalt.clone(), &car, up);
+                goes(&format!("a tile {up} up under it"), bx([1.0, 0.04, 1.0], [0.0, 0.02 + up, 0.0]), &car, up);
+            }
+            let (big, small) = (bx([0.5, 0.5, 0.5], [0.0, 0.25 + up, 0.0]), bx([0.3, 0.3, 0.3], [0.0, 0.15 + up, 0.0]));
+            goes(&format!("a crate {up} up, one in it"), big.clone(), &json!([plane, small]), up);
+            goes(&format!("a crate {up} up in another"), small, &json!([plane, big]), up);
+        }
+        goes("a plate in the top of a block", bx([0.4, 0.02, 0.4], [0.0, 0.95, 0.0]), &json!([plane, bx([1.0, 1.0, 1.0], [0.0, 0.5, 0.0])]), -0.06);
+    }
+
+    #[test]
+    fn a_wall_beside_a_thing_does_not_hold_it() {
+        for by in [0.0, 1e-4, -1e-4, 0.003, -0.05, -0.0025, -0.01, -0.3] {
+            let wall = json!({ "type": "box", "size": [0.2, 3, 3], "position": [0.6 + by, 1.5, 0] });
+            for ground in [json!({ "type": "plane" }), json!({ "type": "box", "size": [20, 1, 20], "position": [0, -0.5, 0] })] {
+                goes(&format!("a wall {by} away"), json!({ "type": "box", "position": [0, 2, 0] }), &json!([ground, wall]), 1.5);
+                goes(&format!("sunk, a wall {by} away"), json!({ "type": "box", "position": [0, 0.2, 0] }), &json!([ground, wall]), -0.3);
+            }
+            let room = json!([{ "type": "union", "children": [{ "type": "box", "size": [6, 0.2, 6], "position": [0, -0.1, 0] }, wall] }]);
+            goes(&format!("a room's wall {by} away"), json!({ "type": "box", "position": [0, 2, 0] }), &room, 1.5);
+            // (and standing on the floor of it, or a little in that)
+            goes(&format!("on a room's floor, its wall {by} away"), json!({ "type": "box", "position": [0, 0.5, 0] }), &room, 0.0);
+            goes(&format!("in a room's floor, its wall {by} away"), json!({ "type": "box", "position": [0, 0.47, 0] }), &room, -0.03);
+        }
+        let row = json!([{ "type": "plane" }, { "type": "box", "position": [-1, 0.5, 0] }, { "type": "box", "position": [1, 0.5, 0] }]);
+        goes("one of a row", json!({ "type": "box", "position": [0, 0.8, 0] }), &row, 0.3);
+        goes("one above a row", json!({ "type": "box", "position": [0, 5, 0] }), &row, 4.5);
+        // a table whose leg is flush with a lower block does not stand on that
+        for by in [0.0, 1e-5, -1e-5, 1e-4] {
+            let table = json!({ "type": "union", "position": [0, 0.5, 0], "children": [{ "type": "box", "size": [2, 0.04, 1], "position": [0, 0.72, 0] }, { "type": "box", "size": [0.05, 0.7, 0.05], "position": [0.4, 0.35, 0] }, { "type": "box", "size": [0.05, 0.7, 0.05], "position": [-0.4, 0.35, 0] }] });
+            goes(&format!("a table, a block {by} from its leg"), table, &json!([{ "type": "plane" }, { "type": "box", "size": [0.2, 0.3, 0.2], "position": [0.525 + by, 0.15, 0] }]), 0.5);
+        }
+    }
+
+    /// The ground's height under a roof and a tree, in the hollow of a land,
+    /// on a plane from far up; and where there is none of it.
+    #[test]
+    fn heights_of_one_object() {
+        let v = json!({ "objects": [
+            { "type": "plane", "offset": 0.25 },
+            { "type": "box", "size": [4, 0.2, 4], "position": [0, 3, 0] },
+            { "type": "sphere", "radius": 0.5, "position": [0, 1, 0] },
+            { "type": "terrain", "size": 64, "resolution": 128, "height": 6, "base": -20, "position": [200, 0, 0] }
+        ] });
+        let scene = Scene::from_value(&v, &mut TerrainCache::default()).unwrap();
+        let s = Solids::new(&scene, 4);
+        let near = |a: Option<f32>, b: f32| a.is_some_and(|a| (a - b).abs() < 1e-3);
+        let at = [[0.0, 0.0], [0.4, 0.0], [3.0, 0.0], [1.0, 1.0], [-1.0, 0.5], [0.0, 1.9], [0.0, 0.0], [0.0, 0.3], [0.0, 0.5001]];
+        assert!(s.heights(0, &at).into_iter().all(|h| near(h, 0.25)), "{:?}", s.heights(0, &at));
+        let roof = s.heights(1, &at);
+        assert!(near(roof[0], 3.1) && roof[2].is_none(), "{roof:?}");
+        let ball = s.heights(2, &at);
+        assert!(near(ball[0], 1.5) && near(ball[1], 1.3) && near(ball[7], 1.4) && ball[8].is_none() && ball[2].is_none(), "{ball:?}");
+        let t = scene.objects.iter().find_map(|o| if let Shape::Terrain(t) = &o.shape { Some(t) } else { None }).unwrap();
+        for (x, z) in [(190.0, 5.0), (200.0, 0.0), (221.0, -13.0)] {
+            let h = s.heights(3, &[[x, z]])[0];
+            assert!(h.is_some_and(|h| h >= t.min_h - 0.01 && h <= t.max_h + 0.01), "{h:?}");
+        }
+        assert_eq!(s.heights(3, &[[0.0, 0.0]]), [None]);
+    }
+
+    #[test]
+    fn thin_parts_are_not_missed() {
+        let plane = json!([{ "type": "plane" }]);
+        for k in 0..20 {
+            let at = 0.005 + k as f32 * 0.0137;
+            let leg = |x: f32, z: f32| json!({ "type": "box", "size": [0.01, 0.7, 0.01], "position": [x * (1.0 - at), 0.35, z * (0.5 - at)] });
+            goes(&format!("a table, its legs {at} in"), json!({ "type": "union", "position": [0.3, 0.5, 0], "children": [{ "type": "box", "size": [2, 0.04, 1], "position": [0, 0.72, 0] }, leg(-1.0, -1.0), leg(1.0, -1.0), leg(-1.0, 1.0), leg(1.0, 1.0)] }), &plane, 0.5);
+            let post = |x: f32, z: f32| json!({ "type": "cylinder", "radius": 0.01, "height": 1, "position": [x * (0.5 - at), 0.5, z * (0.5 - at)] });
+            goes(&format!("a plate, posts {at} in"), json!({ "type": "box", "size": [1, 0.05, 1], "position": [0, 2.025, 0] }), &json!([plane[0], post(-1.0, -1.0), post(1.0, 1.0), post(1.0, -1.0)]), 1.0);
+            let row = json!([plane[0], { "type": "repeat", "period": [0.31, 0, 0], "count": [3, 0, 0], "position": [at, 0.5, 0], "child": { "type": "cylinder", "radius": 0.01, "height": 1 } }]);
+            goes(&format!("a plate, a row of posts {at} on"), json!({ "type": "box", "size": [0.6, 0.05, 1], "position": [0, 2.025, 0] }), &row, 1.0);
+            let (s, c) = (20.0 + k as f32 * 2.0).to_radians().sin_cos();
+            goes(&format!("a rod leaning, {k}"), json!({ "type": "cylinder", "radius": 0.005, "height": 1, "position": [0, 2, 0], "rotation": [0, 30, 20.0 + k as f32 * 2.0] }), &plane, 2.0 - 0.5 * c - 0.005 * s);
+        }
+    }
+
+    #[test]
+    fn sunk_things_come_up() {
+        let plane = json!([{ "type": "plane" }]);
+        goes("a lamp post", json!({ "type": "cylinder", "radius": 0.01, "height": 2, "position": [0, 0.95, 0] }), &plane, -0.05);
+        goes("a table", json!({ "type": "union", "position": [0, -0.1, 0], "children": [{ "type": "box", "size": [1, 0.04, 1], "position": [0, 0.7, 0] }, { "type": "box", "size": [0.02, 0.7, 0.02], "position": [0.4, 0.35, 0.4] }, { "type": "box", "size": [0.02, 0.7, 0.02], "position": [-0.4, 0.35, -0.4] }] }), &plane, -0.1);
+        goes("a ball", json!({ "type": "sphere", "radius": 0.5, "position": [3, 0.1, 2] }), &plane, -0.4);
+        goes("in a board", json!({ "type": "box", "position": [0, 0.65, 0] }), &json!([{ "type": "box", "size": [4, 0.2, 4], "position": [0, 0.2, 0] }]), -0.15);
+        goes("on a post", json!({ "type": "box", "position": [0, 1.45, 0] }), &json!([plane[0], { "type": "cylinder", "radius": 0.01, "height": 1, "position": [0, 0.5, 0] }]), -0.05);
+    }
+
+    /// Legs of any size over blocks of any size: down by the least gap of any
+    /// leg over any block, worked out by hand.
+    #[test]
+    fn many_legs_on_many_blocks() {
+        type Part = ([f32; 3], [f32; 3]);
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = |lo: f32, hi: f32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            lo + (hi - lo) * (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        let mut boxes = |n: usize, y: (f32, f32)| -> Vec<Part> {
+            (0..n)
+                .map(|_| {
+                    let at = [rnd(-1.0, 1.0), rnd(y.0, y.1), rnd(-1.0, 1.0)];
+                    let mut wide = || if rnd(0.0, 1.0) < 0.5 { rnd(0.01, 0.04) } else { rnd(0.2, 1.2) };
+                    let (x, z) = (wide(), wide());
+                    (at, [x, rnd(0.05, 0.3), z])
+                })
+                .collect()
+        };
+        let part = |b: &Part| json!({ "type": "box", "position": b.0, "size": b.1 });
+        let over = |a: &Part, b: &Part, i: usize| (a.1[i] + b.1[i]) * 0.5 - (a.0[i] - b.0[i]).abs();
+        let mut judged = 0;
+        for case in 0..60 {
+            let (legs, blocks) = (boxes(4, (3.0, 4.0)), boxes(5, (0.3, 1.5)));
+            let pairs: Vec<(f32, f32)> = legs.iter().flat_map(|a| blocks.iter().map(move |b| (a, b))).map(|(a, b)| (over(a, b, 0).min(over(a, b, 2)), a.0[1] - a.1[1] * 0.5 - b.0[1] - b.1[1] * 0.5)).collect();
+            // (one that a leg meets by a hair is no case for this, nor two
+            // legs one over the other)
+            let shaded = legs.iter().enumerate().any(|(i, a)| legs.iter().skip(i + 1).any(|b| over(a, b, 0) > 0.0 && over(a, b, 2) > 0.0));
+            if shaded || pairs.iter().any(|p| p.0.abs() < 0.006) {
+                continue;
+            }
+            judged += 1;
+            let floor = legs.iter().map(|a| a.0[1] - a.1[1] * 0.5).fold(f32::INFINITY, f32::min);
+            let want = pairs.iter().filter(|p| p.0 > 0.0).map(|p| p.1).fold(floor, f32::min);
+            let below: Vec<Value> = std::iter::once(json!({ "type": "plane" })).chain(blocks.iter().map(part)).collect();
+            goes(&format!("case {case}: {legs:?} over {blocks:?}"), json!({ "type": "union", "children": legs.iter().map(part).collect::<Vec<_>>() }), &json!(below), want);
+        }
+        assert!(judged > 10, "{judged}");
+    }
+
+    /// With no time a thing goes down as far as the boxes say, and never up.
+    #[test]
+    fn a_guess_lifts_nothing() {
+        let (s, n) = scene(json!([
+            { "type": "plane" },
+            { "type": "box", "size": [1, 1, 1], "position": [0, 0.5, 0] },
+            { "type": "sphere", "radius": 0.5, "position": [0, 4, 0] },
+            { "type": "sphere", "radius": 0.5, "position": [9, 4, 0] },
+            { "type": "sphere", "radius": 0.5, "position": [0, 1.2, 0] },
+            { "type": "sphere", "radius": 0.5, "position": [20, 0.2, 0] }
+        ]));
+        let mut w = Solids::new(&s, n);
+        w.until = Some(Instant::now());
+        for (a, want) in [(3, 3.5), (4, 0.0), (5, 0.0)] {
+            let got = w.sweep(a, Other::AllBut(&[a]), DOWN).unwrap();
+            assert!(w.late() && near(got.travel, want, 1e-3), "{a}: {got:?}, not {want}");
+        }
     }
 }

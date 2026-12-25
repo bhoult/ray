@@ -6,12 +6,14 @@
 //! centimetres above the floor looks right in every one of them.
 //!
 //! What may well be meant is not called a problem: a balloon in the air, a
-//! lamp that hangs from something, a tree let into a landscape, walls that
-//! share a corner (less of either than a ninth of it each way: no point of
-//! the one's surface looked at is in the other).
+//! lamp that hangs from something, a tree let into a landscape, a bank laid
+//! into a hill, walls that share a corner (less of either than a ninth of it
+//! each way: no point of the one's surface looked at is in the other). And
+//! `locked: true` says of an object that it is meant to be as deep as it is
+//! in what is below it.
 
 use super::look::{Now, name_in, some_names};
-use super::solid::{DOWN, Meeting, Other, Solids};
+use super::solid::{DOWN, Meeting, Other, Solids, UP};
 use crate::math::{Aabb, Vec3};
 use crate::render::{Renderer, STILL, View};
 use crate::scene::Shape;
@@ -138,6 +140,12 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
     let met = measure(&mut pairs, &asked, &mut points, &mut cut);
     let none = Vec::new();
     let name = |i: usize| name_in(doc, i);
+    // ground, or shaped like it: a bank, a shore, a hill
+    let broad = |i: usize| {
+        let s = boxes[i].size();
+        solids.ground(i) || (s.x.min(s.z) >= 10.0 && s.x.min(s.z) >= s.y * 8.0)
+    };
+    let mut grounds = Vec::new();
     let mut touches: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (a, b, _) in &met {
         touches[*a].push(*b);
@@ -161,6 +169,11 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
         if !ends(a) {
             continue;
         }
+        // (two banks: to be out of one another they would lie in the air)
+        if broad(a) && broad(b) {
+            grounds.push(format!("{} in {}", name(a), name(b)));
+            continue;
+        }
         let fitted = Solids::fitted(points[a].as_ref().unwrap_or(&none)).unwrap_or(boxes[a]);
         let out = solids.way_out(a, b);
         if late() {
@@ -171,12 +184,19 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
         if far <= reach(a, b) {
             continue;
         }
-        let share = far / fitted.size().get(way.axis).max(1e-4);
-        // (on a slope one side of it has to be in the ground)
-        if solids.terrain(b) && share < 0.3 {
+        // (what is locked and in the larger from above, a rock in a bank, is
+        // meant to be; what has sunk into a locked plinth is not)
+        if way == DOWN && solids.locked(b) && size(b) <= size(a) {
             continue;
         }
-        found.problems.push((1.0 + share, format!("{} is {} deep in {}: {} clears it", name(a), metres(far), name(b), by(way.dir() * far))));
+        let share = far / fitted.size().get(way.axis).max(1e-4);
+        // (on a slope one side of it has to be in the ground)
+        let base = Vec3::new(fitted.center().x, fitted.min.y + far, fitted.center().z);
+        if share < 0.3 && (solids.terrain(b) || (broad(b) && way == UP && solids.slope(b, base) > 0.02)) {
+            continue;
+        }
+        let meant = if broad(b) { " (if it is meant: locked: true)" } else { "" };
+        found.problems.push((1.0 + share, format!("{} is {} deep in {}: {} clears it{meant}", name(a), metres(far), name(b), by(way.dir() * far))));
     }
     // what stands on nothing: neither it nor what it touches, and so on,
     // touches what is fixed
@@ -263,6 +283,14 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
             None if together.len() > 1 && low <= lowest_of_all => {}
             None => aloft.push((i, format!("{}{with} above nothing", name(i)))),
         }
+    }
+    if !some && !grounds.is_empty() {
+        let more = grounds.len().saturating_sub(4);
+        grounds.truncate(4);
+        if more > 0 {
+            grounds.push(format!("{more} more"));
+        }
+        found.notes.push(format!("ground laid into ground, taken as meant: {}", grounds.join("; ")));
     }
     if !aloft.is_empty() {
         let more = aloft.len().saturating_sub(6);
@@ -392,6 +420,9 @@ pub fn answer(now: &Now, ask: &Ask) -> Value {
     out
 }
 
+/// The most objects an edit's answer says of each what it touches.
+const MOST_TOLD: usize = 12;
+
 /// What an edit's answer says of the objects it changed: what each touches
 /// (one alone: and its box), and what is wrong with where they are.
 pub fn standing(now: &Now, tops: &[usize], within: Duration) -> Value {
@@ -407,6 +438,11 @@ pub fn standing(now: &Now, tops: &[usize], within: Duration) -> Value {
         }
         if let Some((_, t)) = found.touches.first().filter(|t| !t.1.is_empty()) {
             out["touches"] = json!(some_names(&now.doc, t));
+        }
+    } else if tops.len() <= MOST_TOLD {
+        let each: serde_json::Map<String, Value> = found.touches.iter().filter(|t| !t.1.is_empty()).map(|(i, t)| (name_in(&now.doc, *i), some_names(&now.doc, t).into())).collect();
+        if !each.is_empty() {
+            out["touches"] = Value::Object(each);
         }
     }
     if !found.problems.is_empty() {
@@ -547,6 +583,58 @@ mod tests {
         assert_eq!(notes, ["in the air, touching nothing: ball above nothing"]);
     }
 
+    /// What is let into the ground on purpose: banks and shores lie in one
+    /// another, reeds are rooted in a bank's side; where it is level a thing
+    /// that is in it is named with the way out, and `locked` ends that.
+    #[test]
+    fn meant_to_be_in_the_ground() {
+        let shore = |more: Value| {
+            let mut l = json!([
+                { "type": "plane", "name": "bed", "offset": -1.6 },
+                { "type": "cone", "name": "shore", "radius": 22, "top_radius": 17.5, "height": 1.4, "position": [-14, -0.9, 1] },
+                { "type": "cone", "name": "bank", "radius": 21, "top_radius": 17, "height": 1.6, "position": [-14, -0.8, 1] }
+            ]);
+            l.as_array_mut().unwrap().extend(more.as_array().unwrap().clone());
+            stands(l)
+        };
+        // (its side goes down from 0 at 17 to -1.6 at 21 from the middle)
+        let reeds = json!({ "type": "cylinder", "name": "reeds", "radius": 0.02, "height": 1.2, "position": [4.5, -0.03, 1] });
+        let (p, notes) = shore(json!([reeds]));
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(notes, ["ground laid into ground, taken as meant: bank in shore"]);
+        // an edit's answer has no word of it
+        let v = standing(&of(json!({ "objects": [{ "type": "cone", "name": "shore", "radius": 22, "top_radius": 17.5, "height": 1.4, "position": [0, 0.7, 0] }, { "type": "cone", "name": "bank", "radius": 21, "top_radius": 17, "height": 1.6, "position": [0, 0.8, 0] }] })), &[1], Duration::from_secs(20));
+        assert!(v.get("notes").is_none() && v.get("problems").is_none(), "{v}");
+        // on the level it is said, how far from without an end too
+        let rock = |locked: bool| json!([{ "type": "plane", "name": "ground" }, { "type": "sphere", "name": "rock", "radius": 3, "position": [40, 1, -6], "locked": locked }, { "type": "box", "name": "crate", "size": [0.7, 1.6, 0.7], "position": [-0.1, 0.5, -6.4] }]);
+        let (p, _) = stands(rock(false));
+        assert_eq!(p, ["rock is 2.00 m deep in ground: move [0, 2, 0] clears it (if it is meant: locked: true)", "crate is 30.0 cm deep in ground: move [0, 0.3, 0] clears it (if it is meant: locked: true)"]);
+        let (p, _) = stands(rock(true));
+        assert!(p.len() == 1 && p[0].starts_with("crate is"), "{p:?}");
+        // in a floor of a room nothing is passed over, but what is locked
+        let chest = |locked: bool| room(json!([{ "type": "box", "name": "chest", "size": [0.8, 0.5, 0.4], "position": [-1.5, 0.23, 1.5], "locked": locked }]));
+        assert_eq!(stands(chest(false)).0, ["chest is 2.0 cm deep in floor: move [0, 0.02, 0] clears it"]);
+        assert!(stands(chest(true)).0.is_empty());
+        // (locked for another reason: a larger thing has sunk into it, or was
+        // pushed into it from the side)
+        let plinth = |y: f32, x: f32| stands(json!([{ "type": "plane", "name": "ground" }, { "type": "box", "name": "plinth", "size": [0.6, 0.5, 0.6], "position": [0, 0.25, 0], "locked": true }, { "type": "box", "name": "statue", "size": [0.9, 2, 0.9], "position": [x, y, 0] }])).0;
+        assert_eq!(plinth(1.44, 0.0), ["statue is 6.0 cm deep in plinth: move [0, 0.06, 0] clears it"]);
+        assert_eq!(plinth(1.0, 0.65), ["statue is 10.0 cm deep in plinth: move [0.1, 0, 0] clears it"]);
+    }
+
+    /// Of several objects changed at once the answer says of each what it
+    /// touches, by the names the tools take; of very many only what is wrong.
+    #[test]
+    fn what_each_of_several_touches() {
+        let mut l = vec![json!({ "type": "plane", "name": "ground" }), json!({ "type": "box", "name": "table", "size": [1, 0.7, 1], "position": [0, 0.35, 0] })];
+        l.extend([-0.2, 0.2].map(|x| json!({ "type": "sphere", "name": "apple", "radius": 0.04, "position": [x, 0.74, 0] })));
+        let now = of(json!({ "objects": l }));
+        let v = standing(&now, &[1, 2, 3], Duration::from_secs(20));
+        assert_eq!(v, json!({ "touches": { "table": "ground, apple #2, apple #3", "apple #2": "table", "apple #3": "table" } }));
+        l.extend((0..20).map(|i| json!({ "type": "box", "position": [3 * i + 5, 0.5, 0] })));
+        assert_eq!(standing(&of(json!({ "objects": l })), &(1..24).collect::<Vec<_>>(), Duration::from_secs(20)), json!({}));
+    }
+
     /// The picture: what no light reaches, what is burnt out, and what the
     /// camera does not see.
     #[test]
@@ -600,7 +688,7 @@ mod tests {
             for i in (0..n).filter(|&i| ends_somewhere(&solids, i)) {
                 let mut s = Solids::new(&now.scene, n);
                 let t = Instant::now();
-                s.until = Some(t + Duration::from_millis(500));
+                s.until = Some(t + Duration::from_millis(250));
                 let whole = place::put(&mut s, i, &on, true, &|i| i.to_string());
                 slow = if t.elapsed().as_secs_f32() > slow.0 { (t.elapsed().as_secs_f32(), i) } else { slow };
                 about += (whole == Ok(false)) as usize;
