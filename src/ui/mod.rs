@@ -1200,6 +1200,8 @@ struct Desk {
     /// new scenes left without ever being saved, and when they were looked for
     left: Vec<fresh::Left>,
     looked: Option<Instant>,
+    /// the one of them that was to be discarded (it takes a second time)
+    away_armed: Option<(PathBuf, Instant)>,
     /// the scene's file was not there when last looked for; and the
     /// document's version, if it had no edits when the file came to be
     /// another that could not be loaded

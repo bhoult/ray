@@ -40,12 +40,25 @@ pub fn shows(scene: &Path) -> bool {
 pub struct Left {
     pub copy: recover::Kept,
     objects: usize,
+    /// its objects by name, to tell it from the others (the first of them)
+    holds: String,
 }
 
 /// What recovering one does (the palette's entries, the menu's).
 pub const LEFT: &str = "This scene was begun, and left without ever being saved. It comes back as it was then, still without a file: Save gives it a name.";
 
 impl Left {
+    fn read(copy: recover::Kept) -> Left {
+        let v = crate::scene::read_doc(&copy.0).map(|(v, _)| v).unwrap_or_default();
+        let list = v.get("objects").and_then(|o| o.as_array()).map(Vec::as_slice).unwrap_or_default();
+        let name = |o: &serde_json::Value| ["name", "type"].iter().find_map(|k| Some(o.get(k)?.as_str()?.to_string()));
+        let mut holds: Vec<String> = list.iter().filter_map(name).take(8).collect();
+        if list.len() > holds.len() {
+            holds.push("...".into());
+        }
+        Left { objects: list.len(), holds: holds.join(", "), copy }
+    }
+
     /// Which it is, in a few words.
     pub fn says(&self) -> String {
         format!("{} object{}, {}", self.objects, if self.objects == 1 { "" } else { "s" }, recover::ago(self.copy.1))
@@ -108,8 +121,7 @@ impl App {
     /// Looks again for new scenes that were left unsaved: this run's, and
     /// other runs' as they end.
     pub(super) fn find_left(&mut self) {
-        let objects = |at: &Path| crate::scene::read_doc(at).ok().and_then(|(v, _)| Some(v.get("objects")?.as_array()?.len())).unwrap_or(0);
-        self.desk.left = recover::new_scenes(&recover::dir()).into_iter().map(|copy| Left { objects: objects(&copy.0), copy }).collect();
+        self.desk.left = recover::new_scenes(&recover::dir()).into_iter().map(Left::read).collect();
         self.desk.looked = Some(Instant::now());
     }
 
@@ -124,30 +136,49 @@ impl App {
             return;
         }
         let (mut back, mut away) = (None, None);
-        ui.menu_button(format!("New scenes left unsaved ({})", self.desk.left.len()), |ui| {
+        // (it stays open: there may be several to be rid of, and what asks
+        // is answered by a second click)
+        let stays = egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let title = format!("New scenes left unsaved ({})", self.desk.left.len());
+        let (menu, _) = egui::containers::menu::SubMenuButton::new(title).config(stays).ui(ui, |ui| {
             egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
                 for l in &self.desk.left {
                     ui.horizontal(|ui| {
-                        if ui.button(l.says()).on_hover_text(LEFT).clicked() {
+                        let r = ui.button(l.says()).on_hover_text(format!("{}\n\n{LEFT}", l.holds));
+                        super::script::mark(ui.ctx(), &format!("left {}", l.objects), r.rect);
+                        if r.clicked() {
                             back = Some(l.copy.clone());
                         }
-                        if ui.button("Discard").on_hover_text("This scene is not wanted: remove it. There is no other copy.").clicked() {
+                        let r = ui.button("Discard").on_hover_text(format!("{}\n\nThis scene is not wanted: remove it (it asks a second time). There is no other copy.", l.holds));
+                        super::script::mark(ui.ctx(), &format!("discard {}", l.objects), r.rect);
+                        if r.clicked() {
                             away = Some(l.copy.0.clone());
                         }
                     });
                 }
             });
         });
+        super::script::mark(ui.ctx(), "New scenes left unsaved", menu.rect);
         if let Some(copy) = back {
-            // (over unsaved edits it asks, and the menu waits for the second click)
+            // (over unsaved edits it asks)
             if self.recover(copy).is_ok() {
                 ui.close();
             }
         }
         if let Some(copy) = away {
+            // (the second click is to be on the same scene: with one gone,
+            // the next is where it was)
+            if self.desk.away_armed.take().is_none_or(|(c, t)| c != copy || t.elapsed().as_secs_f32() > 4.0) {
+                self.desk.away_armed = Some((copy, Instant::now()));
+                self.say("there is no other copy of that scene: Discard again to remove it");
+                return;
+            }
             self.desk.held.discard(&copy);
             self.recovery = self.recovery.take().filter(|k| k.0 != copy).or_else(|| self.kept_of_it());
             self.find_left();
+            if self.desk.left.is_empty() {
+                ui.close();
+            }
         }
     }
 

@@ -904,26 +904,40 @@ other='{ "objects": [{ "type": "torus" }, { "type": "torus" }, { "type": "torus"
 as_it_was() { if [ "$(cat "$tmp/$1")" = "$other" ]; then pass "$2"; else fail "$2" "$1 was written over"; fi; }
 if [ $on = 1 ]; then
 # (one of two objects, then one of three; what is added falls, and landing
-# is an edit: they are saved once it has)
+# is an edit: Z holds the scene still before it is saved)
 two="20:Ctrl+N;40:@sphere;60:Ctrl+N;75:Ctrl+N"
 three="95:@box;115:Ctrl+K;128:=add cone;140:Enter"
 begun na
-input na "$tmp/na/mine.json" 355 "$two;$three;240:Ctrl+S;260:@go;280:Ctrl+N;300:Ctrl+K;315:=recover unsaved;330:Enter" "$tmp/na-cfg"
+input na "$tmp/na/mine.json" 355 "$two;$three;225:Z;240:Ctrl+S;260:@go;280:Ctrl+N;300:Ctrl+K;315:=recover unsaved;330:Enter" "$tmp/na-cfg"
 said na @go "scene untitled.json, 3 objects.*unsaved false" "a second new scene is saved as untitled.json"
 said na Enter "2 objects.*unsaved true" "the new scene left before it can still be recovered"
 if [ "$(kept na)" = 2 ]; then pass "its copy is the one that is left"; else fail "its copy is the one that is left" "copies of $(kept na) objects"; fi
 begun nb
-RAY_TEST_KEEP_EVERY=0.3 input nb "$tmp/nb/mine.json" 390 "$two;$three;240:Ctrl+S;258:Ctrl+A;268:=house;285:@go;305:Ctrl+N;325:Ctrl+K;340:=recover unsaved;355:Enter" "$tmp/nb-cfg"
+RAY_TEST_KEEP_EVERY=0.3 input nb "$tmp/nb/mine.json" 390 "$two;$three;225:Z;240:Ctrl+S;258:Ctrl+A;268:=house;285:@go;305:Ctrl+N;325:Ctrl+K;340:=recover unsaved;355:Enter" "$tmp/nb-cfg"
 said nb @go "scene house.json, 3 objects.*unsaved false" "a new scene kept for a while is saved as house.json"
 said nb Enter "2 objects.*unsaved true" "what is offered then is the new scene that was not saved"
 begun nc
-RAY_TEST_KEEP_EVERY=0.3 input nc "$tmp/nc/mine.json" 300 "20:Ctrl+N;40:@sphere;140:Ctrl+S;158:Ctrl+A;168:=house;185:@go;205:Ctrl+N;225:Ctrl+K;240:=recover unsaved;255:Enter" "$tmp/nc-cfg"
+RAY_TEST_KEEP_EVERY=0.3 input nc "$tmp/nc/mine.json" 300 "20:Ctrl+N;40:@sphere;125:Z;140:Ctrl+S;158:Ctrl+A;168:=house;185:@go;205:Ctrl+N;225:Ctrl+K;240:=recover unsaved;255:Enter" "$tmp/nc-cfg"
 said nc Enter "1 objects" "a new scene that was saved is not offered as unsaved"
 begun nd
 input nd "$tmp/nd/mine.json" 200 "$two;$three;160:Ctrl+N;175:Ctrl+N" "$tmp/nd-cfg"
 if [ "$(kept nd)" = "2 3" ]; then pass "two new scenes left unsaved are both kept"; else fail "two new scenes left unsaved are both kept" "copies of $(kept nd) objects"; fi
 input nd2 "$tmp/nd/mine.json" 90 "20:Ctrl+K;35:=recover new 2 objects;55:Enter" "$tmp/nd-cfg"
 said nd2 Enter "2 objects.*unsaved true" "the older of them comes back by the palette"
+# (the File menu open: Discard asks, so the one clicked once stays, and is
+# gone on with)
+RAY_TEST_MENU=file input nd3 "$tmp/nd/mine.json" 150 "40:@New scenes left unsaved;60:@discard 3;75:@discard 2;90:@discard 2;110:@left 3" "$tmp/nd-cfg"
+said nd3 "@left 3" "scene untitled.json, 3 objects.*unsaved true" "or by the File menu"
+if [ "$(kept nd)" = 3 ]; then pass "where Discard, asked for twice, removes one alone"; else fail "where Discard, asked for twice, removes one alone" "copies of $(kept nd) objects"; fi
+# where no scenes of ray's own are found (the program is in no checkout), a
+# bare name saves the new scene in the folder that ray was typed in
+mkdir -p "$tmp/far/in"
+cp "$(realpath "${RAY_BIN:-./target/release/ray}")" "$tmp/far/ray"
+printf '#!/usr/bin/env bash\ncd "%s" && exec "%s" "$@"\n' "$tmp/far/in" "$tmp/far/ray" > "$tmp/ray-far"
+chmod +x "$tmp/ray-far"
+RAY_BIN="$tmp/ray-far" input far - 110 "20:Ctrl+S;40:Ctrl+A;50:=house;70:@go"
+said far @go "scene house.json, 1 objects.*unsaved false" "a bare name is saved where ray finds no scenes"
+if [ "$(ls "$tmp/far/in")" = house.json ]; then pass "in the folder ray was typed in"; else fail "in the folder ray was typed in" "$(ls "$tmp/far/in" | tr '\n' ' ')"; fi
 # two viewers: the first closes with nothing edited since it was kept, the
 # second leaves a new scene of its own
 begun ne
