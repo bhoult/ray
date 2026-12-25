@@ -335,6 +335,15 @@ impl<'a> Solids<'a> {
             // (a shape whose estimate overshoots is marched in shorter steps)
             let step = self.scene.objects[i as usize].step.clamp(0.05, 1.0);
             let d = object_dist(ctx, regs, i as usize, q, q - V8::splat(ctx.anchor), best, M8::none_set(), false);
+            // (the distance to an open sheet is one to a point near the nearest
+            // of it, never nothing: a cloth is as thick as that is wrong)
+            let d = if let Shape::Nurbs { surf, s, .. } = &self.scene.objects[i as usize].shape
+                && !surf.solid
+            {
+                d - surf.size * s * 3e-4
+            } else {
+                d
+            };
             best = best.min(F8::select(d.gt(F8::zero()), d * step, d));
         }
         best
@@ -1162,6 +1171,24 @@ mod tests {
         // (the window waits for these: no longer than it is given)
         let s = Solids { until: Some(Instant::now() - std::time::Duration::from_millis(1)), ..s };
         assert_eq!((s.heights(0, &[[0.0, 0.0]; 20]).len(), s.heights(0, &[[0.0, 0.0]; 3]).len()), (8, 3));
+    }
+
+    /// Exact surfaces, on a board and on a cloth of no thickness: a ring
+    /// stands on the lowest line of its round, 3 mm further down.
+    #[test]
+    fn a_ring_over_a_cloth() {
+        let all: Value = serde_json::from_str(include_str!("../../saves/nurbs.json")).unwrap();
+        let of = |name: &str| {
+            let mut o = all["objects"].as_array().unwrap().iter().find(|o| o["name"] == name).unwrap().clone();
+            o.as_object_mut().unwrap().remove("material");
+            o
+        };
+        for (below, by) in [(json!({ "type": "box", "size": [3, 0.05, 2], "position": [0, 0.739, 0] }), 1e-5), (of("tablecloth"), 5e-4)] {
+            let what = below["type"].to_string();
+            let (scene, n) = scene(json!([below, of("napkin ring")]));
+            let got = Solids::new(&scene, n).sweep(1, Other::AllBut(&[1]), DOWN);
+            assert!(got.is_some_and(|g| near(g.travel, 0.003, by)), "{what}: {got:?}");
+        }
     }
 
     #[test]
