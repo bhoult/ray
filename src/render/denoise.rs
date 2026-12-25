@@ -7,10 +7,14 @@
 //! pixels away (an edge-avoiding wavelet, "à trous"). What tells the same from
 //! the different is the noise itself: the spread of a pixel's samples says
 //! how far its mean may be off (`Noisy::squares`), and two pixels are alike
-//! when the 3 x 3 pixels around each differ by no more than that. So an edge
+//! when the 5 x 5 pixels around each differ by no more than that. So an edge
 //! or a texture that stands out of the noise stays, a picture without noise
 //! is left alone, and the less noise there is the less is done. Each round
 //! passes on how much noise is left (the variance of the average it made).
+//!
+//! A pixel far less sure of itself or far brighter counts for less with the
+//! ones around: a glint of the sun that two samples of sixteen have caught
+//! would be spread over them all as a grid of bright dots.
 //!
 //! It looks at the picture alone, not at what the pixels show: normals,
 //! colours and distances of the first hit, asked as well, made it no better
@@ -30,17 +34,16 @@ use rayon::prelude::*;
 const STEPS: [usize; 5] = [1, 2, 4, 8, 16];
 /// How different two pixels may look and still be averaged, in deviations of
 /// their noise: more is calmer and softer.
-const REACH: f32 = 1.25;
+const REACH: f32 = 1.0;
 /// The weight of a pixel beside, and one across the corner has it twice over.
 const SIDE: f32 = 0.67;
-/// The variance a round leaves is a little more than the averages' own: the
-/// weights were found from the same noise. (At 1 low grain is left in
-/// patches; at 2 faint detail goes with it.)
-const LEFT: f32 = 1.2;
+/// How fast a brighter pixel counts for less: one of five times a white
+/// wall's light, for half of what the wall does.
+const GLARE: f32 = 0.3;
 /// The least samples it works from: of a single one no noise can be told.
 pub const LEAST: u32 = 2;
 /// Up to how many samples it is there whole, and from how many on not at all.
-const WHOLE: u32 = 128;
+const WHOLE: u32 = 64;
 pub const OFF: u32 = 1024;
 
 /// How much of the filtered picture shows with so many samples: 1, going to
@@ -120,8 +123,11 @@ enum From<'a> {
     Round(&'a Planes),
 }
 
-/// Rows a job filters at once: each reads up to 18 more above and below.
+/// Rows a job filters at once: it reads up to 19 more above and below.
 const BAND: usize = 32;
+/// Pixels to each side of a pixel that are compared with it: 5 x 5.
+const PATCH: usize = 2;
+const ROWS: usize = 2 * PATCH + 1;
 /// Pixels on both sides of a scratch row, which the farthest tap reads (the
 /// row's own, mirrored at its ends).
 const PAD: usize = 32;
@@ -135,13 +141,15 @@ fn mirrored(i: isize, n: usize) -> usize {
     i.clamp(0, last) as usize
 }
 
-/// A thread's rows: colours, variance and smoothed variance, and what the
-/// weights are worked out in.
+/// A thread's rows: colours, variance, the variance over 3 x 3 pixels, one
+/// over its root and one over a pixel's glare; and what the weights are
+/// worked out in.
 #[derive(Default)]
 struct Scratch {
-    rows: [Vec<f32>; 5],
+    rows: [Vec<f32>; 7],
     apart: Vec<f32>,
-    three: Vec<f32>,
+    down: Vec<f32>,
+    own: [Vec<f32>; 2],
     sum: [Vec<f32>; 5],
 }
 
@@ -206,17 +214,18 @@ fn round(from: &From, to: &mut Planes, traced: &Noisy, step: usize, last: bool, 
 fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::Range<usize>, step: usize, mut out: [&mut [f32]; 4], mix: Option<(&Noisy, f32)>) {
     let wide = w.next_multiple_of(8) + 2 * PAD;
     let ends = PAD + w.next_multiple_of(8);
-    // the rows read: a tap's, one more for the 3 x 3 pixels around it, and
-    // one more for their variance's
-    let more = step + 2;
+    // the rows read: a tap's, more for the pixels around it, and one more
+    // for their variance's
+    let more = step + PATCH + 1;
     let n = rows.len() + 2 * more;
-    let Scratch { rows: held, apart, three, sum } = sc;
+    let Scratch { rows: held, apart, down, own, sum } = sc;
     held.iter_mut().for_each(|p| p.resize(n * wide, 0.0));
-    apart.resize(TAPS.len() * 3 * wide, 0.0);
-    three.resize(wide, 0.0);
+    apart.resize(TAPS.len() * ROWS * wide, 0.0);
+    down.resize(wide, 0.0);
+    own.iter_mut().for_each(|p| p.resize(wide, 0.0));
     sum.iter_mut().for_each(|p| p.resize(wide, 0.0));
 
-    let [r, g, b, v, even] = held;
+    let [r, g, b, v, even, sure, dim] = held;
     for k in 0..n {
         let y = mirrored(rows.start as isize + k as isize - more as isize, h);
         let mut line = [&mut *r, &mut *g, &mut *b, &mut *v].map(|p| &mut p[k * wide..][..wide]);
@@ -240,20 +249,26 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
     // the variance over 3 x 3 pixels (of few samples it is itself a guess)
     for k in 1..n - 1 {
         let (up, mid, down) = (&v[(k - 1) * wide..][..wide], &v[k * wide..][..wide], &v[(k + 1) * wide..][..wide]);
-        let to = &mut even[k * wide..][..wide];
+        let row = k * wide..(k + 1) * wide;
+        let (to, sure, dim) = (&mut even[row.clone()], &mut sure[row.clone()], &mut dim[row.clone()]);
+        let (r, g, b) = (&r[row.clone()], &g[row.clone()], &b[row]);
         for x in (8..wide - 8).step_by(8) {
             let side = |i: usize| F8::load(&up[i..]) + F8::load(&mid[i..]) + F8::load(&down[i..]);
-            ((side(x - 1) + side(x) + side(x + 1)) * (1.0 / 9.0)).store(&mut to[x..]);
+            let v = (side(x - 1) + side(x) + side(x + 1)) * (1.0 / 9.0);
+            v.store(&mut to[x..]);
+            // (of four times the variance: counts for half)
+            (v + 1.0e-9).rsqrt().store(&mut sure[x..]);
+            (F8::one() / (F8::load(&r[x..]) + F8::load(&g[x..]) + F8::load(&b[x..])).mul_add(F8::splat(GLARE / 3.0), F8::one())).store(&mut dim[x..]);
         }
     }
 
-    let held: [&[f32]; 5] = [&*r, &*g, &*b, &*v, &*even];
+    let held: [&[f32]; 7] = [&*r, &*g, &*b, &*v, &*even, &*sure, &*dim];
     // how far the pixels of row `k` are from those a tap away, over what the
     // noise allows, less what it brings by itself (Rousselle 2012)
     let differ = |k: usize, tap: (isize, isize), to: &mut [f32]| {
         let q = (k as isize + tap.1 * step as isize) as usize;
-        let [pr, pg, pb, _, pv] = held.map(|p| &p[k * wide..][..wide]);
-        let [qr, qg, qb, _, qv] = held.map(|p| &p[q * wide..][..wide]);
+        let [pr, pg, pb, _, pv, ..] = held.map(|p| &p[k * wide..][..wide]);
+        let [qr, qg, qb, _, qv, ..] = held.map(|p| &p[q * wide..][..wide]);
         for x in (PAD - 8..ends + 8).step_by(8) {
             let y = (x as isize + tap.0 * step as isize) as usize;
             let (dr, dg, db) = (F8::load(&pr[x..]) - F8::load(&qr[y..]), F8::load(&pg[x..]) - F8::load(&qg[y..]), F8::load(&pb[x..]) - F8::load(&qb[y..]));
@@ -263,9 +278,9 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
             ((e - a - a.min(b)) / room).store(&mut to[x..]);
         }
     };
-    let at = |tap: usize, k: usize| (tap * 3 + k % 3) * wide;
+    let at = |tap: usize, k: usize| (tap * ROWS + k % ROWS) * wide;
     for (t, &tap) in TAPS.iter().enumerate() {
-        for k in [more - 1, more] {
+        for k in more - PATCH..more + PATCH {
             differ(k, tap, &mut apart[at(t, k)..][..wide]);
         }
     }
@@ -275,21 +290,27 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
             s[PAD..ends].copy_from_slice(&p[k * wide..][PAD..ends]);
         }
         sum[4][PAD..ends].fill(1.0);
+        let [unsure, glare] = &mut *own;
+        for x in (PAD..ends).step_by(8) {
+            (F8::one() / F8::load(&held[5][k * wide + x..])).store(&mut unsure[x..]);
+            (F8::one() / F8::load(&held[6][k * wide + x..])).store(&mut glare[x..]);
+        }
         for (t, &tap) in TAPS.iter().enumerate() {
-            differ(k + 1, tap, &mut apart[at(t, k + 1)..][..wide]);
-            let own = &apart[t * 3 * wide..][..3 * wide];
-            let (l0, l1, l2) = (&own[..wide], &own[wide..2 * wide], &own[2 * wide..]);
+            differ(k + PATCH, tap, &mut apart[at(t, k + PATCH)..][..wide]);
+            let lines = &apart[t * ROWS * wide..][..ROWS * wide];
+            let line: [&[f32]; ROWS] = std::array::from_fn(|i| &lines[i * wide..][..wide]);
             for x in (PAD - 8..ends + 8).step_by(8) {
-                (F8::load(&l0[x..]) + F8::load(&l1[x..]) + F8::load(&l2[x..])).store(&mut three[x..]);
+                line.iter().fold(F8::zero(), |s, l| s + F8::load(&l[x..])).store(&mut down[x..]);
             }
             let q = (k as isize + tap.1 * step as isize) as usize * wide;
-            let [qr, qg, qb, qv, _] = held.map(|p| &p[q..][..wide]);
+            let [qr, qg, qb, qv, _, qs, qd] = held.map(|p| &p[q..][..wide]);
             let side = F8::splat(if tap.0 != 0 && tap.1 != 0 { SIDE * SIDE } else { SIDE });
             let [sr, sg, sb, sv, sw] = &mut *sum;
             for x in (PAD..ends).step_by(8) {
                 let z = (x as isize + tap.0 * step as isize) as usize;
-                let d = F8::load(&three[x - 1..]) + F8::load(&three[x..]) + F8::load(&three[x + 1..]);
-                let weight = (d.max(F8::zero()) * (-std::f32::consts::LOG2_E / 9.0)).exp2() * side;
+                let d = (x - PATCH..=x + PATCH).fold(F8::zero(), |s, i| s + F8::load(&down[i..]));
+                let trust = (F8::load(&unsure[x..]) * F8::load(&qs[z..])).min(F8::one()) * (F8::load(&glare[x..]) * F8::load(&qd[z..])).min(F8::one());
+                let weight = (d.max(F8::zero()) * (-std::f32::consts::LOG2_E / (ROWS * ROWS) as f32)).exp2() * side * trust;
                 let add = |s: &mut [f32], v: F8, w: F8| v.mul_add(w, F8::load(&s[x..])).store(&mut s[x..]);
                 add(sr, F8::load(&qr[z..]), weight);
                 add(sg, F8::load(&qg[z..]), weight);
@@ -303,7 +324,7 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
             for c in 0..3 {
                 (F8::load(&sum[c][x..]) * one).store(&mut sum[c][x..]);
             }
-            (F8::load(&sum[3][x..]) * one * one * LEFT).store(&mut sum[3][x..]);
+            (F8::load(&sum[3][x..]) * one * one).store(&mut sum[3][x..]);
         }
         for (o, s) in out.iter_mut().zip(&*sum) {
             o[y * w..][..w].copy_from_slice(&s[PAD..PAD + w]);
@@ -417,6 +438,29 @@ mod tests {
         let out = Shot::new(w, h, 16, 0.02, star).filtered();
         assert!(out[30 * w + 50] > 0.9, "the star went from 1 to {}", out[30 * w + 50]);
         assert!(out[30 * w + 51] < 0.03 && out[32 * w + 50] < 0.03, "the star has a halo");
+    }
+
+    /// A glint that two samples of sixteen have caught, many times as bright
+    /// as what is around, is not spread over it: taken for noise like any
+    /// other it left a grid of bright dots, as far as the rounds look.
+    #[test]
+    fn a_glint_is_not_spread() {
+        let (w, h) = (80, 60);
+        let mut s = Shot::new(w, h, 16, 0.05, |_, _| 0.3);
+        let glints = [(40, 30), (41, 30), (20, 20)];
+        for (x, y) in glints {
+            for sum in &mut s.sums {
+                sum[y * w + x] += 400.0;
+            }
+            s.squares[y * w + x] += 2.0 * 200.0 * 200.0;
+        }
+        let out = s.filtered();
+        for (i, v) in out.iter().enumerate() {
+            let (x, y) = (i % w, i / w);
+            if glints.iter().all(|g| x.abs_diff(g.0) > 1 || y.abs_diff(g.1) > 1) {
+                assert!((v - 0.3).abs() < 0.03, "pixel {x} {y} is {v} for a glint elsewhere");
+            }
+        }
     }
 
     /// A picture without noise comes out as it went in, and with many

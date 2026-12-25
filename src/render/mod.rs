@@ -444,6 +444,28 @@ impl Frame {
         (self.w, self.h, self.pw, self.ph) = (w, h, pw, ph);
     }
 
+    /// The plane of the passes' squares is there, for a pass to be added
+    /// after `samples` samples; and how many passes are in it. Samples
+    /// gathered without it (the view moved until now, the filter was off)
+    /// count as one pass of so many.
+    fn measured(&mut self, samples: u32) -> u32 {
+        let n = self.pw * self.ph + 8;
+        if self.squares.len() != n {
+            (self.squares, self.passes) = (vec![0.0; n], 0);
+        }
+        if samples > 0 && self.passes == 0 {
+            let per = 1.0 / (3 * samples) as f32;
+            let [r, g, b] = &self.acc;
+            self.squares.par_chunks_mut(4096).enumerate().for_each(|(k, to)| {
+                for (i, q) in (k * 4096..).zip(to) {
+                    *q = (r[i] * r[i] + g[i] * g[i] + b[i] * b[i]) * per;
+                }
+            });
+            self.passes = 1;
+        }
+        self.passes
+    }
+
     /// The filter's memory given back: the picture is the samples' own.
     fn unfiltered(&mut self) {
         (self.squares, self.passes, self.measure, self.calm) = (Vec::new(), 0, None, 0);
@@ -1170,11 +1192,9 @@ impl Renderer {
         // GPU's rows empty, and a view that had all its samples stayed so)
         let heat_new = self.frame.as_mut().unwrap().heat_plane(view.heat);
         // (a still view with few samples is filtered: that goes by how far
-        // its passes are apart, from the first on. Turned on over samples
-        // gathered without, the picture is begun anew)
+        // its passes are apart)
         let filtered = s.denoise && accumulate && !self.live;
-        let unmeasured = filtered && self.samples > 0 && self.samples < denoise::OFF && self.frame.as_ref().unwrap().passes == 0;
-        let fresh = !accumulate || self.key.as_ref() != Some(&key) || unmeasured;
+        let fresh = !accumulate || self.key.as_ref() != Some(&key);
         // not accumulating, a frame of an unchanged view is the same frame
         // again (the same jitter and seeds): done once it is traced (the
         // debug views ran CPU and GPU flat out redrawing it)
@@ -1238,12 +1258,8 @@ impl Renderer {
             let total = base + spp;
             frame.measure = None;
             if filtered && base < denoise::OFF {
-                let n = frame.pw * frame.ph + 8;
-                if frame.squares.len() != n {
-                    frame.squares = vec![0.0; n];
-                }
                 frame.measure = Some(1.0 / (3 * spp) as f32);
-                frame.passes += 1;
+                frame.passes = frame.measured(base) + 1;
             }
             // who traces which bands (the heat map measures CPU cycles: CPU only)
             let n_bands = frame.ph / TILE;
@@ -3542,14 +3558,24 @@ mod tests {
             assert_eq!(r.stats.settled(), denoise::OFF);
         }
         assert!(sums(&calm) == sums(&plain) && out(&calm) == out(&plain), "with {} samples the picture is not as traced", denoise::OFF);
-        // turned on over samples gathered without: begun anew, as nothing
-        // is known of their noise
+        // turned on over samples gathered without: it goes on from them (as
+        // one pass of three), and filters what comes of it as well
         plain.key = None;
         for _ in 0..3 {
             pass(&mut plain, &off);
         }
-        pass(&mut plain, &on);
-        assert_eq!(plain.stats.samples, 1);
+        for _ in 0..3 {
+            pass(&mut plain, &on);
+        }
+        assert_eq!((plain.stats.samples, plain.frame.as_ref().unwrap().passes), (6, 4));
+        assert_eq!(plain.stats.settled(), 0, "the picture is said to be filtered before it is");
+        let grain = rough(&plain);
+        assert!(plain.denoise(&sc, &cam, &on, &view, &|| false));
+        assert!(rough(&plain) * 2 < grain, "not calmer: {} for {grain}", rough(&plain));
+        // (and off again: at once as traced)
+        let filtered = out(&plain);
+        pass(&mut plain, &off);
+        assert!(plain.stats.samples == 7 && plain.stats.settled() == 7 && out(&plain) != filtered && rough(&plain) * 3 > grain * 2);
         // a moving view, at the still one's size
         calm.view_kind(true, 32, 24);
         for _ in 0..3 {
