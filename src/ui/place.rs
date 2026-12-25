@@ -149,7 +149,9 @@ fn beside(s: &Solids, a: usize, b: usize, axes: [usize; 2]) -> String {
 /// A node's position with what it was moved by.
 pub fn moved(node: &Value, by: Vec3) -> Value {
     let p = node.get("position").and_then(doc::as_vec3).unwrap_or([0.0; 3]);
-    doc::vec3([p[0] + by.x as f64, p[1] + by.y as f64, p[2] + by.z as f64])
+    // (rounded here: a hair under nothing is nothing, not -0)
+    let r = |x: f64| (x * 1e4).round() / 1e4 + 0.0;
+    doc::vec3([r(p[0] + by.x as f64), r(p[1] + by.y as f64), r(p[2] + by.z as f64)])
 }
 
 #[cfg(test)]

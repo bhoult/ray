@@ -3,7 +3,7 @@
 //! on one sheet, while the user's view stays as it is. A thread of its own
 //! draws them with ray's CPU renderer on half the cores, at a low priority:
 //! no job of the view is posted, given up or changed for them. The scene's
-//! check (check.rs) runs there too.
+//! check (check.rs) runs there too, for itself and for an edit's answer.
 
 use super::check;
 use super::solid::Solids;
@@ -82,6 +82,8 @@ pub struct Look {
 enum Task {
     Look(Now, Look, Reply),
     Check(Now, check::Ask, Reply),
+    /// an edit's answer, to be told with how what it changed (these) stands
+    Tell(Now, Vec<usize>, Value, Reply),
 }
 
 pub struct Aside {
@@ -108,9 +110,13 @@ impl Aside {
         self.send(Task::Check(now, ask, reply));
     }
 
+    pub fn tell(&self, now: Now, tops: Vec<usize>, answer: Value, reply: Reply) {
+        self.send(Task::Tell(now, tops, answer, reply));
+    }
+
     fn send(&self, task: Task) {
         if let Err(e) = self.tx.send(task) {
-            let (Task::Look(_, _, reply) | Task::Check(_, _, reply)) = e.0;
+            let (Task::Look(_, _, reply) | Task::Check(_, _, reply) | Task::Tell(_, _, _, reply)) = e.0;
             let _ = reply.send(Err("the thread that looks aside has stopped".into()));
         }
     }
@@ -140,13 +146,25 @@ fn run(rx: Receiver<Task>) {
             pool.install(|| match &task {
                 Task::Look(now, l, _) => look(now, l, &mut cache),
                 Task::Check(now, ask, _) => Ok(check::answer(now, ask)),
+                Task::Tell(now, tops, answer, _) => {
+                    let mut v = answer.clone();
+                    if let (Some(v), Value::Object(more)) = (v.as_object_mut(), check::standing(now, tops)) {
+                        v.extend(more);
+                    }
+                    Ok(v)
+                }
             })
         }));
-        let (Task::Look(_, _, reply) | Task::Check(_, _, reply)) = task;
-        let _ = reply.send(done.unwrap_or_else(|_| {
+        let failed = || Err("that could not be drawn (the renderer failed on it)".to_string());
+        let (reply, or) = match task {
+            Task::Look(_, _, reply) | Task::Check(_, _, reply) => (reply, failed()),
+            // (the edit is made, whatever there is to say of it)
+            Task::Tell(_, _, answer, reply) => (reply, Ok(answer)),
+        };
+        if done.is_err() {
             cache = TerrainCache::default();
-            Err("that could not be drawn (the renderer failed on it)".into())
-        }));
+        }
+        let _ = reply.send(done.unwrap_or(or));
     }
 }
 

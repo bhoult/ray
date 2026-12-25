@@ -79,14 +79,15 @@ impl App {
             }
             let rendering = self.still.is_some();
             let r = self.command(&q.cmd, &q.args).map_err(|e| words::shorter(&e));
-            // ("tell": and how what the edit changed now stands, found on a
-            // thread of its own: the window waits for no answer's words)
+            // ("tell": and how what the edit changed now stands, found
+            // aside: the window waits for no answer's words)
             let r = match r {
                 Ok(mut v) if v.get("tops").is_some() => {
                     let tops: Vec<usize> = v["tops"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|i| i as usize).collect();
                     v.as_object_mut().map(|o| o.remove("tops"));
                     if q.args.get("tell").and_then(Value::as_bool) == Some(true) && !tops.is_empty() {
-                        tell(self.now_whole(), tops, v, q.reply);
+                        let now = self.now_whole();
+                        self.look_aside.get_or_insert_with(look::Aside::new).tell(now, tops, v, q.reply);
                         continue;
                     }
                     Ok(v)
@@ -1264,20 +1265,6 @@ fn find_part(objs: &[Value], r: Option<&Value>) -> Result<(usize, Vec<usize>), S
         n = kids[i];
     }
     Ok((top, sub))
-}
-
-/// An edit's answer with how what it changed stands now: what it touches,
-/// and what floats or has sunk in, with the move that puts it right.
-fn tell(now: look::Now, tops: Vec<usize>, mut v: Value, reply: std::sync::mpsc::Sender<Result<Value, String>>) {
-    let run = move || {
-        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check::standing(&now, &tops)));
-        if let Ok(more) = found {
-            let _ = merge(&mut v, &more);
-        }
-        let _ = reply.send(Ok(v));
-    };
-    // (no thread to be had: the one who asked sees the connection end)
-    let _ = std::thread::Builder::new().name("standing".into()).spawn(run);
 }
 
 /// The image `width` wide (no wider than it is), as PNG bytes.

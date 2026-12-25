@@ -202,6 +202,26 @@ impl<'a> Solids<'a> {
         (!b.is_empty()).then(|| Aabb::new(b.min + m, b.max + m))
     }
 
+    /// The boxes of its parts (the first `most` of them): a table's legs, a
+    /// lamp's cord, which rays a hand apart pass by.
+    fn leaves(&self, top: usize, most: usize) -> Vec<Aabb> {
+        let m = self.moved(top);
+        let mut out = Vec::new();
+        for &i in self.parts.get(top).into_iter().flatten() {
+            let o = &self.scene.objects[i as usize];
+            match &o.shape {
+                Shape::Sdf(p) => out.extend(p.leaf_bounds.iter().map(|l| l.1.intersect(o.aabb))),
+                _ => out.push(o.aabb),
+            }
+            if out.len() >= most {
+                break;
+            }
+        }
+        out.truncate(most);
+        out.retain(|b| b.is_finite() && !b.is_empty());
+        out.into_iter().map(|b| Aabb::new(b.min + m, b.max + m)).collect()
+    }
+
     /// Its distance at eight points.
     fn dist(&self, ctx: &Ctx, regs: &mut Regs, top: usize, p: V8) -> F8 {
         let q = p - V8::splat(self.moved(top));
@@ -291,7 +311,17 @@ impl<'a> Solids<'a> {
             };
             let least = |s: Vec<Option<Sweep>>, at: &[[f32; 2]]| s.into_iter().zip(at).filter_map(|(s, c)| Some((s?, *c))).min_by(|x, y| x.0.travel.total_cmp(&y.0.travel));
             let (mid, mut half) = ([0, 1].map(|k| (lo[k] + hi[k]) * 0.5), [0, 1].map(|k| (hi[k] - lo[k]) * 0.5));
-            let all = grid(mid, half, COLUMNS);
+            let mut all = grid(mid, half, COLUMNS);
+            // (and one through the middle of every part: a lamp's cord is
+            // thinner than the columns are apart, and the shade under it
+            // went up to the ceiling)
+            for b in others.iter().take(8).chain([&a]).flat_map(|&t| self.leaves(t, 96)) {
+                let c = b.center();
+                let c = [1, 2].map(|k| c.get((way.axis + k) % 3));
+                if (0..2).all(|k| c[k] > lo[k] && c[k] < hi[k]) {
+                    all.push(c);
+                }
+            }
             // from where it stands, its far side first (so that what is a
             // little in the floor is not taken to be past it)
             let mut from = rear;
@@ -330,6 +360,7 @@ impl<'a> Solids<'a> {
     pub fn points(&self, top: usize) -> Vec<Vec3> {
         let Some(b) = self.bounds(top).filter(|b| b.is_finite() && !self.late()) else { return Vec::new() };
         let mut out = Vec::new();
+        let leaves = self.leaves(top, 64);
         query(self.scene, &self.s, |ctx, regs| {
             for way in Way::all() {
                 if self.late() {
@@ -339,12 +370,15 @@ impl<'a> Solids<'a> {
                 let (from, to) = way.span(b);
                 let room = (to - from) * 0.01 + 1e-4;
                 let across = way.across(b);
-                let cells: Vec<Vec3> = (0..POINTS * POINTS)
+                let mut cells: Vec<Vec3> = (0..POINTS * POINTS)
                     .map(|i| {
                         let at = |k: usize, c: usize| across[k].0 + (across[k].1 - across[k].0) * (c as f32 + 0.5) / POINTS as f32;
                         way.point(from - room, at(0, i % POINTS), at(1, i / POINTS))
                     })
                     .collect();
+                if leaves.len() > 1 {
+                    cells.extend(leaves.iter().map(|l| l.center()).map(|c| way.point(from - room, c.get((way.axis + 1) % 3), c.get((way.axis + 2) % 3))));
+                }
                 for eight in cells.chunks(8) {
                     let (hits, _) = march(&mut |p| self.dist(ctx, regs, top, p), lanes(eight), V8::splat(way.dir()), F8::splat(to - from + room * 2.0));
                     out.extend(eight.iter().zip(hits).filter_map(|(p, t)| Some(*p + way.dir() * t?)));
@@ -418,17 +452,21 @@ impl<'a> Solids<'a> {
         p - n.normalize() * d.lane(7)
     }
 
-    /// The shortest way out of `b` for `a`, not down: along which axis, and
-    /// how far.
+    /// The way out of `b` for `a`: along which axis, and how far. The
+    /// shortest, but rather back to the side most of it is on (a lamp whose
+    /// cord goes through the ceiling comes down, not out on the roof).
     pub fn way_out(&self, a: usize, b: usize) -> Option<(Way, f32)> {
+        let (ab, bb) = (self.bounds(a)?, self.bounds(b)?);
+        // (of ground without an end: up)
+        let off = if bb.is_finite() { ab.center() - bb.center() } else { UP.dir() };
         Way::all()
             .into_iter()
-            .filter(|w| *w != DOWN)
             .filter_map(|w| {
                 let far = -self.sweep_from(a, Other::One(b), w.back(), true)?.travel;
-                (far > 0.0).then_some((w, far))
+                (far > 0.0).then_some((w, far, if off.dot(w.dir()) < 0.0 { far * 4.0 } else { far }))
             })
-            .min_by(|x, y| x.1.total_cmp(&y.1))
+            .min_by(|x, y| x.2.total_cmp(&y.2))
+            .map(|x| (x.0, x.1))
     }
 
     /// How many of `points` it hides from `eye`.
@@ -572,6 +610,24 @@ mod tests {
         let (way, far) = w.way_out(1, 0).unwrap();
         assert_eq!(way, right.back());
         assert!(near(far, 0.15, 1e-3), "{far}");
+    }
+
+    /// A lamp's cord, thinner than the columns are apart, is what meets the
+    /// ceiling; and out of it the lamp comes down.
+    #[test]
+    fn a_thin_cord_is_met() {
+        let (s, n) = scene(json!([
+            { "type": "box", "size": [5.2, 0.1, 4.2], "position": [0, 2.75, 0] },
+            { "type": "union", "position": [0.013, 1.2, 0.007], "children": [
+                { "type": "cylinder", "radius": 0.006, "height": 0.8, "position": [0, 0.45, 0] },
+                { "type": "cone", "radius": 0.2, "top_radius": 0.05, "height": 0.18 }
+            ] }
+        ]));
+        let mut w = Solids::new(&s, n);
+        assert!(near(w.sweep(1, Other::One(0), UP).unwrap().travel, 0.65, 1e-3));
+        w.shift(1, Vec3::new(0.0, 0.9, 0.0));
+        let (way, far) = w.way_out(1, 0).unwrap();
+        assert!(way == DOWN && near(far, 0.25, 1e-3), "{way:?} {far}");
     }
 
     /// Touching, apart and in one another; and a ball by a ball, whose

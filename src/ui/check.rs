@@ -70,8 +70,7 @@ fn floats_by_nature(doc: &Value, top: usize) -> bool {
 }
 
 /// How the objects of a scene stand to one another; only `of` where it
-/// names some (then on the calling thread alone: an edit asks this of what
-/// it changed).
+/// names some (an edit asks this of what it changed).
 pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Instant) -> Found {
     let mut found = Found::default();
     let some = !of.is_empty();
@@ -116,7 +115,7 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
     }
     let late = || Instant::now() > until;
     let sample = |i: usize| if wanted[i] && ends(i) && !late() { Some(solids.points(i)).filter(|p| !p.is_empty()) } else { None };
-    let points: Vec<Option<Vec<Vec3>>> = if some { (0..n).map(sample).collect() } else { (0..n).into_par_iter().map(sample).collect() };
+    let points: Vec<Option<Vec<Vec3>>> = (0..n).into_par_iter().map(sample).collect();
     // (without any there was no time, or it is too thin for a ray to meet)
     found.skipped = if late() { asked.iter().filter(|&&i| ends(i) && points[i].is_none()).count() } else { 0 };
     let none = Vec::new();
@@ -127,7 +126,7 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
         }
         Some((a, b, solids.meeting(a, of_(a), b, of_(b), reach(a, b))?))
     };
-    let met: Vec<(usize, usize, Meeting)> = if some { pairs.iter().filter_map(meet).collect() } else { pairs.par_iter().filter_map(meet).collect() };
+    let met: Vec<(usize, usize, Meeting)> = pairs.par_iter().filter_map(meet).collect();
     let name = |i: usize| name_in(doc, i);
     let mut touches: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (a, b, _) in &met {
@@ -287,7 +286,18 @@ fn pictures(now: &Now, ask: &Ask, n: usize, until: Instant) -> Found {
     let share = |i: usize, k: usize| of[i][k] / of[i][0].max(1.0);
     let dark: Vec<usize> = shows.iter().copied().filter(|&i| of[i][0] >= 40.0 && share(i, 2) > 0.9).collect();
     let burnt: Vec<usize> = shows.iter().copied().filter(|&i| of[i][0] >= 40.0 && share(i, 3) > 0.6 && !glows(i)).collect();
-    let out: Vec<usize> = shows.iter().copied().filter(|&i| of[i][0] == 0.0).collect();
+    // (what is too small there to see is not out of sight: a knife)
+    let shows_at_all = |i: usize| {
+        let b = now.scene.objects.iter().filter(|o| o.doc_index == i).map(|o| o.aabb).reduce(Aabb::union);
+        b.filter(|b| b.is_finite()).is_none_or(|b| {
+            cams[..looked].iter().any(|c| {
+                let mut c = *c;
+                c.setup(192, 120);
+                b.size().length() > 6.0 * c.pixel_angle * (b.center() - c.pos).length()
+            })
+        })
+    };
+    let out: Vec<usize> = shows.iter().copied().filter(|&i| of[i][0] == 0.0 && shows_at_all(i)).collect();
     let from = if looked > 1 { format!("the camera and {} saved views", looked - 1) } else { "the camera".into() };
     let (mean, black) = (whole[1] / whole[0].max(1.0), whole[2] / whole[0].max(1.0));
     if mean < 0.1 {
@@ -336,7 +346,7 @@ pub fn answer(now: &Now, ask: &Ask) -> Value {
 /// (one alone: and its box), and what is wrong with where they are.
 pub fn standing(now: &Now, tops: &[usize]) -> Value {
     let n = now.doc.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
-    let until = Instant::now() + Duration::from_millis(1500);
+    let until = Instant::now() + Duration::from_secs(3);
     let mut solids = Solids::new(&now.scene, n);
     solids.until = Some(until);
     let found = geometry(&solids, &now.doc, n, tops, until);
@@ -359,6 +369,9 @@ pub fn standing(now: &Now, tops: &[usize]) -> Value {
     }
     if !found.notes.is_empty() {
         out["notes"] = json!(found.notes);
+    }
+    if found.skipped > 0 || Instant::now() > until {
+        out["not_all_checked"] = json!("no time here: check_scene");
     }
     out
 }
