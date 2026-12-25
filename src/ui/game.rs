@@ -184,6 +184,8 @@ pub struct Game {
     early: f64,
     late: f64,
     edge: f64,
+    /// a jump was asked for in a frame of no time
+    owed: bool,
     /// it stepped up onto a ledge and is not yet over it: it stands, for so
     /// much further across
     over: f64,
@@ -348,7 +350,7 @@ impl Game {
     pub fn stand(probe: &mut Probe, feet: D3, height: f64) -> Game {
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let grounded = ground(probe, feet, height);
-        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], early: 0.0, late: 0.0, edge: 0.0, over: 0.0, ease: [0.0; 2], lifted: 0.0, rising: 0.0, against: Vec::new() }
+        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], early: 0.0, late: 0.0, edge: 0.0, owed: false, over: 0.0, ease: [0.0; 2], lifted: 0.0, rising: 0.0, against: Vec::new() }
     }
 
     /// The world changed under it (the scene: an edit, something moving;
@@ -587,6 +589,15 @@ impl Game {
     /// `water`'s surface height at (x, z) when the scene has water. Yaw and
     /// pitch are in its frame, the keys walk in it, and gravity pulls down it.
     pub fn step(&mut self, probe: &mut Probe, look: (f32, f32), input: &Input, dt: f64, gravity: f64, water: Option<&dyn Fn(f64, f64) -> f64>) {
+        // (a frame of no time, of which a recording that draws every frame whole
+        // has many between two of its own, changes nothing: that it got no
+        // farther in it was taken for having been stopped, and going down
+        // stairs it left the ground. The jump asked for in one is the next's)
+        if dt <= 0.0 {
+            self.owed |= input.jump;
+            return;
+        }
+        let input = &Input { jump: input.jump | std::mem::take(&mut self.owed), ..*input };
         let asked = input.forward != 0.0 || input.right != 0.0 || input.jump || input.jet || input.grow != 0.0;
         if asked {
             self.stir();
@@ -1926,6 +1937,66 @@ mod tests {
             })
         };
         assert!([1, 2, 3, 5, 8].iter().all(|f| twice(*f) == twice(0)), "a second jump in the air: {:?} m, one jump {}", [1, 2, 3, 5, 8].map(twice), twice(0));
+    }
+
+    /// A frame of no time (a recording that draws every frame whole has many
+    /// between two of its own) changes nothing about the walker, wherever it
+    /// is, and a jump asked for in one comes in the next.
+    #[test]
+    fn a_frame_of_no_time_changes_nothing() {
+        let s = Settings::default();
+        let step = |sc: &Scene, g: &mut Game, yaw: f32, input: Input, dt: f64| {
+            let cam = camera(g.eye(), yaw);
+            crate::render::view_query(sc, &cam, &s, |ctx, regs| g.step(&mut Probe::new(ctx, regs), (yaw, 0.0), &input, dt, G, None));
+        };
+        let back = std::f32::consts::PI;
+        let mut wrong = Vec::new();
+        for rise in [0.17, 0.27, 0.3] {
+            // (ten steps 28 cm deep, up from z -2)
+            let mut all = vec![serde_json::json!({ "type": "plane" })];
+            for k in 0..10 {
+                let top = rise * (k + 1) as f64;
+                let deep = if k == 9 { 6.0 } else { 0.28 };
+                all.push(serde_json::json!({ "type": "box", "size": [4, top, deep], "position": [0, 0.5 * top, -2.0 - 0.28 * k as f64 - 0.5 * deep] }));
+            }
+            let sc = scene(serde_json::Value::Array(all));
+            for run_ in [false, true] {
+                let walk = |still: usize| {
+                    let mut g = spawn(&sc, [0.0, 10.0 * rise + 1.656, -6.0]);
+                    let (mut all, mut air) = (Vec::new(), 0);
+                    // (down, a jump, and up again)
+                    for f in 0..300 {
+                        let input = if (20..=280).contains(&f) { Input { forward: 1.0, run: run_, jump: f == 190, ..IDLE } } else { IDLE };
+                        let yaw = if f < 200 { back } else { 0.0 };
+                        for _ in 0..still {
+                            step(&sc, &mut g, yaw, Input { jump: false, ..input }, 0.0);
+                        }
+                        step(&sc, &mut g, yaw, input, 1.0 / 60.0);
+                        air += (f < 190 && g.feet[2] < -2.1 && !g.grounded) as usize;
+                        all.push((g.feet, g.eye(), g.vel, g.grounded, g.resting));
+                    }
+                    (all, air)
+                };
+                let ((live, air), (slow, more)) = (walk(0), walk(2));
+                if (air, more) != (0, 0) {
+                    wrong.push(format!("down steps of {rise}, run {run_}: {air} frames in the air, with frames of no time between them {more}"));
+                }
+                if let Some(f) = live.iter().zip(&slow).position(|(a, b)| a != b) {
+                    wrong.push(format!("steps of {rise}, run {run_}: another walk from frame {f} on, {:?} and {:?}", live[f], slow[f]));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        let sc = scene(serde_json::json!([{ "type": "plane" }]));
+        let mut g = spawn(&sc, [0.0, 1.656, 0.0]);
+        run(&sc, &mut g, 0.0, IDLE, 1.0);
+        assert!(g.resting);
+        let still = (g.feet, g.vel);
+        step(&sc, &mut g, 0.0, Input { jump: true, ..IDLE }, 0.0);
+        assert_eq!((g.feet, g.vel, g.grounded), (still.0, still.1, true));
+        step(&sc, &mut g, 0.0, IDLE, 0.0);
+        step(&sc, &mut g, 0.0, IDLE, 1.0 / 60.0);
+        assert!(!g.grounded && g.vel[1] > 0.8 * JUMP, "the jump pressed in a frame of no time is lost");
     }
 
     /// Small steps of the camera add up below what f32 holds at six metres.
