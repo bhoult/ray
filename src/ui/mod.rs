@@ -5170,6 +5170,9 @@ impl App {
                 self.world.bodies.len(),
                 self.world.ripples.len()
             );
+            if self.scene.env.rain > 0.0 {
+                eprintln!("test: the rain as at {:.2} s", self.rain_at);
+            }
             if let Some(g) = &self.game {
                 eprintln!("test: game {} tall, feet {:.4?}, grounded {}, rocket {}, in water {:.2}", length_text(g.height), g.feet, g.grounded, g.jetting, g.wet);
             }

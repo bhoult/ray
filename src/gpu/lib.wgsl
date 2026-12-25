@@ -3152,6 +3152,8 @@ const DROP_SEED: u32 = 0x7ed55d16u;
 const SLANT = vec2f(0.07, 0.03);
 const FALL = 8.0;
 const STREAK = 0.17;
+/// cycles a metre of the film's coarsest unevenness
+const FILM = 2.0;
 
 fn ease(x: f32) -> f32 {
     let t = clamp(x, 0.0, 1.0);
@@ -3161,6 +3163,13 @@ fn ease(x: f32) -> f32 {
 /// 32 bits for the cell (x, z).
 fn rain_cell(x: f32, z: f32, seed: u32) -> u32 {
     return lowbias((fi(x) * 0x8DA6B343u) ^ (fi(z) * 0xD8163841u) ^ seed);
+}
+
+/// An octave of the film's unevenness, as slopes along the world's x and z.
+fn film_slope(x: f32, z: f32, n: f32) -> vec2f {
+    let f = exp2(n) * FILM;
+    let g = noised((x * 0.8 + z * 0.6) * f + n * 5.3, (z * 0.8 - x * 0.6) * f + n * 2.9, PUDDLE_SEED);
+    return vec2f(g.y * 0.8 - g.z * 0.6, g.y * 0.6 + g.z * 0.8);
 }
 
 /// The ground at `p` (sf.p) wet, `plain` its normal without its pattern's
@@ -3189,22 +3198,12 @@ fn soak(sf: ptr<function, Surf>, plain: vec3f, t: f32, d: vec3f, foot: f32) {
     let n2 = noised((x + z * 0.6) * 0.61 + 3.1, (z - x * 0.6) * 0.61 + 7.7, PUDDLE_SEED).x;
     let n3 = noised((x - z * 0.4) * 2.3 + 1.7, (z + x * 0.4) * 2.3 + 5.3, PUDDLE_SEED).x;
     let low = n1 * 0.52 + n2 * 0.32 + n3 * 0.16 + (1.0 - (*sf).ao) * 0.5;
-    let depth = low - (0.98 - F.wet * 0.42);
+    let depth = low - (0.95 - F.wet * 0.42);
     let level = ease((plain.y - 0.965) * 40.0);
-    let g1 = clamp(1.5 - foot * 48.0, 0.0, 1.0);
-    let g2 = clamp(1.5 - foot * 210.0, 0.0, 1.0);
+    let shown = clamp(1.5 - foot * 48.0, 0.0, 1.0);
     var grit = 0.0;
-    var s1 = vec2f(0.0);
-    var s2 = vec2f(0.0);
-    if (g1 > 0.0) {
-        let v = noised(x * 16.0, z * 16.0, PUDDLE_SEED);
-        grit = (v.x - 0.5) * g1 * 0.45;
-        s1 = v.yz * g1;
-    }
-    if (g2 > 0.0) {
-        let v = noised((x + z) * 49.0, (z - x) * 49.0, PUDDLE_SEED);
-        grit += (v.x - 0.5) * g2 * 0.45;
-        s2 = vec2f(v.y - v.z, v.y + v.z) * (g2 * 0.7);
+    if (shown > 0.0 && abs(depth) < 0.1) {
+        grit = (noised(x * 16.0, z * 16.0, PUDDLE_SEED).x + noised((x + z) * 41.0, (z - x) * 41.0, PUDDLE_SEED).x - 1.0) * shown * 0.45;
     }
     let pool = ease(depth * 16.0 + grit) * level * w;
     // the colour
@@ -3213,11 +3212,16 @@ fn soak(sf: ptr<function, Surf>, plain: vec3f, t: f32, d: vec3f, foot: f32) {
     let damp = w * (clamp(depth * 2.2, -0.45, 0.0) + 1.0);
     let kept = max(porous * damp * 0.62, dull * pool * 0.62);
     (*sf).albedo = (*sf).albedo * (1.0 - kept) / (1.0 - (*sf).albedo * kept);
-    // the film
-    let film = 0.40 - damp * 0.24 + max(((*sf).rough - 0.75) * 0.8, 0.0);
+    // the film: uneven at the size of a few pixels, near or far
+    let across = sqrt(max(abs(dot(d, plain)), 0.02));
+    let octave = clamp(log2(across / (max(foot, 1e-5) * (FILM * 3.0))), 0.0, 6.0);
+    let whole = floor(octave);
+    let part = octave - whole;
+    var s = (film_slope(x, z, whole) * (1.0 - part) + film_slope(x, z, whole + 1.0) * part) * inverseSqrt(part * part + (1.0 - part) * (1.0 - part));
+    s = (a.yz * 0.006 + b.yz * 0.010) * w + s * (min((*sf).rough * 0.05 + 0.015, 0.042) * min(across * 1.6, 1.0) * w);
+    let film = 0.26 - damp * 0.14 + max(((*sf).rough - 0.75) * 0.8, 0.0);
     let wet_rough = min((*sf).rough, mix((*sf).rough, film, w));
     var standing = 0.0;
-    var s = (a.yz * 0.006 + b.yz * 0.016) * w + (s1 * 0.030 + s2 * 0.040) * damp;
     var flat = vec3f(0.0, 1.0, 0.0);
     if (HAS_RAIN && F.rain > 0.0) {
         let r = rings(x, z, foot);
@@ -3264,7 +3268,7 @@ fn rings(x: f32, z: f32, foot: f32) -> vec3f {
         let off = dist - age * 0.30;
         let u = off * (1.0 / 0.017);
         let left = 1.0 - age * (1.0 / 0.42);
-        let a = exp2(u * u * -1.442695) * (left * left * 0.42);
+        let a = exp2(u * u * -1.442695) * (left * left * 0.8);
         s += d * (sin(off * 240.0) * a / dist);
     }
     return vec3f(s * shown, 1.0 - shown);
@@ -3338,7 +3342,7 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec4f {
                 if (g == 3u) {
                     near *= ease((grid.w - at) * (2.0 / grid.w));
                 }
-                let v = exp2(u * u * -1.2) * (radius / wide) * min(ends * 2.2, 1.0) * near;
+                let v = exp2(u * u * -1.2) * select(1.0, 0.6, g == 0u) * (radius / wide) * min(ends * 2.2, 1.0) * near;
                 hidden += v * (1.0 - hidden);
                 if (v > most) {
                     most = v;

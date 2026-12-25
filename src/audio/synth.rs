@@ -865,20 +865,24 @@ impl Synth {
             // (from under the sky to under a roof in a step or two)
             let roof = sh.roof.to(ok(w.rain.roof), ease(0.25));
             let g = self.gust;
-            let (soft, through) = muffle(roof, rate);
+            let through = muffle(roof, rate).1;
+            // (the air and the ground take the top off it even in the open:
+            // a hiss up to 20 kHz is an untuned radio's)
+            let soft = 1.0 - (-TAU * 6500.0 * (WALL_HZ / 6500.0).powf(roof) / rate).exp();
             for side in 0..2 {
                 // (harder rain has bigger drops: lower)
-                sh.hiss[side].tune(5200.0 - 1700.0 * rain + 500.0 * g[1] + 160.0 * side as f32, 0.4, rate);
+                sh.hiss[side].tune(3800.0 - 1300.0 * rain + 400.0 * g[1] + 160.0 * side as f32, 0.5, rate);
                 sh.rush[side].tune(620.0 + 260.0 * g[0] + 50.0 * side as f32, 0.5, rate);
                 sh.drum[side].tune(190.0 + 60.0 * g[2], 0.7, rate);
             }
-            let hiss = 0.21 * rain.powf(0.8) * (0.85 + 0.3 * g[1]);
-            let rush = 0.30 * rain * rain.sqrt() * (0.8 + 0.4 * g[0]);
-            let drum = 0.42 * rain * roof;
+            let wide = 1.0 + 0.6 * sh.water.0;
+            let hiss = 0.24 * wide * rain.powf(0.8) * (0.85 + 0.3 * g[1]);
+            let rush = 0.34 * wide * rain * rain.sqrt() * (0.8 + 0.4 * g[0]);
+            let drum = 0.24 * rain * roof;
             // the near drops: some tens a second in a drizzle, hundreds in a downpour
             let mut due = (30.0 + 420.0 * rain) * dt;
             while self.rng.unit() < due {
-                sh.drip(&mut self.rng, 0.22 * (0.4 + 0.6 * rain), rate);
+                sh.drip(&mut self.rng, 0.45 * (0.5 + 0.5 * rain), rate);
                 due -= 1.0;
             }
             for m in mix.iter_mut() {
@@ -1119,7 +1123,7 @@ mod tests {
     fn a_pile_of_sound_stays_within_bounds() {
         let mut s = loud();
         let nan = Place { gain: f32::NAN, pan: f32::NAN, wall: f32::NAN };
-        s.command(Cmd::Beds(Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, night: 1.0, fires: [NEAR, nan, NEAR], rocket: 1.0, charge: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: f32::NAN, size: f32::NAN, pan: 9.0, wall: f32::NAN }; RUBS], under: false, room: 1.0 }));
+        s.command(Cmd::Beds(Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, rain: Rain { fall: 1.0, water: f32::NAN, metal: 1.0, roof: f32::NAN }, night: 1.0, fires: [NEAR, nan, NEAR], rocket: 1.0, charge: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: f32::NAN, size: f32::NAN, pan: 9.0, wall: f32::NAN }; RUBS], under: false, room: 1.0 }));
         for k in 0..20 {
             for snd in every_sound() {
                 s.command(Cmd::Play(snd, if k == 3 { nan } else { NEAR }, 0.0));
