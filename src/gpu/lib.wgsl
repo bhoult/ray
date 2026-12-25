@@ -2516,7 +2516,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
                 }
                 k = shown(length(vec2f(cycles, bend)), 1.0);
                 if (k < 1.0) {
-                    let slope = 1.0 / sqrt((1.0 / (gain * gain) + min(lost, 1.0) * 6.28) * exp(max(lost - 1.0, 0.0)));
+                    let slope = 1.0 / sqrt((1.0 / (gain * gain) + min(lost, 1.0) * TAU) * exp(max(lost - 1.0, 0.0)));
                     mean_t = over(0.5, clamp(sin(turn * TAU) * slope + 0.5, 0.0, 1.0), shown(cycles, 1.0));
                     if (k <= 0.0) {
                         return vec2f(mean_t, 1.0);

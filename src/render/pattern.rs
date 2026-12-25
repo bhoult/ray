@@ -588,8 +588,9 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             // the farther it swings (within 0.06 of its points). To 0.5
             // only where the pixel spans its own cycles.
             let still = shown(cycles, 1.0);
-            let slope = one / (((one / (gain * gain)) + lost.min(one) * 6.28) * (lost - 1.0).max(F8::zero()).exp()).sqrt();
-            let mean = over(F8::splat(0.5), (turn * core::f32::consts::TAU).sin().mul_add(slope, F8::splat(0.5)).saturate(), still);
+            let tau = core::f32::consts::TAU;
+            let slope = one / ((one / (gain * gain) + lost.min(one) * tau) * (lost - 1.0).max(F8::zero()).exp()).sqrt();
+            let mean = over(F8::splat(0.5), (turn * tau).sin().mul_add(slope, F8::splat(0.5)).saturate(), still);
             if !k.gt(F8::zero()).any() {
                 return (mean, one);
             }
@@ -1120,14 +1121,14 @@ mod tests {
         }
     }
 
-    /// Lanes of every pattern, each from the camera's feet to the horizon,
-    /// some of them bumped.
-    fn lanes() -> Scene {
+    /// Lanes of the patterns `of`, each from the camera's feet to the horizon,
+    /// some of them bumped; and `more`.
+    fn lanes(of: &[(i32, f32, f32)], more: &[serde_json::Value]) -> Scene {
         let lane = |(i, &(kind, warp, sharp)): (usize, &(i32, f32, f32))| {
-            serde_json::json!({ "type": "box", "size": [2, 0.2, 400], "position": [i as f32 * 2.0 - 16.0, -0.1, -190], "material": {
+            serde_json::json!({ "type": "box", "size": [2, 0.2, 400], "position": [i as f32 * 2.0 + 1.0 - of.len() as f32, -0.1, -190], "material": {
                 "color": [0.85, 0.8, 0.7], "color2": [0.1, 0.15, 0.3], "texture": name(kind), "warp": warp, "sharpness": sharp, "bump": if i % 3 == 0 { 0.4 } else { 0.0 } } })
         };
-        let mut objects: Vec<serde_json::Value> = ALL.iter().enumerate().map(lane).collect();
+        let mut objects: Vec<serde_json::Value> = of.iter().enumerate().map(lane).chain(more.iter().cloned()).collect();
         // (and a mirror ball that shows them small)
         objects.push(serde_json::json!({ "type": "sphere", "radius": 1.5, "position": [2, 1.5, -6], "material": { "metallic": 1, "roughness": 0.05, "color": [0.9, 0.9, 0.9] } }));
         let doc = serde_json::json!({ "environment": { "preset": "golden", "clouds": 0 }, "objects": objects });
@@ -1135,32 +1136,41 @@ mod tests {
     }
 
     /// The GPU's patterns are the CPU's, near and far, in the first picture
-    /// of a moving view and as a still one gathers.
+    /// of a moving view and as a still one gathers; soft ones, those of a warp
+    /// below 0, and those of walls and posts too.
     #[test]
     fn the_gpu_sees_the_same_patterns() {
         let g = match Gpu::headless() {
             Ok(g) => g,
             Err(e) => return eprintln!("no GPU ({e}): the GPU's patterns are not compared"),
         };
-        let sc = lanes();
-        assert!(sc.problems.is_empty(), "{:?}", sc.problems);
+        let soft = [(tex::CELLS, 0.0, 0.4), (tex::CELLS, 1.0, 0.2), (tex::CRACKS, 0.0, 0.1), (tex::CRACKS, -2.0, 1.0), (tex::NOISE, -2.0, 2.0), (tex::SPOTS, -3.0, 1.0), (tex::STRIPES, 1.0, 1.0), (tex::WAVES, 0.0, 4.0)];
+        let coat = |kind: i32, warp: f32, sharp: f32| serde_json::json!({ "color": [0.85, 0.8, 0.7], "color2": [0.1, 0.15, 0.3], "texture": name(kind), "warp": warp, "sharpness": sharp });
+        let walls = [
+            serde_json::json!({ "type": "box", "size": [0.5, 14, 400], "position": [-9, 7, -190], "material": coat(tex::WINDOWS, 0.0, 0.1) }),
+            serde_json::json!({ "type": "box", "size": [0.5, 14, 400], "position": [9, 7, -190], "material": coat(tex::WINDOWS, 0.0, 0.3) }),
+            serde_json::json!({ "type": "cylinder", "radius": 1.25, "height": 5, "position": [-4, 2.5, -9], "material": coat(tex::RIPPLES, 0.5, 1.0) }),
+            serde_json::json!({ "type": "cylinder", "radius": 1.25, "height": 5, "position": [5, 2.5, -60], "material": coat(tex::RIPPLES, 1.0, 2.0) }),
+        ];
+        let scenes = [lanes(&ALL, &[]), lanes(&soft, &walls)];
         let mut gpu = Renderer::new();
         gpu.gpu = Some(g);
         let mut cpu = Renderer::new();
         let cam = Camera::new(Vec3::new(0.0, 3.0, 4.0), 0.1, -0.2, 60.0);
-        for frames in [1, 3] {
+        for (i, sc, frames) in [(0, &scenes[0], 1), (1, &scenes[0], 3), (2, &scenes[1], 1), (3, &scenes[1], 3)] {
+            assert!(sc.problems.is_empty(), "{:?}", sc.problems);
             let image = |r: &mut Renderer, device: Device, id: u64| {
                 let s = Settings { device, mode: Mode::Direct, ..Settings::default() };
                 for _ in 0..frames {
-                    r.render(&sc, &cam, &s, 320, 180, id, &View::default(), &Waves::default());
+                    r.render(sc, &cam, &s, 320, 180, id, &View::default(), &Waves::default());
                 }
                 r.frame.as_ref().unwrap().rgba()
             };
-            let (a, b) = (image(&mut cpu, Device::Cpu, frames), image(&mut gpu, Device::Gpu, frames));
+            let (a, b) = (image(&mut cpu, Device::Cpu, i + 1), image(&mut gpu, Device::Gpu, i + 1));
             assert!(gpu.stats.gpu_share > 0.99, "the GPU drew {:.0}% of the rows", gpu.stats.gpu_share * 100.0);
             let off = |i: usize| (0..3).any(|c| (a[i * 4 + c] as i32 - b[i * 4 + c] as i32).abs() > 25);
             let differ = (0..320 * 180).filter(|&i| off(i)).count();
-            println!("{frames} frames: {differ} of {} pixels differ visibly", 320 * 180);
+            println!("scene {}, {frames} frames: {differ} of {} pixels differ visibly", i / 2, 320 * 180);
             assert!(differ * 400 <= 320 * 180, "{differ} of {} pixels differ visibly between CPU and GPU", 320 * 180);
         }
     }
