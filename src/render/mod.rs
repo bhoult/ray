@@ -3279,6 +3279,55 @@ mod tests {
         }
     }
 
+    /// The sun shows once in a rough floor, as its worked out highlight: a
+    /// scattered ray that happened on the sun's disk counted it again, a
+    /// speck many times as bright as its neighbours. A polished floor
+    /// mirrors the disk. The same on both devices.
+    #[test]
+    fn a_rough_floor_shows_the_sun_once() {
+        let mut gpu = Renderer::new();
+        match Gpu::headless() {
+            Ok(g) => gpu.gpu = Some(g),
+            Err(e) => eprintln!("no GPU ({e}): only the CPU is looked at"),
+        }
+        let mut cpu = Renderer::new();
+        for (id, rough) in [(1, 0.4), (2, 0.0)] {
+            let sc = scene(serde_json::json!({
+                "environment": { "preset": "golden", "sun_azimuth": 0, "sun_elevation": 30, "clouds": 0, "fog_density": 0 },
+                "objects": [{ "type": "plane", "material": { "color": [0.02, 0.02, 0.02], "roughness": rough } }]
+            }));
+            // (down at where the sun is mirrored: north, 30 degrees below)
+            let cam = Camera::new(Vec3::new(0.0, 2.0, 0.0), 0.0, -0.52, 40.0);
+            for (r, device) in [(&mut cpu, Device::Cpu), (&mut gpu, Device::Gpu)] {
+                if device == Device::Gpu && r.gpu.is_none() {
+                    continue;
+                }
+                let s = Settings { device, ..Settings::default() };
+                for _ in 0..8 {
+                    r.render(&sc, &cam, &s, 128, 80, id, &View::default(), &Waves::default());
+                }
+                let f = r.frame.as_ref().unwrap();
+                let at = |x: usize, y: usize| f.acc[0][y * f.pw + x] * f.inv;
+                let (mut speck, mut top) = (0.0f32, 0.0f32);
+                for y in 1..f.h - 1 {
+                    for x in 1..f.w - 1 {
+                        let around = [(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)].map(|(i, j)| at(x + i - 1, y + j - 1));
+                        speck = speck.max(at(x, y) - around.into_iter().fold(0.0, f32::max));
+                        top = top.max(at(x, y));
+                    }
+                }
+                if rough > 0.0 {
+                    // (the glow round the sun, seen by some of its rays: a tenth; the
+                    // disk on one of the eight samples: nine tenths)
+                    assert!(speck < 0.3, "{device:?}: a speck {speck} brighter than all around it");
+                    assert!(top > 0.3, "{device:?}: no highlight ({top})");
+                } else {
+                    assert!(top > 6.0, "{device:?}: the disk is not mirrored ({top})");
+                }
+            }
+        }
+    }
+
     /// Stars behind the day sky's clouds do not twinkle: an overcast night's
     /// picture does not change with the twinkle's clock where nothing shows
     /// through, and a clear one's does.
