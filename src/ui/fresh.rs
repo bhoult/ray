@@ -2,7 +2,7 @@
 //! what the scene panel says while nothing is selected.
 
 use super::browser::FileDialog;
-use super::{App, style};
+use super::{App, recover, style};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -21,6 +21,35 @@ pub fn scene() -> serde_json::Value {
 /// A name for it that no file in `dir` has.
 pub fn path(dir: &Path) -> PathBuf {
     dir.join(super::materials::free_name("untitled", |n| dir.join(format!("{n}.json")).exists()) + ".json")
+}
+
+/// The folder that goes with `scene`: its own, or ray's saves, or where
+/// there are none, here.
+pub fn folder(scene: &Path) -> PathBuf {
+    let saves = || Path::new(if Path::new("saves").is_dir() { "saves" } else { "." });
+    scene.parent().filter(|d| d.is_dir()).unwrap_or_else(saves).to_path_buf()
+}
+
+/// Whether `scene` has a name that `path` gives.
+pub fn shows(scene: &Path) -> bool {
+    let stem = scene.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    stem.strip_prefix("untitled").is_some_and(|n| n.is_empty() || n.strip_prefix(' ').is_some_and(|n| n.parse::<u32>().is_ok()))
+}
+
+/// A new scene that was left unsaved, and had no file.
+pub struct Left {
+    pub copy: recover::Kept,
+    objects: usize,
+}
+
+/// What recovering one does (the palette's entries, the menu's).
+pub const LEFT: &str = "This scene was begun, and left without ever being saved. It comes back as it was then, still without a file: Save gives it a name.";
+
+impl Left {
+    /// Which it is, in a few words.
+    pub fn says(&self) -> String {
+        format!("{} object{}, {}", self.objects, if self.objects == 1 { "" } else { "s" }, recover::ago(self.copy.1))
+    }
 }
 
 /// Where ray's own scenes are, for `ray` typed in some other folder: the
@@ -54,8 +83,7 @@ impl App {
             self.say("unsaved edits: New scene again to leave them");
             return;
         }
-        let dir = self.path.parent().filter(|d| d.is_dir()).unwrap_or(Path::new("saves"));
-        match self.open_doc(path(dir), scene(), None) {
+        match self.open_doc(path(&folder(&self.path)), recover::Held::new(&recover::dir()), scene(), None) {
             Ok(()) => self.file_dialog = None,
             Err(e) => self.say(format!("new scene failed: {e}")),
         }
@@ -63,11 +91,63 @@ impl App {
 
     /// Save, by hand: a scene that has no file yet is asked for its name.
     pub(super) fn save_by_hand(&mut self) {
-        if self.desk.untitled {
+        if self.untitled() {
             self.file_dialog = Some(FileDialog::new(true, &self.path));
         } else {
             // (how it went is said on screen)
             let _ = self.save();
+        }
+    }
+
+    /// Whether the scene in hand has no file yet. (Its name is one it shows:
+    /// a file that has it is another scene's.)
+    pub(super) fn untitled(&self) -> bool {
+        self.desk.held.unnamed()
+    }
+
+    /// Looks again for new scenes that were left unsaved: this run's, and
+    /// other runs' as they end.
+    pub(super) fn find_left(&mut self) {
+        let objects = |at: &Path| crate::scene::read_doc(at).ok().and_then(|(v, _)| Some(v.get("objects")?.as_array()?.len())).unwrap_or(0);
+        self.desk.left = recover::new_scenes(&recover::dir()).into_iter().map(|copy| Left { objects: objects(&copy.0), copy }).collect();
+        self.desk.looked = Some(Instant::now());
+    }
+
+    /// File > New scenes left unsaved: every one of them, to go on with or
+    /// to be rid of.
+    pub(super) fn left_menu(&mut self, ui: &mut egui::Ui) {
+        // (the menu is drawn anew each frame it is open)
+        if self.desk.looked.is_none_or(|t| t.elapsed().as_secs_f32() > 1.0) {
+            self.find_left();
+        }
+        if self.desk.left.is_empty() {
+            return;
+        }
+        let (mut back, mut away) = (None, None);
+        ui.menu_button(format!("New scenes left unsaved ({})", self.desk.left.len()), |ui| {
+            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                for l in &self.desk.left {
+                    ui.horizontal(|ui| {
+                        if ui.button(l.says()).on_hover_text(LEFT).clicked() {
+                            back = Some(l.copy.clone());
+                        }
+                        if ui.button("Discard").on_hover_text("This scene is not wanted: remove it. There is no other copy.").clicked() {
+                            away = Some(l.copy.0.clone());
+                        }
+                    });
+                }
+            });
+        });
+        if let Some(copy) = back {
+            // (over unsaved edits it asks, and the menu waits for the second click)
+            if self.recover(copy).is_ok() {
+                ui.close();
+            }
+        }
+        if let Some(copy) = away {
+            self.desk.held.discard(&copy);
+            self.recovery = self.recovery.take().filter(|k| k.0 != copy).or_else(|| self.kept_of_it());
+            self.find_left();
         }
     }
 
@@ -150,6 +230,10 @@ mod tests {
         assert_eq!(path(&dir), dir.join("untitled.json"));
         std::fs::write(dir.join("untitled.json"), "{}").unwrap();
         assert_eq!(path(&dir), dir.join("untitled 2.json"));
+        assert!(shows(&dir.join("untitled.json")) && shows(&path(&dir)) && !shows(&dir.join("untitled house.json")));
+        // the folder is one there is, for a bare name or one long gone
+        assert_eq!(folder(&path(&dir)), dir);
+        assert!(folder(Path::new("untitled.json")).is_dir() && folder(&dir.join("gone/a.json")).is_dir());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

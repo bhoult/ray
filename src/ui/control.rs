@@ -283,7 +283,7 @@ impl App {
             }})),
             "save" => {
                 match a.get("path").and_then(Value::as_str) {
-                    Some(p) => self.save_as(p.into())?,
+                    Some(p) => self.save_as(p.into(), a.get("replace").and_then(Value::as_bool).unwrap_or(false))?,
                     None => self.save()?,
                 }
                 Ok(json!({"saved": self.path.display().to_string(), "dirty": self.doc.dirty}))

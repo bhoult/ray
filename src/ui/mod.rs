@@ -92,7 +92,7 @@ pub fn run(path: PathBuf, browse: bool) -> Result<(), String> {
     // (the render device, made while the window is)
     render_thread::warm();
     display::ask(None);
-    // (unsaved edits kept long ago and never asked for: gone)
+    // (parts of kept edits that a write cut short left long ago: gone)
     std::thread::spawn(|| recover::prune(&recover::dir(), recover::KEEP));
     // (`ray` alone, typed in a folder that is not its own: from there on it
     // is as if started in its own, with the scenes and the material library.
@@ -228,13 +228,13 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
     let config = config.clone();
     // (no scene named and none of ray's own to be found: a new one)
     let none = browse && !path.exists();
-    let new = fresh::path(std::path::Path::new(""));
+    let new = fresh::path(&fresh::folder(std::path::Path::new("")));
     let path = if none { new.as_path() } else { path };
     let (mut v, moment) = if none { (fresh::scene(), None) } else { crate::scene::read_doc(path).map_err(|e| format!("ray: {}: {e}", path.display()))? };
     crate::scene::json::migrate(&mut v);
     // (a screenshot: the file it came from is the one edited)
     let shot = moment.as_ref().map(|m| (path.to_path_buf(), m.clone()));
-    let path = moment.as_ref().map_or_else(|| path.to_path_buf(), |m| still_source(path, m));
+    let (path, its_file) = moment.as_ref().map_or_else(|| (path.to_path_buf(), !none), |m| still_home(path, m, &v));
     // the scene is compiled while the window is made, on a thread of its
     // own: most compile in a few milliseconds, but a scene of fractal
     // flames takes half a second (and the bonsai's surfaces 60 ms), which
@@ -315,6 +315,9 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
             window_up.store(true, std::sync::atomic::Ordering::Relaxed);
             let (v, scene, cache, settings, full) = compiled.join().unwrap_or_else(|_| Err("ray: the scene could not be compiled".into()))?;
             let mut app = App::new(cc.egui_ctx.clone(), path, v, scene, cache, settings, config);
+            let kept = recover::dir();
+            app.desk.held = if its_file { recover::Held::of(&kept, &app.path) } else { recover::Held::new(&kept) };
+            app.offer_kept();
             app.full_flames = full;
             if let Some((png, m)) = &shot {
                 app.take_moment(png, m);
@@ -323,7 +326,6 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
                 app.say(format!("preferences: {e}"));
             }
             app.config_error = config_error;
-            app.desk.untitled = none;
             app.remember();
             if browse && !none {
                 app.file_dialog = Some(FileDialog::new(false, &app.path));
@@ -493,6 +495,36 @@ fn still_source(png: &std::path::Path, moment: &serde_json::Value) -> PathBuf {
         .map(PathBuf::from)
         .filter(|p| p.extension().is_some_and(|x| x == "json"))
         .unwrap_or_else(|| png.with_extension("json"))
+}
+
+/// The scene that a screenshot `png` is of, which holds the scene `v`: the
+/// file it is edited as, and whether that is its file. A scene that had none
+/// when the picture was taken still has none, though a file may have come to
+/// have the name it showed. (Older pictures do not say so: such a name, and
+/// another scene in the file.)
+fn still_home(png: &std::path::Path, moment: &serde_json::Value, v: &serde_json::Value) -> (PathBuf, bool) {
+    let source = still_source(png, moment);
+    let had_none = moment.get("unnamed").and_then(serde_json::Value::as_bool).unwrap_or_else(|| fresh::shows(&source) && !is_file_of(&source, v));
+    if !source.exists() {
+        (source, false)
+    } else if had_none {
+        (fresh::path(&fresh::folder(&source)), false)
+    } else {
+        (source, true)
+    }
+}
+
+/// Whether the file `path` holds the scene `v` (the view aside).
+fn is_file_of(path: &std::path::Path, v: &serde_json::Value) -> bool {
+    crate::scene::read_doc(path).is_ok_and(|(mut on_disk, _)| {
+        crate::scene::json::migrate(&mut on_disk);
+        crate::scene::same_scene(&on_disk, v)
+    })
+}
+
+/// Whether two paths are of one file that is there.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
 /// A screenshot in the Open window: its objects and what it shows (None:
@@ -1160,13 +1192,20 @@ struct Desk {
     before: Option<crate::settings::Settings>,
     /// a look saved into the file: its settings, and the scene's own under it
     under: Option<looks::Under>,
-    /// whether this run has a copy of the unsaved edits (recover.rs), and
-    /// what was kept with it
-    kept: bool,
+    /// the scene in hand as its unsaved edits are kept (recover.rs): how
+    /// many times this run has written them, and what with the last
+    held: recover::Held,
+    writes: u64,
     kept_look: Option<looks::Aside>,
-    /// a new scene that has no file yet; and New scene asked for over
-    /// unsaved edits (it takes a second time)
-    untitled: bool,
+    /// new scenes left without ever being saved, and when they were looked for
+    left: Vec<fresh::Left>,
+    looked: Option<Instant>,
+    /// the scene's file was not there when last looked for; and the
+    /// document's version, if it had no edits when the file came to be
+    /// another that could not be loaded
+    gone: bool,
+    to_load: Option<u64>,
+    /// New scene asked for over unsaved edits (it takes a second time)
     new_armed: Option<Instant>,
     /// how far each step of RAY_TEST_INPUT is (tests)
     script: Vec<u8>,
@@ -1414,7 +1453,6 @@ impl App {
             pace: pace::Pace::from_env(),
             ctx: ctx.clone(),
         };
-        app.offer_kept();
         app.desk.under = looks::recall(&looks::file(), &app.path);
         // RAY_TEST_SELECT=n selects object n, n/a/b its part a's part b,
         // =env the environment (tests)
@@ -1684,8 +1722,8 @@ impl App {
                 // (the file as it is, loaded: this run's edits are given
                 // up, by Revert asked for twice or a file changed on disk
                 // with none here)
-                recover::forget(&recover::dir(), &self.path);
-                self.kept_version = 0;
+                self.desk.held.given_up();
+                (self.kept_version, self.desk.writes) = (0, 0);
                 crate::scene::json::migrate(&mut v);
                 self.original = v.clone();
                 self.original_on_disk = true;
@@ -1713,8 +1751,31 @@ impl App {
                     self.say(format!("loaded {}", self.path.display()));
                 }
             }
-            Err(e) => self.error = Some(format!("{}: {e}", self.path.display())),
+            Err(e) => {
+                self.error = Some(format!("{}: {e}", self.path.display()));
+                // (half written, or broken by hand: what is here is not what
+                // it holds, and stays until it can be read)
+                self.unlike_file();
+            }
         }
+    }
+
+    /// Whether nothing would be lost if the file were loaded: no edits here
+    /// (since it last could not be), nor any just undone, whose way back
+    /// would go with the scene.
+    fn untouched(&self) -> bool {
+        (!self.doc.dirty || self.desk.to_load == Some(self.doc.version)) && !self.doc.can_redo()
+    }
+
+    /// The scene's file is another now, and is not loaded: the scene counts
+    /// as unsaved. Were there no edits here, the file is still to be loaded
+    /// when it changes again.
+    fn unlike_file(&mut self) {
+        self.desk.to_load = self.untouched().then_some(self.doc.version);
+        self.changed_on_disk = true;
+        self.doc.set_unsaved(true);
+        // (nor is it kept yet, though nothing of it is new)
+        self.kept_version = 0;
     }
 
     /// The camera (exactly where it is: close up a millimetre matters) and
@@ -1746,16 +1807,28 @@ impl App {
 
     /// Saves the scene (saying how it went; the error for the MCP too).
     fn save(&mut self) -> Result<(), String> {
-        self.save_as(self.path.clone())
+        self.save_as(self.path.clone(), false)
     }
 
-    /// Saves to `path` and goes on editing that file.
-    fn save_as(&mut self, path: PathBuf) -> Result<(), String> {
+    /// Saves to `path` and goes on editing that file. A scene that has no
+    /// file yet goes over none that is there, unless that was agreed to
+    /// (`over`), whoever asks and however late the file came.
+    fn save_as(&mut self, path: PathBuf, over: bool) -> Result<(), String> {
         if path.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")) {
             let e = "save failed: a scene saves as .json (a screenshot stays the picture it is)".to_string();
             self.say(e.clone());
             return Err(e);
         }
+        // (the name is taken by an empty file: none can come between)
+        let taken = self.untitled() && !over && {
+            let r = std::fs::File::create_new(&path);
+            if r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists) {
+                let e = format!("save failed: {} exists, and is another scene's file: save under another name", path.display());
+                self.say(e.clone());
+                return Err(e);
+            }
+            r.is_ok()
+        };
         let under = self.under_look();
         self.store_view();
         // (no edit of the scene: a step back would have taken the camera and
@@ -1769,17 +1842,20 @@ impl App {
                 self.mtime = mtime(&self.path);
                 self.changed_on_disk = false;
                 self.original_on_disk = false;
-                self.desk.untitled = false;
+                // (saved as it is: nothing is kept of its edits, an earlier
+                // run's neither. What was left of another scene, whose file
+                // this now is, is offered)
+                self.desk.held.saved(&self.path);
+                (self.kept_version, self.desk.writes) = (self.doc.version, 0);
+                self.recovery = self.kept_of_it();
                 self.say(format!("saved {}", self.path.display()));
                 self.remember();
-                // (saved as it is: nothing is kept of its edits, an earlier
-                // run's neither)
-                recover::clear(&recover::dir(), &self.path);
-                self.recovery = None;
-                self.kept_version = self.doc.version;
                 Ok(())
             }
             Err(e) => {
+                if taken {
+                    let _ = std::fs::remove_file(&path);
+                }
                 let e = format!("save failed: {e}");
                 self.say(e.clone());
                 Err(e)
@@ -1795,9 +1871,17 @@ impl App {
     /// Keeps everything as it is now in the quick save slot: the scene with
     /// its unsaved edits, the camera and every render setting.
     fn quick_save(&mut self) -> Result<(), String> {
+        let path = self.quick_save_path();
+        let said = |path: &std::path::Path| format!("quick saved to {}: the scene, the view and every setting (F9 brings them back)", path.display());
+        // (the file being edited: a save like any other, after which nothing
+        // is unsaved)
+        if !self.untitled() && same_file(&self.path, &path) {
+            self.save()?;
+            self.say(said(&path));
+            return Ok(());
+        }
         let mut v = self.doc.v.clone();
         self.view_into(&mut v);
-        let path = self.quick_save_path();
         let r = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -1807,11 +1891,7 @@ impl App {
         match r {
             Ok(()) => {
                 looks::remember(&looks::file(), &path, self.under_look());
-                // (the file being edited: no reload of what was just written)
-                if self.path == path {
-                    self.mtime = mtime(&self.path);
-                }
-                self.say(format!("quick saved to {}: the scene, the view and every setting (F9 brings them back)", path.display()));
+                self.say(said(&path));
                 Ok(())
             }
             Err(e) => {
@@ -1860,26 +1940,34 @@ impl App {
     /// the physics reset. A file that does not load leaves the current scene as it is.
     /// A screenshot opens as the moment it was taken (take_moment).
     pub(super) fn open(&mut self, path: PathBuf) -> Result<(), String> {
-        let (v, moment) = crate::scene::read_doc(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.open_doc(path, v, moment)
+        let (mut v, moment) = crate::scene::read_doc(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::scene::json::migrate(&mut v);
+        let (scene, its_file) = moment.as_ref().map_or_else(|| (path.clone(), true), |m| still_home(&path, m, &v));
+        let kept = recover::dir();
+        let held = if its_file { recover::Held::of(&kept, &scene) } else { recover::Held::new(&kept) };
+        self.open_doc(scene, held, v, moment.as_ref().map(|m| (&*path, m)))
     }
 
-    /// The scene `v` in place of the one in hand, as the file `path` (which
-    /// a new scene does not have yet), with a screenshot's `moment`.
-    fn open_doc(&mut self, path: PathBuf, mut v: serde_json::Value, moment: Option<serde_json::Value>) -> Result<(), String> {
+    /// The scene `v` in place of the one in hand, as `path`: its file, or
+    /// where it is `held` as a scene that has none, the name it shows. With
+    /// a screenshot's `moment`, and that picture.
+    fn open_doc(&mut self, path: PathBuf, held: recover::Held, mut v: serde_json::Value, moment: Option<(&std::path::Path, &serde_json::Value)>) -> Result<(), String> {
         crate::scene::json::migrate(&mut v);
         // (its flames show as quick drafts first, a picture at once, and
         // are drawn in full on a thread as after a drag: the flames scene's
         // five took half a second here, the window standing still. Not for
         // a frame to be rendered whole, nor with the drafts turned off)
-        let scene = self.compiler()(&v, &mut self.cache).map_err(|e| format!("{}: {e}", path.display()))?;
+        let scene = self.compiler()(&v, &mut self.cache).map_err(|e| format!("{}: {e}", moment.map_or(&*path, |m| m.0).display()))?;
         let mut s = crate::initial_settings(&scene, None)?;
         // (the scene in hand is left with edits not saved: they are kept
         // as they are now, whoever asked for this and however often. The
         // control socket's open and quick load ask no one)
         if self.doc.dirty {
             self.keep_edits(true);
+        } else {
+            self.desk.held.forget();
         }
+        (self.desk.held, self.desk.writes, self.desk.gone) = (held, 0, false);
         let set = |k: &str| scene.render.as_ref().is_some_and(|r| r.get(k).is_some());
         if !set("device") {
             s.device = self.settings.device;
@@ -1888,9 +1976,8 @@ impl App {
             s.scale = self.settings.scale;
         }
         self.settings = s;
-        self.path = moment.as_ref().map_or_else(|| path.clone(), |m| still_source(&path, m));
+        self.path = path;
         self.desk.before = None;
-        self.desk.untitled = !path.exists();
         // (by the scene's own path: a screenshot opened is of the scene it was
         // taken of)
         self.desk.under = looks::recall(&looks::file(), &self.path);
@@ -1930,9 +2017,9 @@ impl App {
         self.pointer_edits = false;
         self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
-        self.say(if self.desk.untitled { "a new scene: Save gives it a name".to_string() } else { format!("opened {}", self.path.display()) });
-        if let Some(m) = &moment {
-            self.take_moment(&path, m);
+        self.say(if self.untitled() { "a new scene: Save gives it a name".to_string() } else { format!("opened {}", self.path.display()) });
+        if let Some((png, m)) = moment {
+            self.take_moment(png, m);
         }
         self.remember();
         self.kept_version = self.doc.version;
@@ -1940,20 +2027,28 @@ impl App {
         Ok(())
     }
 
-    /// What an earlier run kept of unsaved edits to the scene in hand, set
-    /// aside and offered (File > Recover unsaved edits), with a word about
-    /// it. Not for the quick save slot (F9 is its way back) nor a file in
-    /// the folder of kept edits itself.
+    /// What earlier runs kept of unsaved edits to the scene in hand (of a
+    /// new scene: the last one left without a file), offered (File > Recover
+    /// unsaved edits), with a word about it.
     fn offer_kept(&mut self) {
-        let dir = recover::dir();
-        self.recovery = None;
-        if !self.config.keep_edits || self.path.starts_with(&dir) {
-            return;
+        self.find_left();
+        self.recovery = self.kept_of_it();
+        let Some((_, when)) = &self.recovery else { return };
+        let when = recover::ago(*when);
+        self.say(match (self.untitled(), self.desk.left.len()) {
+            (false, _) => format!("unsaved edits to this scene were kept {when}: File > Recover unsaved edits brings them back (or discards them)"),
+            (true, 0..=1) => format!("a new scene was left unsaved {when}: File > Recover unsaved edits brings it back (or discards it)"),
+            (true, n) => format!("{n} new scenes were left unsaved, the last {when}: File > New scenes left unsaved has them all"),
+        });
+    }
+
+    /// The last copy left of the scene in hand. None of a file in the folder
+    /// of kept edits itself.
+    fn kept_of_it(&self) -> Option<recover::Kept> {
+        if !self.config.keep_edits || self.path.starts_with(recover::dir()) {
+            return None;
         }
-        self.recovery = recover::take(&dir, &self.path);
-        if let Some((_, when)) = &self.recovery {
-            self.say(format!("unsaved edits to this scene were kept {}: File > Recover unsaved edits brings them back (or discards them)", recover::ago(*when)));
-        }
+        self.desk.held.left().into_iter().next()
     }
 
     /// Keeps the scene's unsaved edits (ui/recover.rs): once they have gone
@@ -1965,9 +2060,9 @@ impl App {
             self.kept_version = 0;
         }
         // (undone back to what the file has: there is nothing to recover)
-        if !self.doc.dirty && std::mem::take(&mut self.desk.kept) {
-            recover::forget(&recover::dir(), &self.path);
-            self.kept_version = 0;
+        if !self.doc.dirty && self.desk.writes > 0 {
+            self.desk.held.forget();
+            (self.kept_version, self.desk.writes) = (0, 0);
         }
         if !self.config.keep_edits || !self.doc.dirty {
             return;
@@ -1979,7 +2074,9 @@ impl App {
         }
         // (a look put on since is as much to keep as an edit)
         let look = self.aside();
-        if self.doc.version == self.kept_version && look == self.desk.kept_look {
+        // (at the last moment, not on the word of a write that may be under
+        // way still, or whose file is gone)
+        if self.doc.version == self.kept_version && look == self.desk.kept_look && (!now || self.desk.held.has(self.desk.writes)) {
             return;
         }
         if !now && test.is_some() {
@@ -1993,13 +2090,14 @@ impl App {
         self.last_keep = Instant::now();
         let mut v = self.doc.v.clone();
         self.view_into(&mut v);
-        (self.desk.kept, self.desk.kept_look) = (true, look);
+        self.desk.kept_look = look;
+        self.desk.writes += 1;
         let look = look.and_then(|a| serde_json::to_string(&a).ok());
-        let (dir, scene, failed) = (recover::dir(), self.path.clone(), self.keep_failed.clone());
+        let (mine, nth, failed) = (self.desk.held.mine(), self.desk.writes, self.keep_failed.clone());
         let write = move || {
-            let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| recover::write(&dir, &scene, &(t + "\n"), look.as_deref()).map_err(|e| e.to_string()));
+            let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| mine.write(nth, &(t + "\n"), look.as_deref()).map_err(|e| e.to_string()));
             if let Err(e) = r {
-                eprintln!("ray: unsaved edits could not be kept in {}: {e}", dir.display());
+                eprintln!("ray: unsaved edits could not be kept in {}: {e}", recover::dir().display());
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         };
@@ -2010,15 +2108,20 @@ impl App {
         }
     }
 
-    /// File > Discard the kept edits: what an earlier run left of this
-    /// scene's unsaved edits is removed. The scene stays as it is: if the
-    /// edits were recovered they are the document's now, with no copy, so
-    /// the next write (or the window closing) makes one.
+    /// File > Discard the kept edits: the copy offered of this scene's
+    /// unsaved edits is removed, and any before it is offered. The scene
+    /// stays as it is: if the edits were recovered they are the document's
+    /// now, with no copy, so the next write (or the window closing) makes one.
     fn discard_kept(&mut self) {
-        recover::discard(&recover::dir(), &self.path);
-        self.recovery = None;
+        let Some((copy, _)) = self.recovery.take() else { return };
+        self.desk.held.discard(&copy);
         self.kept_version = 0;
-        self.say("the kept edits are discarded");
+        self.find_left();
+        self.recovery = self.kept_of_it();
+        self.say(match &self.recovery {
+            Some((_, when)) => format!("the kept edits are discarded; others, kept {}, are still there", recover::ago(*when)),
+            None => "the kept edits are discarded".into(),
+        });
     }
 
     /// File > Recover unsaved edits: the scene as an earlier run left it,
@@ -2027,10 +2130,16 @@ impl App {
     /// scene's file that is edited, with unsaved edits; the view and the
     /// settings are as they were.
     pub(super) fn recover_edits(&mut self) -> Result<(), String> {
-        let Some((kept, when)) = self.recovery.clone() else {
+        let Some(kept) = self.recovery.clone() else {
             self.say("no unsaved edits were kept for this scene");
             return Err("no unsaved edits were kept for this scene".into());
         };
+        self.recover(kept)
+    }
+
+    /// `recover_edits`, of the copy given: one of this scene's, or of a new
+    /// scene that was left without a file, which it then is again.
+    pub(super) fn recover(&mut self, (kept, when): recover::Kept) -> Result<(), String> {
         let armed = self.recover_armed.is_some_and(|t| t.elapsed().as_secs_f32() < 4.0);
         if self.doc.dirty && !armed {
             self.recover_armed = Some(Instant::now());
@@ -2038,33 +2147,22 @@ impl App {
             return Err("unsaved edits: recover again to replace them".into());
         }
         self.recover_armed = None;
-        let scene = self.path.clone();
-        let recent = self.config.recent.clone();
-        self.open(kept.clone()).map_err(|e| {
-            self.say(format!("recover failed: {e}"));
-            e
-        })?;
         // (the scene's own file is the one edited, not the copy; the copy
         // stays until the scene is saved)
-        self.config.recent = recent;
-        self.path = scene;
-        self.desk.untitled = !self.path.exists();
-        // (opened as the copy, which has no look of its own on record: the
-        // next save would have forgotten what is under the scene's)
-        self.take_aside(looks::Aside::read(&kept));
-        self.mtime = mtime(&self.path);
-        self.changed_on_disk = false;
-        let on_disk = crate::scene::read_doc(&self.path).ok().map(|(mut v, _)| {
-            crate::scene::json::migrate(&mut v);
-            v
+        let had_file = !self.untitled();
+        let r = self.desk.held.take_up(&kept).and_then(|(held, kept)| {
+            let (v, _) = crate::scene::read_doc(&kept)?;
+            let scene = if had_file && held.unnamed() { fresh::path(&fresh::folder(&self.path)) } else { self.path.clone() };
+            self.open_doc(scene, held, v, None).map(|_| kept)
         });
-        let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
+        let kept = r.inspect_err(|e| self.say(format!("recover failed: {e}")))?;
+        self.take_aside(looks::Aside::read(&kept));
+        let unsaved = self.untitled() || !is_file_of(&self.path, &self.doc.v);
         self.original_on_disk = !unsaved;
         self.doc.set_unsaved(unsaved);
         self.recovery = Some((kept, when));
-        // (this run has no copy of its own of what it recovered: the next
-        // write, or the window closing, makes one)
-        self.kept_version = 0;
+        // (what it recovered is kept: there is nothing to write until it is edited)
+        (self.kept_version, self.desk.kept_look) = (self.doc.version, self.aside());
         self.say(format!("recovered the edits kept {} ({}): save to keep them", recover::ago(when), if unsaved { "not saved yet" } else { "the same as the file" }));
         Ok(())
     }
@@ -2073,11 +2171,7 @@ impl App {
     /// quick save slot: F9 is the way to it).
     fn remember(&mut self) {
         // (nothing to open yet)
-        if self.desk.untitled {
-            return;
-        }
-        let slot = std::fs::canonicalize(self.quick_save_path()).ok();
-        if slot.is_none() || std::fs::canonicalize(&self.path).ok() != slot {
+        if !self.untitled() && !same_file(&self.path, &self.quick_save_path()) {
             self.config.remember(&self.path);
         }
     }
@@ -2104,11 +2198,7 @@ impl App {
     /// from the ground), or out of game mode.
     fn take_moment(&mut self, png: &std::path::Path, moment: &serde_json::Value) {
         self.desk.palette = None;
-        let on_disk = crate::scene::read_doc(&self.path).ok().map(|(mut v, _)| {
-            crate::scene::json::migrate(&mut v);
-            v
-        });
-        let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
+        let unsaved = self.untitled() || !is_file_of(&self.path, &self.doc.v);
         self.original_on_disk = !unsaved;
         self.doc.set_unsaved(unsaved);
         (self.game, self.gun) = (None, None);
@@ -2123,7 +2213,7 @@ impl App {
             self.game_eye = self.cam.exact();
             self.game = Some(g);
         }
-        self.say(format!("opened {}: a screenshot of {} (saving writes there)", png.display(), self.path.display()));
+        self.say(if self.untitled() { format!("opened {}: a screenshot of a scene that has no file (Save gives it a name)", png.display()) } else { format!("opened {}: a screenshot of {} (saving writes there)", png.display(), self.path.display()) });
     }
 
     /// P / F12: the 3D view as a PNG, or (Preferences) the whole window as
@@ -2207,6 +2297,7 @@ impl App {
         let version = env!("CARGO_PKG_VERSION");
         let moment = serde_json::json!({
             "source": std::path::absolute(&self.path).unwrap_or_else(|_| self.path.clone()),
+            "unnamed": self.untitled(),
             "taken": stamp,
             "size": size,
             "objects": self.doc.objects().len(),
@@ -4131,7 +4222,10 @@ impl App {
                 self.say(format!("handles: {}", self.tool.label().to_lowercase()));
             }
             Act::Help => self.help = !self.help,
-            Act::Palette => self.desk.palette = if self.desk.palette.is_some() { None } else { Some(palette::Palette::default()) },
+            Act::Palette => {
+                self.desk.palette = if self.desk.palette.is_some() { None } else { Some(palette::Palette::default()) };
+                self.find_left();
+            }
             Act::Library => self.show_library = !self.show_library,
             Act::Modifiers => self.show_modifiers = !self.show_modifiers,
             Act::Headlight => {
@@ -4211,7 +4305,7 @@ impl App {
             Act::Isolate => node || self.isolate.is_some(),
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
-            Act::Revert => !self.desk.untitled,
+            Act::Revert => !self.untitled(),
             Act::RecordAround => self.recorder.is_none() && self.game.is_none(),
             _ => true,
         }
@@ -4259,7 +4353,7 @@ impl App {
         self.doc.step("reset scene");
         self.doc.v = self.original.clone();
         self.doc.touch();
-        self.doc.set_unsaved(!self.original_on_disk);
+        self.doc.set_unsaved(!self.original_on_disk || self.changed_on_disk);
         self.emitters.clear();
         self.world.bodies.clear();
         self.world.ripples.clear();
@@ -4294,12 +4388,37 @@ impl App {
     fn undo(&mut self) {
         if let Some(back) = self.doc.undo(&self.settings) {
             self.gone_back("undone", back);
+            self.look_at_file(false);
         }
     }
 
     fn redo(&mut self) {
         if let Some(back) = self.doc.redo(&self.settings) {
             self.gone_back("redone", back);
+            self.look_at_file(false);
+        }
+    }
+
+    /// Looks whether the scene's file was changed by another program since it
+    /// was read or written here. If so it is loaded, where nothing is lost
+    /// by it; else the scene is not what the file holds any more.
+    fn look_at_file(&mut self, load: bool) {
+        // (a scene that has no file: one that has its name is another's)
+        if self.untitled() {
+            return;
+        }
+        let m = mtime(&self.path);
+        // (a file taken away: once it is missed twice, as an editor may
+        // write it anew under another name first)
+        let gone = m.is_none() && self.mtime.is_some();
+        let missed = std::mem::replace(&mut self.desk.gone, gone);
+        if m == self.mtime || (gone && !missed) {
+            return;
+        }
+        if load && !gone && self.untouched() && self.config.auto_reload {
+            self.reload(false);
+        } else if !self.changed_on_disk {
+            self.unlike_file();
         }
     }
 
@@ -4538,6 +4657,7 @@ impl App {
                         ui.close();
                     }
                 }
+                self.left_menu(ui);
                 self.item(ui, Act::Preferences);
                 ui.checkbox(&mut self.config.auto_reload, "Reload when the file changes")
                     .on_hover_text("Pick up edits made to the JSON in a text editor (only while there are no unsaved edits here).");
@@ -4660,7 +4780,7 @@ impl App {
             }
             ui.separator();
             let name = self.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-            let (name, tip) = match (self.desk.untitled, self.doc.dirty) {
+            let (name, tip) = match (self.untitled(), self.doc.dirty) {
                 (true, _) => ("new scene".to_string(), "It has no file yet: Ctrl+S asks for its name."),
                 (_, true) => (name, "Unsaved edits (Ctrl+S saves)."),
                 _ => (name, "Saved."),
@@ -4672,7 +4792,7 @@ impl App {
             }
             if self.changed_on_disk {
                 ui.colored_label(style::WARN, "changed on disk")
-                    .on_hover_text("The file changed outside ray while you have unsaved edits. File > Revert loads it (losing your edits); Save overwrites it.");
+                    .on_hover_text("The file changed outside ray since it was opened or saved here. File > Revert loads it (losing the scene as it is here); Save writes over it.");
             }
             if let Some(e) = &self.error {
                 ui.colored_label(style::ERROR, format!("⛔ {e}"));
@@ -5186,7 +5306,7 @@ impl eframe::App for App {
         if self.doc.dirty {
             self.keep_edits(true);
         } else {
-            recover::forget(&recover::dir(), &self.path);
+            self.desk.held.forget();
         }
         // (a video being finished, its sound put to it, is waited for: gone
         // with the window, it was left silent, with its parts beside it)
@@ -5231,14 +5351,7 @@ impl eframe::App for App {
 
         if self.last_check.elapsed().as_secs_f32() > 0.5 {
             self.last_check = Instant::now();
-            let m = mtime(&self.path);
-            if m.is_some() && m != self.mtime {
-                if self.doc.dirty {
-                    self.changed_on_disk = true;
-                } else if self.config.auto_reload {
-                    self.reload(false);
-                }
-            }
+            self.look_at_file(true);
         }
 
         if let Some(out) = self.render.take() {

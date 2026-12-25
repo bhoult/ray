@@ -557,7 +557,7 @@ before=$(md5sum < "$tmp/kept-scene.json")
 run keep1 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_PASTE='{"type": "sphere", "name": "kept ball", "position": [0, 3, 0]}'
 n=$(grep -o "pasted .*; [0-9]* objects" "$tmp/keep1.log" | grep -o "[0-9]* objects" | grep -o "[0-9]*" | head -1)
 run keep2 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
-if [ -n "$n" ] && ls "$tmp/keep/ray/recover/"kept-scene-*.kept.json > /dev/null 2>&1 && grep -q "test: recover: $((n - 1)) objects, edits were kept" "$tmp/keep2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true, the file edited is $tmp/kept-scene.json" "$tmp/keep2.log" && [ "$before" = "$(md5sum < "$tmp/kept-scene.json")" ]; then pass "unsaved edits are kept as the window closes, and recovered" "$n objects"; else fail "unsaved edits are kept as the window closes, and recovered" "$(grep 'test: recover' "$tmp/keep2.log" | cut -c1-150 | tr '\n' ' ')"; fi
+if [ -n "$n" ] && ls "$tmp/keep/ray/recover/"kept-scene-*.json > /dev/null 2>&1 && grep -q "test: recover: $((n - 1)) objects, edits were kept" "$tmp/keep2.log" && grep -q "test: recover: recovered: $n objects, unsaved edits true, the file edited is $tmp/kept-scene.json" "$tmp/keep2.log" && [ "$before" = "$(md5sum < "$tmp/kept-scene.json")" ]; then pass "unsaved edits are kept as the window closes, and recovered" "$n objects"; else fail "unsaved edits are kept as the window closes, and recovered" "$(grep 'test: recover' "$tmp/keep2.log" | cut -c1-150 | tr '\n' ' ')"; fi
 # (and while the scene is open: once the edits have gone long enough without)
 prefs "$tmp/keeptimer"
 run keep5 "$tmp/kept-scene.json" 60 RAY_TEST_CONFIG="$tmp/keeptimer" RAY_TEST_KEEP_EVERY=0.3 RAY_TEST_PASTE='{"type": "sphere", "position": [0, 3, 0]}'
@@ -583,6 +583,35 @@ if grep -q "test: open: opened .*cornell.json" "$tmp/ko1.log" && grep -q "test: 
 run keep3 "$tmp/kept-scene.json" 30 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_SAVE=10
 run keep4 "$tmp/kept-scene.json" 20 RAY_TEST_CONFIG="$tmp/keep" RAY_TEST_RECOVER=1
 if grep -q "test: recover: .* objects, nothing was kept" "$tmp/keep4.log" && [ -z "$(ls "$tmp/keep/ray/recover/" 2> /dev/null)" ]; then pass "a saved scene has nothing kept"; else fail "a saved scene has nothing kept" "$(grep 'test: recover' "$tmp/keep4.log" | cut -c1-120 | tr '\n' ' ') left: $(ls "$tmp/keep/ray/recover/" 2> /dev/null | tr '\n' ' ')"; fi
+# undone to what the file has, and then the file changes: the way on stays,
+# and the scene counts as unsaved; the quick save's own file, saved by F5, is
+# not what it was when it was opened
+if [ $on = 1 ]; then
+prefs "$tmp/turned" ', "screenshot_samples": 1'
+three='{ "objects": [{ "type": "sphere" }, { "type": "box" }, { "type": "cone" }] }'
+echo "$three" > "$tmp/turned.json"
+run in-turned "$tmp/turned.json" 420 RAY_TEST_CONFIG="$tmp/turned" RAY_TEST_INPUT="20:PageUp;35:Delete;55:Ctrl+Z;75:P;360:F4;380:Ctrl+Shift+Z" &
+for _ in $(seq 600); do ls "$tmp"/turned/shots/*.png > /dev/null 2>&1 && break; sleep 0.1; done
+echo '{ "objects": [{ "type": "torus" }] }' > "$tmp/turned.json"
+wait
+if grep -F "test: after F4:" "$tmp/in-turned.log" | grep -q "3 objects.*unsaved true"; then pass "a file changed under an undone scene leaves it, marked unsaved"; else fail "a file changed under an undone scene leaves it, marked unsaved" "$(grep -F 'after F4' "$tmp/in-turned.log" | cut -c1-200)"; fi
+if grep -F "test: after Ctrl+Shift+Z:" "$tmp/in-turned.log" | grep -q "2 objects"; then pass "what was undone can still be done again"; else fail "what was undone can still be done again" "$(grep -F 'after Ctrl+Shift+Z' "$tmp/in-turned.log" | cut -c1-200)"; fi
+# and one with no edits, whose file is broken by hand and then mended
+prefs "$tmp/broken" ', "screenshot_samples": 1'
+echo "$three" > "$tmp/broken.json"
+run in-broken "$tmp/broken.json" 600 RAY_TEST_CONFIG="$tmp/broken" RAY_TEST_INPUT="20:P;260:F4;280:P;540:F4" &
+shots() { for _ in $(seq 600); do [ "$(ls "$tmp"/broken/shots/*.png 2> /dev/null | wc -l)" -ge "$1" ] && break; sleep 0.1; done; }
+shots 1
+echo '{ "objects": [' > "$tmp/broken.json"
+shots 2
+echo '{ "objects": [{ "type": "torus" }] }' > "$tmp/broken.json"
+wait
+if [ "$(grep -F "test: after F4:" "$tmp/in-broken.log" | grep -o "[0-9]* objects\|unsaved [a-z]*" | tr '\n' ' ')" = "3 objects unsaved true 1 objects unsaved false " ]; then pass "a file that does not read marks the scene unsaved, and is loaded once it does"; else fail "a file that does not read marks the scene unsaved, and is loaded once it does" "$(grep -F 'after F4' "$tmp/in-broken.log" | cut -c1-200 | tr '\n' ' ')"; fi
+prefs "$tmp/slot"
+echo "$three" | tee "$tmp/slot.json" > "$tmp/slot/quicksave.json"
+run in-slot "$tmp/slot.json" 150 RAY_TEST_CONFIG="$tmp/slot" RAY_TEST_INPUT="20:F9;45:PageUp;60:Delete;80:F5;100:Ctrl+Z"
+if grep -F "test: after F5:" "$tmp/in-slot.log" | grep -q "2 objects.*unsaved false" && grep -F "test: after Ctrl+Z:" "$tmp/in-slot.log" | grep -q "3 objects.*unsaved true"; then pass "F5 saves the quick save's own file, and undone from there it is unsaved"; else fail "F5 saves the quick save's own file, and undone from there it is unsaved" "$(grep -E 'after (F5|Ctrl)' "$tmp/in-slot.log" | cut -c1-200 | tr '\n' ' ')"; fi
+fi
 
 section first-frame
 # another scene opened in a large view: its first frame is drawn with
@@ -858,6 +887,102 @@ said new Ctrl+S "browser in fresh on 'untitled.json'" "its first save asks for a
 if grep -F "test: after Ctrl+N:" "$tmp/in-new.log" | head -1 | grep -q "2 objects" && grep -F "test: after Ctrl+N:" "$tmp/in-new.log" | tail -1 | grep -q "1 objects"; then pass "New scene asks twice over unsaved edits"; else fail "New scene asks twice over unsaved edits" "$(grep -F 'after Ctrl+N' "$tmp/in-new.log" | cut -c1-120 | tr '\n' ' ')"; fi
 said new Enter "scene untitled.json, 2 objects.*unsaved true" "and a new scene left without a name can be recovered"
 if (cd "$tmp/fresh" && md5sum --quiet -c "$tmp/fresh.md5" && [ "$(ls)" = mine.json ]) >/dev/null 2>&1; then pass "and no file is written for it unasked"; else fail "and no file is written for it unasked" "$(ls "$tmp/fresh" | tr '\n' ' ')"; fi
+# scenes left unsaved, one after another and in two viewers at once: every one
+# is kept until it is saved itself, and no save goes over a file that was not
+# asked about. (All new scenes of a folder once shared one copy, and the name
+# untitled.json with it.) Each in a folder of its own, with its preferences
+# beside it; what is kept is counted by the objects in each copy
+begun() {
+  prefs "$tmp/$1-cfg" ', "screenshot_samples": 1'
+  mkdir -p "$tmp/$1"
+  cp "$tmp/fresh/mine.json" "$tmp/$1/mine.json"
+}
+kept() { python3 -c 'import glob,json,sys; print(*sorted(len(json.load(open(f))["objects"]) for f in glob.glob(sys.argv[1] + "/ray/recover/*.json")))' "$tmp/$1-cfg"; }
+# (a run in the background is at the point where it writes such a file)
+until_there() { for _ in $(seq 600); do compgen -G "$1" > /dev/null && return; sleep 0.1; done; }
+other='{ "objects": [{ "type": "torus" }, { "type": "torus" }, { "type": "torus" }, { "type": "torus" }, { "type": "torus" }] }'
+as_it_was() { if [ "$(cat "$tmp/$1")" = "$other" ]; then pass "$2"; else fail "$2" "$1 was written over"; fi; }
+if [ $on = 1 ]; then
+# (one of two objects, then one of three; what is added falls, and landing
+# is an edit: they are saved once it has)
+two="20:Ctrl+N;40:@sphere;60:Ctrl+N;75:Ctrl+N"
+three="95:@box;115:Ctrl+K;128:=add cone;140:Enter"
+begun na
+input na "$tmp/na/mine.json" 355 "$two;$three;240:Ctrl+S;260:@go;280:Ctrl+N;300:Ctrl+K;315:=recover unsaved;330:Enter" "$tmp/na-cfg"
+said na @go "scene untitled.json, 3 objects.*unsaved false" "a second new scene is saved as untitled.json"
+said na Enter "2 objects.*unsaved true" "the new scene left before it can still be recovered"
+if [ "$(kept na)" = 2 ]; then pass "its copy is the one that is left"; else fail "its copy is the one that is left" "copies of $(kept na) objects"; fi
+begun nb
+RAY_TEST_KEEP_EVERY=0.3 input nb "$tmp/nb/mine.json" 390 "$two;$three;240:Ctrl+S;258:Ctrl+A;268:=house;285:@go;305:Ctrl+N;325:Ctrl+K;340:=recover unsaved;355:Enter" "$tmp/nb-cfg"
+said nb @go "scene house.json, 3 objects.*unsaved false" "a new scene kept for a while is saved as house.json"
+said nb Enter "2 objects.*unsaved true" "what is offered then is the new scene that was not saved"
+begun nc
+RAY_TEST_KEEP_EVERY=0.3 input nc "$tmp/nc/mine.json" 300 "20:Ctrl+N;40:@sphere;140:Ctrl+S;158:Ctrl+A;168:=house;185:@go;205:Ctrl+N;225:Ctrl+K;240:=recover unsaved;255:Enter" "$tmp/nc-cfg"
+said nc Enter "1 objects" "a new scene that was saved is not offered as unsaved"
+begun nd
+input nd "$tmp/nd/mine.json" 200 "$two;$three;160:Ctrl+N;175:Ctrl+N" "$tmp/nd-cfg"
+if [ "$(kept nd)" = "2 3" ]; then pass "two new scenes left unsaved are both kept"; else fail "two new scenes left unsaved are both kept" "copies of $(kept nd) objects"; fi
+input nd2 "$tmp/nd/mine.json" 90 "20:Ctrl+K;35:=recover new 2 objects;55:Enter" "$tmp/nd-cfg"
+said nd2 Enter "2 objects.*unsaved true" "the older of them comes back by the palette"
+# two viewers: the first closes with nothing edited since it was kept, the
+# second leaves a new scene of its own
+begun ne
+RAY_TEST_KEEP_EVERY=0.3 input ne "$tmp/ne/mine.json" 1500 "20:Ctrl+N;40:@sphere" "$tmp/ne-cfg" &
+until_there "$tmp/ne-cfg/ray/recover/*.json"
+input ne2 "$tmp/ne/mine.json" 120 "20:Ctrl+N;40:@box;60:Ctrl+K;73:=add cone;85:Enter" "$tmp/ne-cfg"
+both=$(jobs -r)
+wait
+input ne3 "$tmp/ne/mine.json" 50 "20:Ctrl+N" "$tmp/ne-cfg"
+if [ -z "$both" ]; then slow "two viewers at once keep a new scene each" "the first was gone before the second was done"
+elif [ "$(kept ne)" = "2 3" ]; then pass "two viewers at once keep a new scene each"; else fail "two viewers at once keep a new scene each" "copies of $(kept ne) objects"; fi
+# another program's file comes to be under the name that a new scene shows
+begun nf
+RAY_TEST_KEEP_EVERY=0.3 input nf "$tmp/nf/mine.json" 420 "20:Ctrl+N;40:@sphere;340:Ctrl+S;360:@go" "$tmp/nf-cfg" &
+until_there "$tmp/nf-cfg/ray/recover/*.json"
+echo "$other" > "$tmp/nf/untitled.json"
+wait
+said nf @go "2 objects.*asks about untitled.json.*unsaved true" "a new scene asks before it takes the name of a file that came since"
+as_it_was nf/untitled.json "the file that came since is not written over"
+# (with no edits nothing is kept: a screenshot says when)
+begun ng
+input ng "$tmp/ng/mine.json" 420 "20:Ctrl+N;60:P;380:F4" "$tmp/ng-cfg" &
+until_there "$tmp/ng-cfg/shots/*.png"
+echo "$other" > "$tmp/ng/untitled.json"
+wait
+said ng F4 "1 objects" "a new scene does not turn into a file that came since"
+# a screenshot of a scene that had no file is not of the one of its name
+begun nh
+input nh "$tmp/nh/mine.json" 160 "20:Ctrl+N;40:@sphere;60:P" "$tmp/nh-cfg"
+shot=$(ls "$tmp"/nh-cfg/shots/*.png 2> /dev/null | head -1)
+echo "$other" > "$tmp/nh/untitled.json"
+input nh2 "${shot:-none}" 90 "20:Ctrl+S;45:Escape" "$tmp/nh-cfg"
+said nh2 Ctrl+S "2 objects.*browser in .*unsaved true" "a screenshot of a scene without a file asks for a name when saved"
+RAY_TEST_OPEN_AT="20:$shot" input nh3 "$tmp/nh/mine.json" 120 "60:Ctrl+S;80:Escape" "$tmp/nh-cfg"
+said nh3 Ctrl+S "2 objects.*browser in .*unsaved true" "opened in the viewer too"
+as_it_was nh/untitled.json "a screenshot saved writes over no other scene"
+# the control socket's save, which can be asked nothing
+begun ni
+RAY_SOCKET="$tmp/ni.sock" input ni "$tmp/ni/mine.json" 420 "20:Ctrl+N;40:@sphere;60:P" "$tmp/ni-cfg" &
+until_there "$tmp/ni-cfg/shots/*.png"
+echo "$other" > "$tmp/ni/untitled.json"
+judge "over the socket a scene without a file is saved over none, and says so" "$tmp/ni.sock" "$tmp/ni" <<'PY'
+import json, socket, sys
+def refused(cmd, **args):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(20)
+    s.connect(sys.argv[1])
+    s.sendall((json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
+    r = json.loads(s.makefile().readline())
+    return not r["ok"] and "exists" in r["error"]
+at = sys.argv[2]
+# its own name, that name given, a free one, and then its own again
+got = [refused("save"), refused("save", path=at + "/untitled.json"), refused("save", path=at + "/free.json"), refused("save")]
+print("refused:", *got)
+sys.exit(got != [True, True, False, False])
+PY
+wait
+as_it_was ni/untitled.json "the socket's save writes over no other scene"
+fi
 section save-as
 # saving over another file: only the one asked about, and never by a search
 mkdir -p "$tmp/over"
