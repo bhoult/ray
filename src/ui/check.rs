@@ -527,7 +527,8 @@ mod tests {
         for p in files {
             let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
             crate::scene::json::migrate(&mut v);
-            let now = of(v);
+            let mut now = of(v);
+            now.settings = crate::initial_settings(&now.scene, None).unwrap();
             let n = now.doc["objects"].as_array().map_or(0, Vec::len);
             let t = Instant::now();
             let mut solids = Solids::new(&now.scene, n);
@@ -539,6 +540,14 @@ mod tests {
             }
             for l in &f.notes {
                 println!("   note: {l}");
+            }
+            // (and its picture, from its own camera and views)
+            let ask = Ask { of: vec![], within: Duration::from_secs(20), cam: crate::start_camera(&now.scene) };
+            let t = Instant::now();
+            let f = pictures(&now, &ask, n, t + ask.within);
+            println!("   picture: {} lines, {:.2} s", f.problems.len(), t.elapsed().as_secs_f32());
+            for l in f.problems.iter().map(|p| &p.1).chain(&f.notes) {
+                println!("   picture: {l}");
             }
         }
     }
