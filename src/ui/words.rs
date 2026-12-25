@@ -361,8 +361,9 @@ mod tests {
             for (k, m) in v.get("materials").and_then(Value::as_object).into_iter().flatten() {
                 w.definition(m.as_object().unwrap(), k);
             }
-            // (this one is there: a cylinder has no rounded edges)
-            w.warnings.retain(|w| !w.starts_with("cannon/barrel: cylinder has no field 'rounding'"));
+            // (these are there: cylinders asked for rounded edges, which they
+            // do not have)
+            w.warnings.retain(|w| !w.contains(": cylinder has no field 'rounding'"));
             assert!(w.errors.is_empty() && w.warnings.is_empty(), "{name}: {:?} {:?}", w.errors, w.warnings);
         }
     }

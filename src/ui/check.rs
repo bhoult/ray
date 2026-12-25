@@ -117,7 +117,8 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
     let late = || Instant::now() > until;
     let sample = |i: usize| if wanted[i] && ends(i) && !late() { Some(solids.points(i)).filter(|p| !p.is_empty()) } else { None };
     let points: Vec<Option<Vec<Vec3>>> = if some { (0..n).map(sample).collect() } else { (0..n).into_par_iter().map(sample).collect() };
-    found.skipped = asked.iter().filter(|&&i| ends(i) && points[i].is_none()).count();
+    // (without any there was no time, or it is too thin for a ray to meet)
+    found.skipped = if late() { asked.iter().filter(|&&i| ends(i) && points[i].is_none()).count() } else { 0 };
     let none = Vec::new();
     let of_ = |i: usize| points[i].as_ref().unwrap_or(&none);
     let meet = |&(a, b): &(usize, usize)| -> Option<(usize, usize, Meeting)> {
