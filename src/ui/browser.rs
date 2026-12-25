@@ -55,7 +55,7 @@ fn columns(width: f32, gap: f32) -> (usize, f32) {
 
 impl FileDialog {
     pub(super) fn new(save: bool, current: &std::path::Path) -> FileDialog {
-        let dir = current.parent().filter(|d| d.is_dir()).map_or_else(|| PathBuf::from("saves"), PathBuf::from);
+        let dir = super::fresh::folder(current);
         let name = current.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let mut d = FileDialog { save, dir, name, search: String::new(), files: Vec::new(), dirs: Vec::new(), confirm: None, chosen: false, typing: false, fresh: true };
         d.list();
@@ -120,10 +120,11 @@ impl FileDialog {
     }
 
     /// Whether saving now would write over a file not asked about yet
-    /// (`current`, the scene in hand, needs no asking).
-    fn must_ask(&self, current: &std::path::Path) -> bool {
+    /// (`current`, the file of the scene in hand, needs no asking: none for
+    /// one that has no file, whatever name it shows).
+    fn must_ask(&self, current: Option<&std::path::Path>) -> bool {
         let to = self.target();
-        to.exists() && to != current && self.confirm.as_ref() != Some(&to)
+        to.exists() && Some(to.as_path()) != current && self.confirm.as_ref() != Some(&to)
     }
 
     /// Into another folder.
@@ -204,12 +205,13 @@ impl App {
         if self.file_dialog.is_none() {
             return;
         }
+        // (the file of the scene in hand, if it has one)
+        let here = (!self.untitled()).then(|| self.path.clone());
         let thumbs = self.desk.thumbs.get_or_insert_with(|| super::thumbs::Thumbs::new(ctx.clone()));
         // (the quick save slot is named as such in the list)
         let slot = std::fs::canonicalize(config::expand(&self.config.quick_save)).ok();
         let shots = config::expand(&self.config.screenshots);
         let dirty = self.doc.dirty;
-        let here = self.path.clone();
         let Some(d) = &mut self.file_dialog else { return };
         let mut open = true;
         let (mut go, mut pick, mut cancel, mut into, mut new) = (false, None, false, None, false);
@@ -310,7 +312,7 @@ impl App {
                             let thumb = if shows { thumbs.get(&e.path, e.written) } else { Thumb::Coming };
                             let tag = if slot.is_some() && std::fs::canonicalize(&e.path).ok() == slot {
                                 "quick save, F9"
-                            } else if e.path == here {
+                            } else if Some(&e.path) == here.as_ref() {
                                 "open now"
                             } else {
                                 ""
@@ -397,7 +399,7 @@ impl App {
             return self.new_scene();
         }
         let target = d.target();
-        let (save, ask) = (d.save, d.must_ask(&here));
+        let (save, ask) = (d.save, d.must_ask(here.as_deref()));
         if !open || cancel {
             self.file_dialog = None;
             return;
@@ -416,7 +418,8 @@ impl App {
                 return;
             }
             // (a failed save keeps the window open, to try another name)
-            if self.save_as(target).is_ok() {
+            let agreed = self.file_dialog.as_ref().is_some_and(|d| d.confirm.as_ref() == Some(&target));
+            if self.save_as(target, agreed).is_ok() {
                 self.file_dialog = None;
             }
         } else {
@@ -460,19 +463,20 @@ mod tests {
         }
         let mine = dir.join("mine.json");
         let mut d = FileDialog::new(true, &mine);
-        assert!(!d.must_ask(&mine), "the scene in hand saves without asking");
+        assert!(!d.must_ask(Some(&mine)), "the scene in hand saves without asking");
+        assert!(d.must_ask(None), "one that has no file asks, though it shows that name");
         // asked about one, then a search that finds another
         d.choose("other.json".into());
-        assert!(d.must_ask(&mine));
+        assert!(d.must_ask(Some(&mine)));
         d.confirm = Some(d.target());
-        assert!(!d.must_ask(&mine));
+        assert!(!d.must_ask(Some(&mine)));
         d.search = "third".into();
         d.searched();
         assert_eq!(d.name, "other.json");
         assert!(!d.enter_opens());
         // another name, however it came: asked about anew
         d.name = "third.json".into();
-        assert!(d.must_ask(&mine));
+        assert!(d.must_ask(Some(&mine)));
         // a name typed, then a search
         d.name = "new".into();
         d.search = "mine".into();

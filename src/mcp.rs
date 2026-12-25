@@ -183,8 +183,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ("undo", "Undo the last edit (redo: true redoes).", json!({"type": "object", "properties": {"redo": {"type": "boolean"}}}), "undo"),
         (
             "save_scene",
-            "Save the scene: to its own file, or to path (and go on editing that file).",
-            json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            "Save the scene: to its own file, or to path (and go on editing that file). A new scene, which has no file yet, is saved over no file that exists unless replace is true.",
+            json!({"type": "object", "properties": {"path": {"type": "string"}, "replace": {"type": "boolean"}}}),
             "save",
         ),
         ("open_scene", "Open another scene file in the viewer (unsaved edits to the current one are lost). A screenshot the viewer saved (P / F12, or run_command screenshot: a PNG in the screenshots folder) opens too, as the moment it was taken: the scene with its edits then, the camera exactly, every render setting, and in game mode the walker at its height; the scene file it was taken of becomes the one edited (saving writes there).", json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}), "open"),
