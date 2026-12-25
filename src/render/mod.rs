@@ -15,6 +15,7 @@ pub mod temporal;
 pub mod trace;
 pub mod vm;
 pub mod volume;
+pub mod weather;
 
 use crate::camera::Camera;
 use crate::gpu::{self, Gpu};
@@ -286,9 +287,9 @@ fn menger_entry(xf: &crate::scene::sdf::Xf, k: [f64; 3], e: &mut [f32]) {
     }
 }
 
-/// The water's motion at a moment: the clock its ripples are timed by, the
-/// clock its waves drift by (0 holds them still), and the ripples spreading
-/// from where things moved through the surface.
+/// The water's motion at a moment: the clock its ripples are timed by (and
+/// the rain, weather.rs), the clock its waves drift by (0 holds them still),
+/// and the ripples spreading from where things moved through the surface.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Waves {
     pub time: f32,
@@ -829,6 +830,7 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     // (the haze as the render settings make it)
     w.extend([e.haze_col.x.to_bits(), e.haze_col.y.to_bits(), e.haze_col.z.to_bits(), (e.haze * s.haze_strength.max(0.0)).to_bits()]);
     w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), ctx.scene.water_mat.map_or(u32::MAX, u32::from)]);
+    w.extend([e.wet.to_bits(), e.rain.to_bits(), 0, 0]);
     // each fractal object's detail this frame (lib.wgsl obj_lod), and its
     // anchor table: the header (whether it has one now) and the table
     // (`patch`: a pass's later slices find them in the buffer already)

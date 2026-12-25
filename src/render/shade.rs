@@ -206,6 +206,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
     // terrain lanes coloured by fraktal's terrain material
     let mut terrain_tex = M8::none_set();
     let mut tcol = V8::zero();
+    let mut slope = V8::zero();
     let live = active & hit.obj.gt(I8::splat(-1));
     let mut todo = live;
     while todo.any() {
@@ -282,6 +283,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
             Shape::Terrain(tr) => {
                 let (nn, a) = tr.normal8(p.x, p.z);
                 ao = F8::select(g, a, ao);
+                slope = V8::select(g, nn, slope);
                 terrain |= g;
                 foot = F8::select(g, F8::one(), foot);
                 mat = I8::select(g, om, mat);
@@ -299,6 +301,9 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
             regs.charge(idx as u32, ticks() - t0, 5);
         }
     }
+
+    // (the normal before any pattern's relief, or terrain's grit)
+    let plain = V8::select(terrain, slope, n);
 
     // material parameters: one splat when the octet shares a material
     let first = live.bits().trailing_zeros().min(7) as usize;
@@ -403,6 +408,13 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
         spec = F8::select(sea, F8::one() - trans, spec);
     }
     albedo = V8::select(terrain_tex, tcol, albedo);
+    if ctx.env.wet > 0.0 {
+        let wets = live.and_not(water) & trans.lt(F8::splat(0.5));
+        if wets.any() {
+            let ground = super::weather::Ground { p, dp, up: plain, t: hit.t, d: ray.d, foot: (ray.run + hit.t) * cone, hollow: ao, terrain, metal };
+            super::weather::soak(ctx, regs, wets, &ground, &mut albedo, &mut rough, &mut n);
+        }
+    }
     let scatter = V8::select(water, albedo2 * ctx.env.daylight, V8::zero());
     let absorb = V8::select(water, V8::splat(WATER_ABSORB), absorb);
 
@@ -512,6 +524,11 @@ fn wave_normal(ctx: &Ctx, p: V8, t: F8, n: V8, dy: F8, cone: f32, live: M8, sea:
         let k = 0.12 * ctx.scene.wave_height.min(2.0);
         sx += fx * k;
         sz += fz * k;
+    }
+    if ctx.env.rain > 0.0 && (sea & live).any() {
+        let (rx, rz, _) = super::weather::rings(ctx.waves.time, ctx.env.rain, p.x, p.z, foot, sea & live);
+        sx += rx.and(sea);
+        sz += rz.and(sea);
     }
     let fade = F8::one() / (t * 0.02 + 1.0);
     let (nx, nz) = (-(sx * fade), -(sz * fade));
@@ -939,6 +956,20 @@ impl Path {
         Some(sf)
     }
 
+    /// The rain between the camera and what it sees (weather.rs falling).
+    fn through_rain(&mut self, ctx: &Ctx, regs: &mut Regs, hit: &Hit, col: &mut V8, bounce: u32, cone: f32) {
+        if ctx.env.rain <= 0.0 || bounce > 0 {
+            return;
+        }
+        let lanes = self.active.and_not(self.medium);
+        if lanes.none() {
+            return;
+        }
+        let (light, through) = super::weather::falling(ctx, regs, &self.ray, hit.t, lanes, cone);
+        *col += self.thr.hadamard(light);
+        self.thr = self.thr * through;
+    }
+
     /// The clouds between the ray's origin and what it hit: the light they
     /// send this way is added, and what lies behind is dimmed. Returns how
     /// much gets through.
@@ -1077,6 +1108,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             out.obj = hit.obj;
             out.t = hit.t;
         }
+        path.through_rain(ctx, regs, &hit, &mut col, bounce, cone);
         let clear = path.through_clouds(ctx, &hit, &mut col, rng);
         if bounce == 0 {
             out.obj = clouded_sky(&hit, clear, out.obj);
@@ -1265,6 +1297,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
             out.obj = hit.obj;
             out.t = hit.t;
         }
+        path.through_rain(ctx, regs, &hit, &mut col, bounce, cone);
         let clear = path.through_clouds(ctx, &hit, &mut col, rng);
         if bounce == 0 {
             out.obj = clouded_sky(&hit, clear, out.obj);

@@ -94,7 +94,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_environment",
-            "Change the scene's environment: preset, time_of_day, sun_azimuth / sun_elevation, sun_level, ambient_level, sky (day, stars, off), clouds, fog_density, haze_density / haze_top / haze_color (air the light shows in, in shafts through gaps: per metre, 0 none; thick for small things), gravity (m/s²: 9.81 Earth, 3.71 Mars, 1.62 Moon, 0 none)...",
+            "Change the scene's environment: preset, time_of_day, sun_azimuth / sun_elevation, sun_level, ambient_level, sky (day, stars, off), clouds, rain (0 none to 1 a downpour; it wets the ground, greys the sky, and is heard), wetness (0 dry to 1 with puddles: a street after rain), fog_density, haze_density / haze_top / haze_color (air the light shows in, in shafts through gaps: per metre, 0 none; thick for small things), gravity (m/s²: 9.81 Earth, 3.71 Mars, 1.62 Moon, 0 none)...",
             json!({"type": "object", "properties": {"set": set("the environment")}, "required": ["set"]}),
             "environment",
         ),

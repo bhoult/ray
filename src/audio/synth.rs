@@ -1,9 +1,9 @@
 //! The synthesizer and mixer. Things struck ring in the modes of what they
 //! are made of (`family.rs`); splashes are a burst of noise and the bubbles
 //! after it; steps, shots and pushes are short bursts; and the beds (wind,
-//! sea, night, fire, the rocket, things sliding and rolling) are filtered
-//! noise whose loudness follows a state (`Beds`). All of it goes through a
-//! small room and a limiter.
+//! sea, rain, night, fire, the rocket, things sliding and rolling) are
+//! filtered noise whose loudness follows a state (`Beds`). All of it goes
+//! through a small room and a limiter.
 //!
 //! `render` never allocates, locks or waits (it runs in the sound card's
 //! callback), and is a function of the commands and the number of samples
@@ -94,15 +94,27 @@ pub struct Rub {
     pub wall: f32,
 }
 
+/// Rain, each 0..1: how hard it falls, how much of what is heard of it falls
+/// on water and on metal, and how far a roof is between it and the ears (0
+/// under the open sky, 1 indoors).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rain {
+    pub fall: f32,
+    pub water: f32,
+    pub metal: f32,
+    pub roof: f32,
+}
+
 /// What goes on for as long as it does: levels, 0..1.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Beds {
     /// everything's loudness (the preferences' volume), and the ambience's
-    /// (wind, sea, night, fire) against it
+    /// (wind, sea, rain, night, fire) against it
     pub volume: f32,
     pub ambience: f32,
     pub wind: f32,
     pub sea: f32,
+    pub rain: Rain,
     pub night: f32,
     pub fires: [Place; FIRES],
     pub rocket: f32,
@@ -349,6 +361,63 @@ struct Rubbed {
     low: [f32; 2],
 }
 
+/// Drops of the rain heard one by one at once.
+const DRIPS: usize = 40;
+
+/// The rain going on: a hiss of all the far drops, the rush of a downpour,
+/// the roof it drums on, and the near drops each by itself.
+#[derive(Clone, Copy)]
+struct Shower {
+    fall: Ease,
+    water: Ease,
+    metal: Ease,
+    roof: Ease,
+    hiss: [Filter; 2],
+    rush: [Filter; 2],
+    drum: [Filter; 2],
+    low: [[f32; 2]; 2],
+    /// a mode each, and how loud it is left and right
+    drips: [(Partial, f32, f32); DRIPS],
+    next: usize,
+}
+
+const DRY: Shower = Shower {
+    fall: Ease(0.0),
+    water: Ease(0.0),
+    metal: Ease(0.0),
+    roof: Ease(0.0),
+    hiss: [Filter { a: 0.0, b: 0.0, g: 0.1, k: 1.0 }; 2],
+    rush: [Filter { a: 0.0, b: 0.0, g: 0.1, k: 1.0 }; 2],
+    drum: [Filter { a: 0.0, b: 0.0, g: 0.1, k: 1.0 }; 2],
+    low: [[0.0; 2]; 2],
+    drips: [(Partial { c: 0.0, s: 0.0, rc: 1.0, rs: 0.0, hz: 0.0, keep: 0.0 }, 0.0, 0.0); DRIPS],
+    next: 0,
+};
+
+impl Shower {
+    /// Another drop strikes, `loud` at most: on metal it rings, on water it
+    /// leaves a bubble that does (Minnaert's pitch: millimetres across), on
+    /// anything else it ticks.
+    fn drip(&mut self, rng: &mut Rng, loud: f32, rate: f32) {
+        let on = rng.unit();
+        let (hz, t60, amp) = if on < self.metal.0 * 0.8 {
+            (rng.within(900.0, 5200.0), rng.within(0.05, 0.22), 0.8)
+        } else if on < self.metal.0 * 0.8 + self.water.0 * 0.7 {
+            (rng.within(1500.0, 5600.0), rng.within(0.02, 0.06), 0.9)
+        } else {
+            (rng.within(1600.0, 7000.0), rng.within(0.003, 0.010), 1.3)
+        };
+        // (most are faint: near ones are few)
+        let near = rng.unit();
+        let amp = amp * loud * (0.08 + near * near * near);
+        let pan = (rng.white() * 0.85 + 1.0) * std::f32::consts::FRAC_PI_4;
+        if hz < rate * 0.42 {
+            self.drips[self.next] = (Partial::new(hz, amp, t60, rate), pan.cos(), pan.sin());
+            self.next = (self.next + 1) % DRIPS;
+        }
+    }
+}
+
 struct Cricket {
     hz: f32,
     phase: f32,
@@ -428,6 +497,7 @@ pub struct Synth {
     rubs: [Rubbed; RUBS],
     wind_filter: [Filter; 4],
     sea_filter: [Filter; 4],
+    shower: Shower,
     rocket_filter: [Filter; 2],
     /// slow wanderings: the gusts
     gust: [f32; 3],
@@ -475,6 +545,7 @@ impl Synth {
             rubs: [Rubbed::default(); RUBS],
             wind_filter: [Filter::default(); 4],
             sea_filter: [Filter::default(); 4],
+            shower: DRY,
             rocket_filter: [Filter::default(); 2],
             gust: [0.5; 3],
             gust_to: [0.5; 3],
@@ -786,6 +857,50 @@ impl Synth {
                 }
             }
         }
+        let sh = &mut self.shower;
+        let rain = sh.fall.to(ok(w.rain.fall), slow) * ambience;
+        if rain > 1e-4 {
+            sh.water.to(ok(w.rain.water), slow);
+            sh.metal.to(ok(w.rain.metal), slow);
+            // (from under the sky to under a roof in a step or two)
+            let roof = sh.roof.to(ok(w.rain.roof), ease(0.25));
+            let g = self.gust;
+            let (soft, through) = muffle(roof, rate);
+            for side in 0..2 {
+                // (harder rain has bigger drops: lower)
+                sh.hiss[side].tune(5200.0 - 1700.0 * rain + 500.0 * g[1] + 160.0 * side as f32, 0.4, rate);
+                sh.rush[side].tune(620.0 + 260.0 * g[0] + 50.0 * side as f32, 0.5, rate);
+                sh.drum[side].tune(190.0 + 60.0 * g[2], 0.7, rate);
+            }
+            let hiss = 0.21 * rain.powf(0.8) * (0.85 + 0.3 * g[1]);
+            let rush = 0.30 * rain * rain.sqrt() * (0.8 + 0.4 * g[0]);
+            let drum = 0.42 * rain * roof;
+            // the near drops: some tens a second in a drizzle, hundreds in a downpour
+            let mut due = (30.0 + 420.0 * rain) * dt;
+            while self.rng.unit() < due {
+                sh.drip(&mut self.rng, 0.22 * (0.4 + 0.6 * rain), rate);
+                due -= 1.0;
+            }
+            for m in mix.iter_mut() {
+                let mut x = [0.0f32; 2];
+                for (p, l, r) in sh.drips.iter_mut().filter(|d| d.0.keep > 0.0) {
+                    (p.c, p.s) = ((p.c * p.rc - p.s * p.rs) * p.keep, (p.c * p.rs + p.s * p.rc) * p.keep);
+                    x[0] += p.s * *l * rain.sqrt();
+                    x[1] += p.s * *r * rain.sqrt();
+                }
+                for side in 0..2 {
+                    let white = self.rng.white() * grain;
+                    let far = x[side] + sh.hiss[side].run(white).1 * hiss + sh.rush[side].run(white).0 * rush;
+                    let low = &mut sh.low[side];
+                    low[0] = audible(low[0] + (far - low[0]) * soft);
+                    low[1] = audible(low[1] + (low[0] - low[1]) * soft);
+                    m[side] += low[1] * through + sh.drum[side].run(white).1 * drum;
+                }
+            }
+            for d in sh.drips.iter_mut().filter(|d| d.0.c.abs().max(d.0.s.abs()) < SILENCE) {
+                d.0.keep = 0.0;
+            }
+        }
         if night > 1e-4 {
             for c in &mut self.crickets {
                 c.t += dt;
@@ -1080,6 +1195,38 @@ mod tests {
         assert!(sea(true) < 0.6 * sea(false), "{} {}", sea(true), sea(false));
     }
 
+    /// Rain is as loud as it is hard, and brighter in a drizzle than in a
+    /// downpour; under a roof it is duller and fainter, and still there; on
+    /// water and on metal it is louder; and it stops: then there is nothing,
+    /// and what else is heard is as if it had never rained.
+    #[test]
+    fn rain_sounds_as_hard_as_it_falls() {
+        let after = |rain: Rain| {
+            let mut s = loud();
+            s.command(Cmd::Beds(Beds { volume: 0.5, ambience: 1.0, rain, ..Default::default() }));
+            run(&mut s, 4.0);
+            s
+        };
+        let of = |rain: Rain| {
+            let x = run(&mut after(rain), 4.0);
+            assert!(x.iter().all(|v| v.is_finite() && v.abs() <= CEILING), "{rain:?}");
+            (rms(&x), brightness(&x))
+        };
+        let open = Rain { fall: 0.6, ..Default::default() };
+        let (light, some, hard) = (of(Rain { fall: 0.15, ..open }), of(open), of(Rain { fall: 1.0, ..open }));
+        assert!(light.0 > 2e-3 && some.0 > 1.6 * light.0 && hard.0 > 1.3 * some.0, "{light:?} {some:?} {hard:?}");
+        assert!(light.1 > 1.05 * hard.1, "{light:?} {hard:?}");
+        let (roof, water, metal) = (of(Rain { roof: 1.0, ..open }), of(Rain { water: 1.0, ..open }), of(Rain { metal: 1.0, ..open }));
+        assert!(roof.1 < 0.5 * some.1 && roof.0 < 0.9 * some.0 && roof.0 > 0.1 * some.0, "{roof:?} {some:?}");
+        assert!(water.0 > 1.05 * some.0 && metal.0 > 1.05 * some.0, "{some:?} {water:?} {metal:?}");
+        // (whatever it is told)
+        of(Rain { fall: f32::NAN, water: f32::INFINITY, metal: -3.0, roof: f32::NAN });
+        let mut s = after(open);
+        s.command(Cmd::Beds(Beds { volume: 0.5, ambience: 1.0, ..Default::default() }));
+        run(&mut s, 12.0);
+        assert!(run(&mut s, 0.5).iter().all(|v| *v == 0.0), "it goes on dripping");
+    }
+
     /// `x` (left and right in turn, `rate` samples a second) in windows of 50
     /// ms: how loud each is, and how bright (its mean frequency, about, Hz),
     /// of what is under 5 kHz alone (every rate here has that).
@@ -1125,6 +1272,8 @@ mod tests {
             ("rocket", Beds { rocket: 1.0, ..still }, None, 3.0, 0.0),
             ("under water", Beds { sea: 1.0, under: true, ..still }, None, 6.0, 0.0),
             ("sea", Beds { sea: 1.0, ..still }, None, 6.0, 0.0),
+            ("rain", Beds { rain: Rain { fall: 0.7, water: 0.5, metal: 0.0, roof: 0.0 }, ..still }, None, 6.0, 0.0),
+            ("rain on a roof", Beds { rain: Rain { fall: 0.7, water: 0.0, metal: 0.0, roof: 1.0 }, ..still }, None, 6.0, 0.0),
             ("slide", Beds { rubs: [Rub { family: Some(Family::Wood), slide: 1.0, roll: 0.5, size: 0.5, pan: 0.0, wall: 0.0 }; RUBS], ..still }, None, 2.0, 0.0),
         ];
         for (name, beds, sound, secs, each) in sounds {
@@ -1240,7 +1389,7 @@ mod tests {
     #[test]
     #[ignore = "a measurement"]
     fn what_a_callback_costs() {
-        let all = Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, night: 1.0, fires: [NEAR; FIRES], rocket: 1.0, charge: 1.0, under: false, room: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: 1.0, size: 0.5, pan: 0.2, wall: 0.5 }; RUBS] };
+        let all = Beds { volume: 1.0, ambience: 1.0, wind: 1.0, sea: 1.0, rain: Rain { fall: 1.0, water: 0.5, metal: 0.5, roof: 0.5 }, night: 1.0, fires: [NEAR; FIRES], rocket: 1.0, charge: 1.0, under: false, room: 1.0, rubs: [Rub { family: Some(Family::Metal), slide: 1.0, roll: 1.0, size: 0.5, pan: 0.2, wall: 0.5 }; RUBS] };
         for (frames, busy) in [(256, true), (512, true), (1024, true), (512, false)] {
             let mut s = Synth::new(RATE);
             let mut out = vec![0.0; frames * 2];
@@ -1308,7 +1457,7 @@ mod tests {
         let mut s = loud();
         let mut parts = Vec::new();
         for k in 0..900 {
-            s.command(Cmd::Beds(Beds { volume: 0.5, ambience: 1.0, wind: 0.5, sea: 0.5, night: 0.5, fires: [NEAR; FIRES], room: 1.0, ..Default::default() }));
+            s.command(Cmd::Beds(Beds { volume: 0.5, ambience: 1.0, wind: 0.5, sea: 0.5, rain: Rain { fall: 0.5, water: 0.3, metal: 0.1, roof: 0.3 }, night: 0.5, fires: [NEAR; FIRES], room: 1.0, ..Default::default() }));
             s.command(Cmd::Play(every_sound()[k % every_sound().len()], NEAR, 0.0));
             // (all of the first and the last two minutes, and none of the
             // rest looked at)

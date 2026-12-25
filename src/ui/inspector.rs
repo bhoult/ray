@@ -1546,14 +1546,39 @@ impl App {
                         set(&mut self.doc, key, Some(json!((v * 1000.0).round() / 1000.0)), false);
                     }
                 }
-                let mut fog = env.fog;
+                // (the file's: the rain adds its own)
+                let mut fog = base.as_ref().map_or(env.fog, |b| b.fog);
                 if style::slider(ui, "fog density", "How quickly distant things fade into the haze (per metre). 0 = clear air.", &mut fog, 0.0..=0.05, true) {
                     set(&mut self.doc, "fog_density", Some(json!(round(fog as f64))), false);
                 }
-                let mut clouds = env.clouds;
+                let mut clouds = base.as_ref().map_or(env.clouds, |b| b.clouds);
                 if style::slider(ui, "cloud cover", "The sky's noise clouds: 0 = clear sky, 1 = overcast (cloud objects are separate).", &mut clouds, 0.0..=1.0, false) {
                     set(&mut self.doc, "clouds", Some(json!(round(clouds as f64))), false);
                 }
+            });
+        });
+        style::section(ui, "env weather", "Weather", true, |ui| {
+            style::props(ui, "env weather", |ui| {
+                let mut rain = env.rain;
+                let tip = "How hard it rains: 0 = not at all, 0.2 a shower, 1 a downpour. Drops fall (not under a roof), puddles and open water ring with them, clouds close over, the sky greys and far things fade; and it is heard. It falls while the view or anything in it moves; once all stands still it hangs in the air as in a photograph, and the picture settles (Render > animate water lets it fall on and on).";
+                if style::slider(ui, "rain", tip, &mut rain, 0.0..=1.0, false) {
+                    set(&mut self.doc, "rain", (rain > 0.0).then(|| json!(round(rain as f64))), false);
+                }
+                let own = e.get("wetness").is_some();
+                let tip = "How wet the ground is: what faces up under the open sky darkens and shines, and from about a half on there are puddles. Under roofs and trees it stays dry. Unticked: as wet as the rain makes it (dry without rain); ticked, wet after the rain, or dry in it.";
+                style::row(ui, "wetness", tip, |ui| {
+                    ui.horizontal(|ui| {
+                        let mut on = own;
+                        if ui.checkbox(&mut on, "").on_hover_text(tip).changed() {
+                            set(&mut self.doc, "wetness", on.then(|| json!(if env.wet > 0.0 { round(env.wet as f64) } else { 0.8 })), true);
+                        }
+                        let mut wet = env.wet;
+                        style::rest(ui);
+                        if ui.add_enabled(on, egui::Slider::new(&mut wet, 0.0..=1.0)).on_hover_text(tip).changed() {
+                            set(&mut self.doc, "wetness", Some(json!(round(wet as f64))), false);
+                        }
+                    });
+                });
             });
         });
         style::section(ui, "env haze", "Haze", true, |ui| {

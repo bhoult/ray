@@ -211,6 +211,8 @@ pub const ENVIRONMENT: &[(&str, &str)] = &[
     ("haze_top", "The height the haze reaches up to, metres (none: everywhere)."),
     ("haze_color", "[r, g, b]: the share of each colour the haze scatters (white)."),
     ("clouds", "The sky's cloud cover, 0 to 1 (cloud objects are separate)."),
+    ("rain", "How hard it rains, 0 (the default: not at all) to 1 (a downpour; 0.2 a shower). It falls while the view or anything in it moves (on and on with the render setting animate_water; otherwise it hangs still as the picture settles), not under roofs, rings puddles and open water, greys the sky, thickens the air, wets the ground (wetness) and is heard."),
+    ("wetness", "How wet what lies under the open sky is, 0 to 1: it darkens and shines, with puddles from about 0.5 up; dry under roofs and trees. Not given: as wet as the rain makes it. 0.8 with no rain: a street after it."),
     ("sun_color", "[r, g, b] of the sunlight."),
     ("sky_zenith", "[r, g, b] of the sky straight up."),
     ("sky_horizon", "[r, g, b] of the sky at the horizon."),

@@ -115,6 +115,12 @@ pub struct EnvDef {
     pub haze_color: Option<[f32; 3]>,
     /// cloud cover 0..1 (0 = clear)
     pub clouds: Option<f32>,
+    /// how wet what lies open to the sky is, 0..1 (0 = dry; not given: as
+    /// wet as its `rain` makes it)
+    pub wetness: Option<f32>,
+    /// how hard it rains, 0..1 (0 = not at all, the default): the sky greys
+    /// and the air thickens with it
+    pub rain: Option<f32>,
     /// multiplies the sun's brightness (default 1)
     pub sun_level: Option<f32>,
     /// multiplies the sky's fill light (default 1)

@@ -297,6 +297,10 @@ pub struct Env {
     pub moon: f32,
     /// how much of the starry sky shows over the day sky (time of day)
     pub night: f32,
+    /// how wet what lies open to the sky is, and how hard it rains, 0..1
+    /// (render/weather.rs)
+    pub wet: f32,
+    pub rain: f32,
 }
 
 struct Preset {
@@ -1341,6 +1345,17 @@ fn preset_of(e: &json::EnvDef) -> Result<&'static Preset, String> {
 pub struct EnvBase {
     pub sun: (f32, f32),
     pub colours: [Vec3; 4],
+    /// the fog and the cloud cover before rain adds to them
+    pub fog: f32,
+    pub clouds: f32,
+}
+
+fn fog_of(e: &json::EnvDef, p: &Preset) -> f32 {
+    e.fog_density.unwrap_or(p.fog).max(0.0)
+}
+
+fn clouds_of(e: &json::EnvDef, p: &Preset) -> f32 {
+    e.clouds.unwrap_or(p.clouds).clamp(0.0, 1.0)
 }
 
 /// The base settings of an `environment` (the JSON object), with the
@@ -1356,7 +1371,7 @@ pub fn env_base(v: &serde_json::Value) -> Option<EnvBase> {
         sun_angles(Vec3::from_array(e.sun_direction.unwrap_or(p.sun_dir)).normalize())
     };
     let v = |o: Option<[f32; 3]>, d: [f32; 3]| Vec3::from_array(o.unwrap_or(d));
-    Some(EnvBase { sun, colours: [v(e.sky_zenith, p.sky_zen), v(e.sky_horizon, p.sky_hor), v(e.fog_color, p.fog_col), v(e.ambient, p.amb_col)] })
+    Some(EnvBase { sun, colours: [v(e.sky_zenith, p.sky_zen), v(e.sky_horizon, p.sky_hor), v(e.fog_color, p.fog_col), v(e.ambient, p.amb_col)], fog: fog_of(&e, p), clouds: clouds_of(&e, p) })
 }
 
 fn compile_env(def: &SceneDef) -> Result<Env, String> {
@@ -1391,11 +1406,11 @@ fn compile_env(def: &SceneDef) -> Result<Env, String> {
         sky_zen: v(e.sky_zenith, p.sky_zen),
         sky_hor: v(e.sky_horizon, p.sky_hor),
         fog_col: v(e.fog_color, p.fog_col) * sky_light,
-        fog: e.fog_density.unwrap_or(p.fog).max(0.0),
+        fog: fog_of(e, p),
         haze: e.haze_density.unwrap_or(0.0).max(0.0),
         haze_top: e.haze_top.unwrap_or(HAZE_FAR).min(HAZE_FAR),
         haze_col: v(e.haze_color, [1.0; 3]).max(Vec3::ZERO),
-        clouds: e.clouds.unwrap_or(p.clouds).clamp(0.0, 1.0),
+        clouds: clouds_of(e, p),
         ambient,
         sky,
         daylight: sun_level.max(ambient * sky_light),
@@ -1404,11 +1419,48 @@ fn compile_env(def: &SceneDef) -> Result<Env, String> {
         moon_dir: -sun_dir,
         moon: 0.0,
         night: 0.0,
+        wet: 0.0,
+        rain: 0.0,
     };
     if let Some(h) = e.time_of_day {
         time_of_day(&mut env, h, e, sun_level, sky_light);
     }
+    env.rain = unit_of(e.rain.unwrap_or(0.0));
+    // (rain wets the ground: half a drizzle does)
+    env.wet = unit_of(e.wetness.unwrap_or((env.rain * 4.0).min(0.5 + 0.5 * env.rain)));
+    if env.rain > 0.0 {
+        overcast(&mut env);
+    }
     Ok(env)
+}
+
+/// A share out of a scene file, 0 to 1.
+fn unit_of(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// The sky and the air of its rain: clouds close over, the sun, the moon
+/// and the stars go behind them, the sky and its light turn grey (as bright
+/// about as the sun's part spread over it leaves them), and far things fade
+/// into the rain between. A few drops (under a tenth) change little: rain in
+/// sunshine; from about a half the sky is shut.
+fn overcast(env: &mut Env) {
+    let r = env.rain;
+    let shut = smooth(0.0, 0.55, r);
+    let grey = |c: Vec3, k: f32, level: f32| {
+        let l = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+        (c + (Vec3::new(0.95, 0.99, 1.06) * l - c) * k) * (1.0 + (level - 1.0) * k)
+    };
+    env.clouds += (1.0 - env.clouds) * shut;
+    env.sky_zen = grey(env.sky_zen, shut * 0.85, 0.9);
+    env.sky_hor = grey(env.sky_hor, shut * 0.85, 0.72);
+    env.fog_col = grey(env.fog_col, shut * 0.85, 0.72);
+    env.amb_col = grey(env.amb_col, shut * 0.85, 1.0);
+    env.sun_col = env.sun_col * (1.0 - 0.95 * shut);
+    env.glow_col = env.glow_col * (1.0 - shut);
+    env.moon *= 1.0 - shut;
+    env.night *= 1.0 - shut;
+    env.fog += 0.009 * r;
 }
 
 /// Smoothstep from `a` to `b`.

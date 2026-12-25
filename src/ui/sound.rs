@@ -9,7 +9,7 @@ use super::physics::{Heard, Other};
 use super::{App, emitter};
 use crate::audio::family::Family;
 use crate::audio::out::Player;
-use crate::audio::synth::{Beds, Cmd, FIRES, Place, RUBS, Rub, Sound, Synth};
+use crate::audio::synth::{Beds, Cmd, FIRES, Place, RUBS, Rain, Rub, Sound, Synth};
 use crate::audio::wav::Wav;
 use crate::math::Vec3;
 use crate::render::trace::{Ray, intersect};
@@ -482,6 +482,17 @@ fn look(scene: &Scene) -> (Vec<Fire>, bool) {
     (fires, green)
 }
 
+/// The rain as it is heard: `fall`, how hard it rains; on `wet` ground there
+/// are puddles, and water (the ears so far above it) is louder, the nearer;
+/// `over`: what is overhead, if anything, which keeps it off, all of it
+/// where the place is `closed` in and a part of it under a tree or an
+/// awning, and rings if it is metal.
+fn rain_heard(fall: f32, wet: f32, above_water: Option<f32>, over: Option<Family>, closed: f32) -> Rain {
+    let near = above_water.map_or(0.0, |up| if up < 0.0 { 1.0 } else { 1.0 / (1.0 + up / 5.0) });
+    let roof = if over.is_some() { 0.3 + 0.7 * closed } else { 0.0 };
+    Rain { fall, water: near.max(wet * 0.25), metal: if over == Some(Family::Metal) { 1.0 } else { 0.0 }, roof }
+}
+
 /// How far something stands between the ears and a fire (not the fire, nor
 /// the logs it burns on: it hid itself from whoever was small beside it).
 fn fire_wall(scene: &Scene, settings: &Settings, ears: &Ears, fire: &Fire) -> f32 {
@@ -555,7 +566,7 @@ impl App {
         self.game.as_ref().map_or(1.0, |g| (g.height / super::game::HUMAN).clamp(0.02, 50.0) as f32)
     }
 
-    /// The place: wind, water, the night, fires, and how closed in it is.
+    /// The place: wind, water, rain, the night, fires, and how closed in it is.
     fn sound_beds(&mut self, dt: f32) -> Beds {
         let cam = self.view_cam();
         let now = self.now();
@@ -594,6 +605,10 @@ impl App {
                 let up = (y - level).abs();
                 beds.sea = (0.35 + 0.65 * self.scene.wave_height.min(1.5)).min(1.0) / (1.0 + up / 14.0) * if beds.under { 0.5 } else { 1.0 };
             }
+        }
+        if env.rain > 0.0 {
+            let over = pick_ray(&self.scene, &cam, &self.settings, cam.pos, Vec3::Y).and_then(|p| self.scene.objects.get(p.object as usize).map(|o| family_at(&self.scene, o, p.point)));
+            beds.rain = rain_heard(env.rain, env.wet, self.scene.water.map(|(level, _)| y - level), over, closed);
         }
         if beds.under {
             (beds.wind, beds.night) = (0.0, 0.0);
@@ -960,6 +975,13 @@ mod tests {
             ("wind", 12, &|_| Beds { wind: 0.6, ..Default::default() }, &none),
             ("sea", 20, &|_| Beds { sea: 0.8, ..Default::default() }, &none),
             ("under-water", 10, &|_| Beds { sea: 0.5, under: true, ..Default::default() }, &none),
+            ("drizzle", 10, &|_| Beds { rain: Rain { fall: 0.15, ..Default::default() }, ..Default::default() }, &none),
+            ("rain", 12, &|_| Beds { rain: Rain { fall: 0.5, water: 0.2, ..Default::default() }, ..Default::default() }, &none),
+            ("downpour", 12, &|_| Beds { rain: Rain { fall: 1.0, water: 0.2, ..Default::default() }, ..Default::default() }, &none),
+            ("rain-on-water", 12, &|_| Beds { rain: Rain { fall: 0.5, water: 1.0, ..Default::default() }, ..Default::default() }, &none),
+            ("rain-tin-roof", 12, &|_| Beds { rain: Rain { fall: 0.6, water: 0.0, metal: 1.0, roof: 0.4 }, ..Default::default() }, &none),
+            // (out of the rain into a house and back)
+            ("rain-indoors", 14, &|t| Beds { rain: Rain { fall: 0.6, roof: if (4.0..10.0).contains(&t) { 1.0 } else { 0.0 }, ..Default::default() }, room: if (4.0..10.0).contains(&t) { 0.8 } else { 0.0 }, ..Default::default() }, &none),
             ("breeze", 12, &|_| Beds { wind: 0.2, ..Default::default() }, &none),
             ("night", 12, &|_| Beds { night: 0.8, ..Default::default() }, &none),
             ("campfire-at-night", 12, &|_| Beds { night: 0.8, wind: 0.15, fires: [Place { gain: 0.8, pan: 0.0, wall: 0.0 }, Place::default(), Place::default()], ..Default::default() }, &none),

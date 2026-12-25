@@ -63,7 +63,7 @@ headless options:
   --set JSON          render settings, e.g. '{\"ao\": false, \"max_steps\": 96}'
   --bench             print the time of every frame
   --device D          gpu+cpu sharing (both, the default), gpu or cpu
-  --time T            the water's clock (its waves as at T seconds) and the stars' twinkle (RAY_TEST_RIPPLES=
+  --time T            the water's clock (its waves and the rain as at T seconds) and the stars' twinkle (RAY_TEST_RIPPLES=
                       x,z,age,height;... adds ripples)
   --sound FILE.wav    with --drop: what the fall sounds like from the camera
   --drop N[,H]        drop object N from H metres (default 2) above where it is, let

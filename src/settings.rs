@@ -181,7 +181,8 @@ pub struct Settings {
     /// picture of the view's own size (render/temporal.rs): what stands
     /// still turns sharp, edges are smooth
     pub motion_gather: bool,
-    /// water waves move (the picture never settles while there is water)
+    /// water waves move, and rain falls on and on (the picture never settles
+    /// while there is either)
     pub animate_water: bool,
     // ---- post: no accumulation restart
     pub exposure: f32,

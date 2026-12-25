@@ -670,6 +670,8 @@ pub fn build(
     let _ = writeln!(generated, "\nconst HAS_NURBS: bool = {nurbs};");
     // and the haze's (its shadow rays inline the scene's distance once more)
     let _ = writeln!(generated, "const HAS_HAZE: bool = {};", scene.env.haze > 0.0);
+    // and the weather's (weather.rs: a ray up from wet ground, and from rain)
+    let _ = writeln!(generated, "const HAS_WET: bool = {};\nconst HAS_RAIN: bool = {};", scene.env.wet > 0.0, scene.env.rain > 0.0);
 
     // ---- terrains (shared maps are uploaded once)
     let mut terrains: Vec<Arc<crate::scene::terrain::Terrain>> = Vec::new();
