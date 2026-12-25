@@ -344,20 +344,22 @@ pub fn row<R>(ui: &mut egui::Ui, name: &str, tip: &str, add: impl FnOnce(&mut eg
     r
 }
 
-/// The most decimals of a slider's number: one that runs over decades wrote
-/// its zero as 0.000000.
-fn decimals<N: egui::emath::Numeric>() -> usize {
-    if N::INTEGRAL { 0 } else { 4 }
+/// A slider's number as text: a zero with four decimals at most, where one
+/// that runs over decades wrote it 0.000000. (The text alone: egui's own limit
+/// on the decimals rounds the value too, each time the slider is drawn, and
+/// calls that a change: an edit no one made.)
+fn number(v: f64, decimals: RangeInclusive<usize>) -> String {
+    egui::emath::format_with_decimals_in_range(v, (*decimals.start()).min(4)..=*decimals.end())
 }
 
 /// A bounded number: a slider with its value box.
 pub fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, name: &str, tip: &str, v: &mut N, range: RangeInclusive<N>, log: bool) -> bool {
-    row(ui, name, tip, |ui| ui.add(egui::Slider::new(v, range).logarithmic(log).max_decimals(decimals::<N>())).on_hover_text(tip).changed())
+    row(ui, name, tip, |ui| ui.add(egui::Slider::new(v, range).logarithmic(log).custom_formatter(number)).on_hover_text(tip).changed())
 }
 
 /// `slider`, greyed out unless `on`.
 pub fn slider_if<N: egui::emath::Numeric>(ui: &mut egui::Ui, on: bool, name: &str, tip: &str, v: &mut N, range: RangeInclusive<N>, log: bool) -> bool {
-    row(ui, name, tip, |ui| ui.add_enabled(on, egui::Slider::new(v, range).logarithmic(log).max_decimals(decimals::<N>())).on_hover_text(tip).changed())
+    row(ui, name, tip, |ui| ui.add_enabled(on, egui::Slider::new(v, range).logarithmic(log).custom_formatter(number)).on_hover_text(tip).changed())
 }
 
 /// A switch.
@@ -462,6 +464,28 @@ mod tests {
             })
             .collect();
         assert!(widths.iter().all(|w| *w == widths[0]) && widths[0] >= 300.0, "{widths:?}");
+    }
+
+    /// A slider that is only looked at leaves its value as it is, however
+    /// fine, and says nothing changed; its zero is written short.
+    #[test]
+    fn a_slider_drawn_is_no_edit() {
+        let ctx = egui::Context::default();
+        let (mut fine, mut whole, mut touched) = (0.000_123_45f32, 7u32, false);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    props(ui, "rows", |ui| {
+                        touched |= slider(ui, "fine", "", &mut fine, 0.0..=0.05, true);
+                        touched |= slider_if(ui, false, "greyed out", "", &mut fine, 0.0..=0.05, true);
+                        touched |= slider(ui, "whole", "", &mut whole, 0..=16, false);
+                    });
+                });
+            });
+        }
+        assert_eq!((fine, whole, touched), (0.000_123_45, 7, false));
+        assert_eq!((number(0.0, 6..=15), number(0.0, 2..=15), number(4.0, 0..=0)), ("0.0000".into(), "0.00".into(), "4".into()));
+        assert_eq!(number(0.000_123_45, 6..=15), "0.00012345");
     }
 
     /// Text of every kind can be read on every surface it stands on: 4.5 to

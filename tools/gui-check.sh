@@ -650,17 +650,21 @@ if [ "$(echo "$views" | wc -l)" = 1 ] && [ "$(echo "$views" | awk '{print $1}')"
 # the object list by keys, from its end: the last but one is deleted
 input next saves/cornell.json 100 "20:PageUp;35:PageUp;50:Delete;70:Ctrl+Z"
 if grep -q "test: undone: delete glass ball" "$tmp/in-next.log"; then pass "Page Up and Page Down go through the object list"; else fail "Page Up and Page Down go through the object list: $(grep -E 'test: (undone|after Delete)' "$tmp/in-next.log" | cut -c1-160 | tr '\n' ' ')"; fi
+# and by name in the palette
+input byname saves/cornell.json 120 "20:Ctrl+K;35:=select glass;50:Enter;70:Delete;90:Ctrl+Z"
+if grep -q "test: undone: delete glass ball" "$tmp/in-byname.log"; then pass "an object is selected by its name in the palette"; else fail "an object is selected by its name in the palette: $(grep -E 'test: (undone|after Delete)' "$tmp/in-byname.log" | cut -c1-160 | tr '\n' ' ')"; fi
 # a new scene: from the scene browser; a shape a click away; its first save
 # asks for a name (in a folder of its own: where the click missed, Ctrl+S
 # would save the scene that is open)
 mkdir -p "$tmp/fresh"
 printf '{ "objects": [{ "type": "sphere" }, { "type": "box" }, { "type": "cone" }] }\n' > "$tmp/fresh/mine.json"
 (cd "$tmp/fresh" && md5sum ./*.json) > "$tmp/fresh.md5"
-input new "$tmp/fresh/mine.json" 210 "20:Ctrl+O;40:@New scene;65:@sphere;90:Ctrl+S;115:Escape;135:Ctrl+N;155:Ctrl+N"
+input new "$tmp/fresh/mine.json" 260 "20:Ctrl+O;40:@New scene;65:@sphere;90:Ctrl+S;115:Escape;135:Ctrl+N;155:Ctrl+N;180:Ctrl+K;195:=recover unsaved;215:Enter"
 said new "@New scene" "scene untitled.json, 1 objects.*browser closed.*unsaved false" "a new scene is begun from the scene browser"
 said new @sphere "2 objects.*unsaved true" "with the first shapes a click away"
 said new Ctrl+S "browser in fresh on 'untitled.json'" "its first save asks for a name"
 if grep -F "test: after Ctrl+N:" "$tmp/in-new.log" | head -1 | grep -q "2 objects" && grep -F "test: after Ctrl+N:" "$tmp/in-new.log" | tail -1 | grep -q "1 objects"; then pass "New scene asks twice over unsaved edits"; else fail "New scene asks twice over unsaved edits: $(grep -F 'after Ctrl+N' "$tmp/in-new.log" | cut -c1-120 | tr '\n' ' ')"; fi
+said new Enter "scene untitled.json, 2 objects.*unsaved true" "and a new scene left without a name can be recovered"
 if (cd "$tmp/fresh" && md5sum --quiet -c "$tmp/fresh.md5" && [ "$(ls)" = mine.json ]) >/dev/null 2>&1; then pass "and no file is written for it unasked"; else fail "and no file is written for it unasked: $(ls "$tmp/fresh" | tr '\n' ' ')"; fi
 input esc saves/cornell.json 130 "20:Ctrl+O;40:@bonsai.json;60:Ctrl+K;80:Escape;100:Escape"
 said esc Ctrl+K "browser in saves.*palette ''" "the palette opens over the browser"
