@@ -916,7 +916,7 @@ impl Game {
         let onward = unit(sub(end, start));
         let onward = unit([onward[0], 0.0, onward[2]]);
         let down = self.grounded && self.over == 0.0 && self.vel[1] <= 0.0 && self.power == 0.0 && moved > 1e-3 * want && moved > 0.0;
-        let floor = floor || down && [1.0, 1.4].iter().any(|k| step_below(probe, add(self.feet, scale(onward, k * r)), h));
+        let floor = floor || down && way_down(probe, self.feet, h, onward);
         self.over = if floor || moved < 1e-3 * want { 0.0 } else { (self.over - moved).max(0.0) };
         let stood = std::mem::replace(&mut self.grounded, self.vel[1] <= 0.0 && (floor || self.over > 0.0));
         if stood && !self.grounded {
@@ -958,9 +958,14 @@ impl Game {
                 }
             } else if gap > 2e-3 * r && down {
                 // (over an edge: round it as a wheel rolls, unless the way
-                // goes up again just ahead)
-                let most = 1.3 * moved;
-                self.feet[1] -= lower(probe, add(self.feet, scale(onward, 0.5 * r)), h, most).min(lower(probe, self.feet, h, most));
+                // goes up again just ahead; a wall there is no way up)
+                let (most, ahead) = (1.3 * moved, add(self.feet, scale(onward, 0.5 * r)));
+                let here = lower(probe, self.feet, h, most).unwrap_or(0.0);
+                self.feet[1] -= match lower(probe, ahead, h, most) {
+                    Some(there) => there.min(here),
+                    None if step_above(probe, ahead, h) => 0.0,
+                    None => here,
+                };
             }
         } else {
             self.on = None;
@@ -1053,29 +1058,63 @@ pub fn ledge(probe: &mut Probe, f: D3, h: f64, dir: D3) -> Option<f64> {
 }
 
 /// How far straight down a body (feet `f`, `h` tall) can go before its foot
-/// is on something, at most `most` (to a thousandth of that; nothing where
-/// it is in something already).
-fn lower(probe: &mut Probe, f: D3, h: f64, most: f64) -> f64 {
+/// is on something, at most `most` (to a thousandth of that); None where it
+/// is in something already.
+fn lower(probe: &mut Probe, f: D3, h: f64, most: f64) -> Option<f64> {
     let r = RADIUS * h;
     if probe.dist(&[centres(f, h)[0]], 4.0 * r)[0] < 0.995 * r {
-        return 0.0;
+        return None;
     }
     let (mut free, mut part) = (0.0, most / 8.0);
     for _ in 0..3 {
         let down: [f64; 8] = std::array::from_fn(|i| free + part * (i + 1) as f64);
         let d = probe.dist(&down.map(|t| centres([f[0], f[1] - t, f[2]], h)[0]), 4.0 * r);
-        let Some(i) = d.iter().position(|&d| d < 0.995 * r) else { return down[7] };
+        let Some(i) = d.iter().position(|&d| d < 0.995 * r) else { return Some(down[7]) };
         (free, part) = (free + part * i as f64, part / 8.0);
     }
-    free
+    Some(free)
+}
+
+/// Whether there is something to stand on just ahead (`dir`, level) of a
+/// body at `f`, no farther down than a step: a little over its breadth away,
+/// or as far as it gets where a wall is nearer than that.
+fn way_down(probe: &mut Probe, f: D3, h: f64, dir: D3) -> bool {
+    let r = RADIUS * h;
+    let at = |a: f64| add(f, scale(dir, a * r));
+    if [1.0, 1.4].iter().any(|k| step_below(probe, at(*k), h)) {
+        return true;
+    }
+    let (mut free, mut part) = (0.0, 0.125);
+    for _ in 0..2 {
+        let on: [f64; 8] = std::array::from_fn(|i| free + part * (i + 1) as f64);
+        let d = probe.dist(&on.map(|a| centres(at(a), h)[0]), 4.0 * r);
+        let Some(i) = d.iter().position(|&d| d < 0.995 * r) else { return false };
+        (free, part) = (free + part * i as f64, part / 8.0);
+    }
+    step_below(probe, at(free), h)
 }
 
 /// Whether there is something to stand on below a body at `f`, no farther
-/// down than a step.
+/// down than a step. (Where it would be in something, only what it could
+/// step up onto counts: a wall there was taken for a floor, and off an edge
+/// toward one, or along the wall of a shaft, it walked on nothing.)
 fn step_below(probe: &mut Probe, f: D3, h: f64) -> bool {
     let most = 1.02 * STEP * h;
-    let t = lower(probe, f, h, most);
-    t < 0.999 * most && ground(probe, [f[0], f[1] - t, f[2]], h)
+    match lower(probe, f, h, most) {
+        Some(t) => t < 0.999 * most && ground(probe, [f[0], f[1] - t, f[2]], h),
+        None => step_above(probe, f, h),
+    }
+}
+
+/// Whether what a body at `f` would be in is something it can stand on, no
+/// farther up than a step: the far side of a gap that it has sunk into a
+/// little on its way across.
+fn step_above(probe: &mut Probe, f: D3, h: f64) -> bool {
+    let up = STEP * h;
+    let top = [f[0], f[1] + up, f[2]];
+    let Some(t) = lower(probe, top, h, up) else { return false };
+    let on = [f[0], top[1] - t, f[2]];
+    ground(probe, on, h) && probe.normal(centres(on, h)[0], 0.05 * RADIUS * h, 4.0 * RADIUS * h)[1] > 0.7
 }
 
 /// The feet of a body `h` tall whose eye is at `eye`.
@@ -1937,6 +1976,85 @@ mod tests {
             })
         };
         assert!([1, 2, 3, 5, 8].iter().all(|f| twice(*f) == twice(0)), "a second jump in the air: {:?} m, one jump {}", [1, 2, 3, 5, 8].map(twice), twice(0));
+    }
+
+    /// Something it cannot stand on is no floor for it because it is close
+    /// ahead: off an edge toward a wall it falls, and off a shelf along the
+    /// wall of a round shaft. A gap it strides over it does not fall into,
+    /// and down stairs it walks to the foot, a wall right behind that or not.
+    #[test]
+    fn a_wall_ahead_is_no_floor() {
+        const GO: Input = Input { forward: 1.0, ..IDLE };
+        let mut wrong = Vec::new();
+        // a platform 5 m up, its edge at z 0, and a wall beyond
+        for gap in [0.8, 0.9, 1.0, 1.2, 3.0] {
+            let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [8, 5, 6], "position": [0, 2.5, 3] }, { "type": "box", "size": [8, 20, 1], "position": [0, 10, -gap - 0.5] }]));
+            let mut g = spawn(&sc, [0.0, 5.0 + 1.656, 1.0]);
+            let mut on_air = 0;
+            for _ in 0..240 {
+                run(&sc, &mut g, 0.0, GO, 1.0 / 60.0);
+                on_air += (g.grounded && g.feet[2] < -0.25 && g.feet[1] > 0.02) as usize;
+            }
+            if on_air > 0 {
+                wrong.push(format!("a wall {gap} m off: {on_air} frames standing on nothing"));
+            }
+            assert!(g.grounded && g.feet[1] < 0.02, "a wall {gap} m off: at {:?}", g.feet);
+        }
+        // a round shaft with a shelf in a quarter of it, 5 m up
+        for wide in [1.0, 1.3, 1.6, 3.0] {
+            let mut all = vec![serde_json::json!({ "type": "plane" }), serde_json::json!({ "type": "box", "size": [wide + 1.0, 5, wide + 1.0], "position": [0.5 * (wide + 1.0), 2.5, 0.5 * (wide + 1.0)] })];
+            for k in 0..48 {
+                let a = (7.5 * k as f64).to_radians();
+                all.push(serde_json::json!({ "type": "box", "size": [0.14 * (wide + 1.0), 12, 1], "position": [(wide + 0.5) * a.cos(), 6, (wide + 0.5) * a.sin()], "rotation": [0, 90.0 - 7.5 * k as f64, 0] }));
+            }
+            let sc = scene(serde_json::Value::Array(all));
+            let (s, c) = 60f64.to_radians().sin_cos();
+            let mut g = spawn(&sc, [(wide - 0.37) * c, 5.0 + 1.656, (wide - 0.37) * s]);
+            assert!(g.grounded && (g.feet[1] - 5.0).abs() < 0.01, "should start on the shelf: {:?}", g.feet);
+            let mut fell = None;
+            for f in 0..240 {
+                // (on round along the wall)
+                let at = g.feet[2].atan2(g.feet[0]);
+                run(&sc, &mut g, (std::f64::consts::PI - at) as f32, GO, 1.0 / 60.0);
+                assert!(g.feet[0].hypot(g.feet[2]) < wide, "out of the shaft: {:?}", g.feet);
+                if g.feet[1] < 0.02 {
+                    fell = Some(f);
+                    break;
+                }
+            }
+            if fell.is_none() {
+                wrong.push(format!("a shaft of {wide} m: after 4 s it hangs at {:.2?}", g.feet));
+            }
+        }
+        // over a gap between two platforms as high, or nearly
+        for (gap, up) in [(0.2, 0.0), (0.4, 0.0), (0.5, 0.0), (0.3, 0.1), (0.3, -0.1)] {
+            let sc = scene(serde_json::json!([{ "type": "plane" }, { "type": "box", "size": [8, 5, 6], "position": [0, 2.5, 3] }, { "type": "box", "size": [8, 5, 6], "position": [0, 2.5 + up, -3.0 - gap] }]));
+            let mut g = spawn(&sc, [0.0, 5.0 + 1.656, 1.0]);
+            run(&sc, &mut g, 0.0, IDLE, 0.2);
+            for run_ in [false, true] {
+                let w = frames(&sc, &mut g, 0.0, Input { run: run_, ..GO }, 40, 60.0);
+                let air = w.iter().filter(|f| !f.3 || f.0[1] < 4.7).count();
+                if air > 0 {
+                    wrong.push(format!("over a gap of {gap} m, {up} up, run {run_}: {air} frames in the air, at {:.2?}", g.feet));
+                }
+            }
+        }
+        // down three steps to a landing with a wall behind it
+        for deep in [0.75, 0.9, 1.1, 2.0] {
+            let mut all = vec![serde_json::json!({ "type": "plane" }), serde_json::json!({ "type": "box", "size": [4, 4, 1], "position": [0, 2, -deep - 0.5] })];
+            for k in 1..=3 {
+                all.push(serde_json::json!({ "type": "box", "size": [4, 0.17 * k as f64, 6], "position": [0, 0.085 * k as f64, 3.0 + 0.28 * (k - 1) as f64] }));
+            }
+            let sc = scene(serde_json::Value::Array(all));
+            let mut g = spawn(&sc, [0.0, 0.51 + 1.656, 2.0]);
+            run(&sc, &mut g, 0.0, IDLE, 0.2);
+            let w = frames(&sc, &mut g, 0.0, GO, 120, 60.0);
+            let air = w.iter().filter(|f| !f.3).count();
+            if g.feet[1] > 0.01 || air > 0 {
+                wrong.push(format!("a landing of {deep} m: ends at {:.2?}, {air} frames in the air", g.feet));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// A frame of no time (a recording that draws every frame whole has many
