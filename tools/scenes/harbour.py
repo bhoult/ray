@@ -553,13 +553,23 @@ def candle(x, y, z):
     return cylinders("candle", [(0.06, 0.06, 0.015, 0, "brass"), (0.018, 0.018, 0.14, 0.015, "candle wax"), (0.012, 0.001, 0.045, 0.16, "candlelight")], [x, y, z], 0.4)
 
 
+# (barrels lying three, two and one, as they came to rest when dropped: drawn
+# up exactly they rolled a hand's breadth at the first touch)
+PILE = [
+    ([-3.001, 1.088, -20.229], [85.6, -2.9, 0.0]),
+    ([-2.264, 1.088, -20.229], [86.3, -1.1, -6.5]),
+    ([-1.456, 1.099, -20.229], [84.2, 0.2, -22.0]),
+    ([-2.627, 1.677, -20.274], [87.5, 2.6, -3.4]),
+    ([-1.861, 1.648, -20.279], [82.6, 2.8, 34.9]),
+    ([-2.227, 2.230, -20.337], [81.4, -0.4, -21.4])
+]
 loose = [
     # crates and barrels by the stair, in the way of nobody
     crate(-6.2, QUAY, 1.35, 0.8, 4, 34), crate(-6.15, QUAY + 0.8, 1.3, 0.6, -14, 16), crate(-5.3, QUAY, 1.5, 0.6, 21, 16), barrel(-6.3, QUAY, 2.5),
     # on the quay between the boat and the houses
     crate(-1.35, QUAY, -4.3, 0.7, 8), crate(-1.3, QUAY, -5.3, 0.7, -5), crate(-1.33, QUAY + 0.7, -4.8, 0.7, 3), barrel(-1.4, QUAY, -6.4), barrel(-2.15, QUAY, -6.1),
     # a shot at these sends them over the edge
-    *[barrel(-3.0 + 0.702 * i, QUAY, -20.2, [90, 0, 0]) for i in range(3)], *[barrel(-3.0 + 0.351 + 0.702 * i, QUAY + 0.6078, -20.2, [90, 0, 0]) for i in range(2)], barrel(-3.0 + 0.702, QUAY + 1.2156, -20.2, [90, 0, 0]),
+    *[{**barrel(0, 0, 0), "position": p, "rotation": q} for p, q in PILE],
     # a wall of crates on the mole
     *[crate(9.0 + 0.72 * i, QUAY, -36.9, 0.7, 0, 18) for i in range(4)], *[crate(9.36 + 0.72 * i, QUAY + 0.7, -36.9, 0.7, 0, 18) for i in range(3)], *[crate(9.72 + 0.72 * i, QUAY + 1.4, -36.9, 0.7, 0, 18) for i in range(2)],
     # the tavern's
@@ -579,7 +589,7 @@ for shelf in (0.84, 1.29, 1.74):
         x += 0.24
 loose += [
     # a hand cart with a crate on it, its handles on the ground toward the stair
-    {"name": "hand cart", "type": "union", "position": r([-4.4, QUAY, -9.6], 3), "rotation": [0, 24, 0], "mass": 34, "friction": 0.18, "material": "cart wood", "children": [
+    {"name": "hand cart", "type": "union", "position": [-4.395, 0.722, -9.590], "rotation": [-2.4, 24.1, 0.1], "mass": 34, "friction": 0.18, "material": "cart wood", "children": [
         {"type": "box", "size": [0.95, 0.07, 1.6], "position": [0, 0.62, 0]},
         {"type": "mirror", "axes": "x", "child": {"type": "union", "children": [
             {"type": "box", "size": [0.05, 0.3, 1.6], "position": [0.47, 0.78, 0]},
@@ -705,7 +715,7 @@ objects.append(group("woodpile", wood))
 
 MATERIALS = {
     "tavern plaster": {"color": [0.84, 0.7, 0.5], "color2": [0.72, 0.58, 0.4], "texture": "noise", "texture_scale": 1.3, "roughness": 0.92, "space": "world"},
-    "tavern flagstones": {"color": [0.34, 0.31, 0.28], "color2": [0.17, 0.155, 0.14], "texture": "bricks", "texture_scale": 1.1, "roughness": 0.72, "bump": 0.4, "space": "world"},
+    "tavern flagstones": {"color": [0.33, 0.27, 0.21], "color2": [0.16, 0.13, 0.1], "texture": "bricks", "texture_scale": 1.7, "roughness": 0.72, "bump": 0.4, "space": "world"},
     "oak floorboards": {"color": [0.36, 0.24, 0.135], "color2": [0.27, 0.175, 0.095], "texture": "stripes", "texture_scale": 4.6, "sharpness": 8, "roughness": 0.72},
     "oak stairs": {"color": [0.4, 0.26, 0.14], "color2": [0.28, 0.17, 0.09], "texture": "wood", "texture_scale": 2, "roughness": 0.72},
     "oak rail": {"color": [0.3, 0.19, 0.1], "color2": [0.2, 0.12, 0.06], "texture": "wood", "texture_scale": 2.5, "roughness": 0.7},

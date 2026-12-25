@@ -2355,11 +2355,13 @@ mod tests {
             let gap = |g: &Game| (to[0] - g.feet[0]).hypot(to[1] - g.feet[2]);
             let (swim, near) = (leg["swim"] == true, leg["near"].as_f64().unwrap_or(0.3));
             let input = Input { forward: 1.0, run: leg["run"] == true, ..IDLE };
+            // (under water it swims the way it looks)
+            let pitch = leg["look"].as_f64().unwrap_or(0.0).to_radians() as f32;
             // (as long as it takes at an easy pace, and a while more)
             let mut left = gap(&g) / if swim { 0.8 } else { 1.7 } + 2.5;
             while gap(&g) > near && left > 0.0 {
                 let yaw = (g.feet[0] - to[0]).atan2(g.feet[2] - to[1]) as f32;
-                run_in(&sc, &mut g, (yaw, 0.0), input, 1.0 / 60.0, G, Some(&calm));
+                run_in(&sc, &mut g, (yaw, pitch), input, 1.0 / 60.0, G, Some(&calm));
                 track += &format!("{:.3},{:.3},{:.3}\n", g.feet[0], g.feet[1], g.feet[2]);
                 left -= 1.0 / 60.0;
             }
