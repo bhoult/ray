@@ -840,10 +840,18 @@ pub fn settle(m: &Measured, scene: &Scene, objects: &[Value], own: &[bool], s: &
             if !below {
                 continue;
             }
+            let down = out[j].map_or(0.0, |f| f.is);
+            // (the time for all is up, and there are as many pairs as there
+            // are of them times as many: by their boxes, into nothing)
+            if Instant::now() > time.all {
+                let room = bounds[j].map_or(0.0, |c| (b.min.y - (c.max.y - down)).max(0.0));
+                out[k] = Some(Found { is: out[k].map_or(room, |f| f.is.min(room)), known: false });
+                continue;
+            }
             // (one of them below it, by where that is now)
             let skip = |i: usize| m.scene.objects[i].doc_index != j;
             let parts = |i: usize, _: &Aabb| if m.scene.objects[..i].iter().any(|o| o.doc_index == j) { Vec::new() } else { m.cells[j].clone() };
-            let g = m.gap(s, k, &Floor { scene: &m.scene, skip: &skip, down: out[j].map_or(0.0, |f| f.is), parts: &parts }, time.until());
+            let g = m.gap(s, k, &Floor { scene: &m.scene, skip: &skip, down, parts: &parts }, time.until());
             out[k] = match (out[k], g) {
                 (Some(a), Some(b)) => Some(Found { is: a.is.min(b.is), known: a.known && b.known }),
                 (a, b) => a.or(b),

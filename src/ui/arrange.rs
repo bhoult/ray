@@ -939,6 +939,28 @@ mod tests {
         assert!(!r.known && (r.is.0 - 3.5).abs() < 1e-3 && (r.is.1 - 4.5).abs() < 1e-3, "{r:?}");
     }
 
+    /// Thousands one over the other are set down in the time there is, none
+    /// of them into the next.
+    #[test]
+    fn a_tall_column_is_set_down_in_time() {
+        let ground = json!([{ "type": "plane" }]);
+        let scene = Scene::from_value(&json!({ "objects": ground }), &mut TerrainCache::default()).unwrap();
+        let n = 4000;
+        let m = measured((0..n).map(|i| json!({ "type": "box", "size": [1, 1, 1], "position": [0, 2.0 + 1.5 * i as f64, 0] })).collect());
+        let t = Instant::now();
+        let time = Time { one: Duration::from_millis(250), all: Instant::now() + Duration::from_millis(500) };
+        let got = measure::settle(&m, &scene, ground.as_array().unwrap(), &[false], &Settings::default(), &time);
+        let took = t.elapsed().as_secs_f32();
+        println!("a column of {n}: {took:.2} s");
+        assert!(took < 5.0, "{took} s");
+        let mut top = 0.0;
+        for (i, g) in got.iter().enumerate() {
+            let low = 1.5 + 1.5 * i as f32 - g.unwrap().is;
+            assert!((low - top).abs() < 0.02, "the {i}th stands at {low}, on {top}");
+            top = low + 1.0;
+        }
+    }
+
     /// Each object of each scene in saves/ set down, one at a time: how long
     /// the window would stand still for it, and how many could not be
     /// measured in their time (those of the scenes named in RAY_SCENES, if any
@@ -974,6 +996,31 @@ mod tests {
                 }
             }
             println!("{name}: {n} objects, {:.1} ms each, {moved} would move, {about} only about; the longest {:.0} ms, {}", all / n.max(1) as f32, worst.0, worst.1);
+            // (and all of them at once: Ctrl + A, then Set down or Line up)
+            let places: Vec<Place> = (0..objects.len()).map(|t| (t, vec![])).filter(|p| several::movable(objects, p)).collect();
+            let own: Vec<bool> = scene.objects.iter().map(|o| several::movable(objects, &(o.doc_index, vec![]))).collect();
+            let t = Instant::now();
+            let Some(m) = Measured::of(&v, objects, places) else { continue };
+            let of = t.elapsed().as_secs_f32() * 1000.0;
+            let t = Instant::now();
+            let got = measure::settle(&m, &scene, objects, &own, &Settings::default(), &Time::from_now());
+            let down = t.elapsed().as_secs_f32() * 1000.0;
+            let (t, time) = (Instant::now(), Time::from_now());
+            let ends: Vec<_> = (0..m.places.len()).into_par_iter().map(|k| m.reach(&Settings::default(), k, 1, &time)).collect();
+            let up = t.elapsed().as_secs_f32() * 1000.0;
+            let about = |n: usize| format!("{n} only about");
+            println!("  at once: {of:.0} ms to compile them, set down {down:.0} ms, {}; lined up {up:.0} ms, {}", about(got.iter().flatten().filter(|g| !g.known).count()), about(ends.iter().flatten().filter(|f| !f.known).count()));
+            // (how far one reaches, by itself)
+            let mut most = (0.0f32, String::new());
+            for k in 0..m.places.len().min(200) {
+                let t = Instant::now();
+                let r = m.reach(&Settings::default(), k, 1, &Time::from_now());
+                let ms = t.elapsed().as_secs_f32() * 1000.0;
+                if ms > most.0 {
+                    most = (ms, format!("{} {r:?}", doc::label(&objects[m.places[k].0])));
+                }
+            }
+            println!("  the longest to line up {:.0} ms: {}", most.0, most.1);
         }
     }
 
