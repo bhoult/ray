@@ -9,7 +9,7 @@ Metres; the sea is at 0. The quay runs along z on the water's west side (its
 houses at x < -7 face +x), the mole along x closes the harbour at the far end,
 the lighthouse stands at its tip.
 """
-import math, random
+import json, math, random
 from common import write, r
 
 R = random.Random(5)
@@ -315,14 +315,15 @@ add_house("blue house", -26.9, 5.8, 5.4, "blue boards", "red tiles", 2, 2, {(1, 
 
 # ---- lamps: few that light their surroundings, each with a short reach
 def lamp(x, y, z, side=1, post=3.0):
-    """A quay lamp: a post, an arm toward `side` x and a lantern under it."""
+    """A quay lamp: a post, an arm toward `side` x and a lantern under it
+    (whose cap and base cast no shadow: they would keep its light in)."""
     return {"name": "quay lamp", "type": "union", "position": r([x, y, z], 3), "locked": True, "children": [
         {"type": "cylinder", "radius": 0.055, "height": post, "position": r([0, post / 2, 0]), "material": "black iron"},
         {"type": "cylinder", "radius": 0.11, "height": 0.35, "position": [0, 0.17, 0], "material": "black iron"},
         {"type": "box", "size": [0.7, 0.05, 0.05], "position": r([side * 0.3, post - 0.08, 0]), "material": "black iron"},
-        {"type": "cone", "radius": 0.2, "top_radius": 0.05, "height": 0.16, "position": r([side * 0.58, post - 0.2, 0]), "material": "black iron"},
+        {"type": "cone", "radius": 0.2, "top_radius": 0.05, "height": 0.16, "position": r([side * 0.58, post - 0.2, 0]), "material": "black iron", "shadow": False},
         {"type": "box", "size": [0.2, 0.28, 0.2], "position": r([side * 0.58, post - 0.42, 0]), "material": "lamplight"},
-        {"type": "box", "size": [0.24, 0.04, 0.24], "position": r([side * 0.58, post - 0.58, 0]), "material": "black iron"},
+        {"type": "box", "size": [0.24, 0.04, 0.24], "position": r([side * 0.58, post - 0.58, 0]), "material": "black iron", "shadow": False},
     ]}
 
 
@@ -447,8 +448,8 @@ objects.append(group("upstairs", [
 
 def hanging_lamp(x, y, z, drop):
     return {"name": "hanging lamp", "type": "union", "position": r([x, y, z], 3), "locked": True, "children": [
-        {"type": "cylinder", "radius": 0.012, "height": drop, "position": r([0, drop / 2, 0]), "material": "black iron"},
-        {"type": "cone", "radius": 0.24, "top_radius": 0.06, "height": 0.15, "position": [0, 0.04, 0], "material": "black iron"},
+        {"type": "cylinder", "radius": 0.012, "height": drop, "position": r([0, drop / 2, 0]), "material": "black iron", "shadow": False},
+        {"type": "cone", "radius": 0.24, "top_radius": 0.06, "height": 0.15, "position": [0, 0.04, 0], "material": "black iron", "shadow": False},
         {"type": "sphere", "radius": 0.075, "position": [0, -0.06, 0], "material": "room light"}]}
 
 
@@ -519,7 +520,10 @@ def barrel(x, y, z, rot=None, mass=26):
 
 
 def cylinders(name, parts, pos, mass, rot=None, **kw):
-    """Something turned on a lathe: (radius, height, from where, material)."""
+    """Something turned on a lathe: (radius below, above, height, from where,
+    material); of three parts, the last twice or thrice where it has fewer
+    (all of them one kind of shape, see parted())."""
+    parts = parts + [parts[-1]] * (3 - len(parts))
     return {"name": name, "type": "union", "position": r(pos, 3), "mass": mass, **({"rotation": rot} if rot else {}), **kw, "children": [
         {"type": "cone", "radius": a, "top_radius": b, "height": r(h, 4), "position": r([0, y + h / 2, 0], 4), "material": m} for a, b, h, y, m in parts]}
 
@@ -586,7 +590,7 @@ loose += [
 ]
 # a rowing boat hauled out by the steps: shoved over the edge, it floats
 loose.append({"name": "rowing boat", "type": "union", "position": r([-2.4, QUAY + 1.1 * 0.42, -15.1], 3), "rotation": [0, 14, 0], "scale": 0.42, "mass": 48, "friction": 0.25, "material": "blue hull", "children": [
-    {k: v for k, v in hull("hull")[0].items() if k not in ("material", "name")}, block([2.3, 0.1, 0.55], [0, 0.02, 0.4], "oak bench"), block([1.9, 0.1, 0.5], [0, 0.08, 2.2], "oak bench"), block([1.7, 0.1, 0.5], [0, 0.1, -2.1], "oak bench")]})
+    hull("hull", paint="blue hull")[0], block([2.3, 0.1, 0.55], [0, 0.02, 0.4], "oak bench"), block([1.9, 0.1, 0.5], [0, 0.08, 2.2], "oak bench"), block([1.7, 0.1, 0.5], [0, 0.1, -2.1], "oak bench")]})
 # coils of rope
 for x, y, z in ((-1.2, QUAY, -17.6), (1.2, QUAY - 0.2, JZ + 0.68), (18.5, QUAY, -34.55)):
     loose.append({"name": "coil of rope", "type": "union", "position": r([x, y, z], 3), "mass": 7, "material": "rope", "children": [
@@ -692,7 +696,7 @@ def tree(name, x, y, z, k, turn):
 objects += [tree("pine on the knoll", -23.3, KNOLL - 1.0, -32.6, 1.15, 10), tree("pine by the gatehouse", -2.0, TERRACE, 21.2, 0.85, 150), tree("pine in the yard", -22.3, QUAY - 0.2, -9.5, 1.1, -40)]
 # the well, the wood for the winter
 objects.append(group("well", [
-    {"name": "ring", "type": "difference", "material": "harbour wall", "children": [{"type": "cylinder", "radius": 0.75, "height": 0.85, "position": [0, 0.42, 0]}, {"type": "cylinder", "radius": 0.52, "height": 5, "position": [0, 0.5, 0]}]},
+    *[block([0.23, 0.85, 0.5], [0.635 * math.cos(math.radians(a)), 0.42, 0.635 * math.sin(math.radians(a))], "harbour wall", [0, -a, 0]) for a in range(0, 360, 36)],
     cyl(0.6, 0.02, [0, 0.12, 0], "puddle"), box([-0.72, 0.8, -0.06], [-0.6, 2.1, 0.06], "tarred beam"), box([0.6, 0.8, -0.06], [0.72, 2.1, 0.06], "tarred beam"), cyl(0.07, 1.3, [0, 1.75, 0], "oak rail", [0, 0, 90]),
     block([1.7, 0.06, 0.8], [0, 2.28, 0.27], "slate roof", [35, 0, 0]), block([1.7, 0.06, 0.8], [0, 2.28, -0.27], "slate roof", [-35, 0, 0]), cyl(0.012, 0.8, [0, 1.35, 0], "tarred rope"),
 ], [-19.6, QUAY, -9.8], [0, 25, 0]))
@@ -713,11 +717,11 @@ MATERIALS = {
     "oak stool": {"color": [0.45, 0.29, 0.15], "roughness": 0.7},
     "hearthstone": {"color": [0.3, 0.28, 0.26], "roughness": 0.75},
     "soot": {"color": [0.03, 0.028, 0.026], "roughness": 0.95},
-    "fire": {"color": [1, 0.55, 0.15], "emission": [34, 12, 2.2], "light_range": 9},
+    "fire": {"color": [1, 0.55, 0.15], "emission": [34, 12, 2.2], "light_range": 7.5},
     "fire's edge": {"color": [1, 0.5, 0.12], "emission": [30, 9.5, 1.6], "light_range": 0.5},
     "ember bed": {"color": [0.1, 0.05, 0.03], "color2": [1, 0.35, 0.05], "emission2": [6, 1.5, 0.2], "texture": "cracks", "texture_scale": 9, "roughness": 0.9, "light_range": 0.6},
     "charred log": {"color": [0.12, 0.08, 0.06], "color2": [0.04, 0.03, 0.03], "texture": "wood", "texture_scale": 4, "roughness": 0.9},
-    "room light": {"color": [1, 0.8, 0.5], "emission": [60, 34, 13], "light_range": 6.5},
+    "room light": {"color": [1, 0.8, 0.5], "emission": [60, 34, 13], "light_range": 5},
     "candlelight": {"color": [1, 0.75, 0.4], "emission": [120, 62, 18], "light_range": 2.2},
     "cart wood": {"color": [0.36, 0.25, 0.16], "color2": [0.22, 0.15, 0.09], "texture": "wood", "texture_scale": 2.5, "roughness": 0.75},
     "rope": {"color": [0.55, 0.43, 0.27], "color2": [0.36, 0.27, 0.16], "texture": "stripes", "texture_scale": 26, "roughness": 0.95},
@@ -783,7 +787,7 @@ MATERIALS = {
     "tarred beam": {"color": [0.07, 0.05, 0.04], "roughness": 0.8},
     "window frame": {"color": [0.72, 0.69, 0.62], "roughness": 0.6},
     "lit panes": {"color": [1, 0.75, 0.4], "color2": [0.12, 0.08, 0.05], "emission": [5.5, 3.0, 1.05], "emission2": [0, 0, 0], "texture": "grid", "texture_scale": 2.2, "roughness": 0.4, "light_range": 0.7},
-    "lamplit panes": {"color": [1, 0.75, 0.4], "color2": [0.12, 0.08, 0.05], "emission": [7, 3.8, 1.35], "emission2": [0, 0, 0], "texture": "grid", "texture_scale": 2.2, "roughness": 0.4, "light_range": 5},
+    "lamplit panes": {"color": [1, 0.75, 0.4], "color2": [0.12, 0.08, 0.05], "emission": [7, 3.8, 1.35], "emission2": [0, 0, 0], "texture": "grid", "texture_scale": 2.2, "roughness": 0.4, "light_range": 3.5},
     "dark panes": {"color": [0.03, 0.04, 0.055], "color2": [0.5, 0.48, 0.43], "texture": "grid", "texture_scale": 2.2, "roughness": 0.08, "roughness2": 0.6},
     "green door": {"color": [0.07, 0.16, 0.12], "roughness": 0.65},
     "white door": {"color": [0.65, 0.63, 0.58], "roughness": 0.65},
@@ -794,10 +798,61 @@ MATERIALS = {
     "iron steps": {"color": [0.12, 0.12, 0.13], "color2": [0.2, 0.19, 0.18], "metallic": 0.8, "texture": "checker", "texture_scale": 14, "roughness": 0.45},
     "iron column": {"color": [0.1, 0.1, 0.11], "metallic": 0.8, "roughness": 0.45},
     "iron deck": {"color": [0.16, 0.16, 0.17], "metallic": 0.7, "roughness": 0.5},
-    "lamplight": {"color": [1, 0.8, 0.5], "emission": [46, 24, 8], "light_range": 9},
+    "lamplight": {"color": [1, 0.8, 0.5], "emission": [46, 24, 8], "light_range": 7},
     "beacon": {"color": [1, 0.92, 0.75], "emission": [52, 42, 26], "light_range": 16},
 }
 MATERIALS["harbour wall"].pop("name")
+# What is not meant to shine is rough enough (0.86) that ray sends no ray to
+# see what it mirrors: at 0.7 every stone seen aslant cost one, more than half
+# of the frame, and caught the lamps as speckles. (Iron as rough as that is
+# paint: a metal with nothing to mirror is black.)
+SHINES = {"puddle", "lit panes", "lamplit panes", "dark panes", "green bottle", "brown bottle", "blue bottle", "glazed clay", "clay plate", "tin", "brass", "gilded brass", "sunken gold", "hoop iron"}
+for name, m in MATERIALS.items():
+    if name not in SHINES and "roughness" in m:
+        for k in ("roughness", "roughness2"):
+            if k in m:
+                m[k] = max(m[k], 0.86)
+        if "metallic" in m:
+            m["metallic"] = 0.2
+
+
+def mirrored(o, axis):
+    """`o` as seen in a mirror across the x, y or z axis (0 to 2)."""
+    o = json.loads(json.dumps(o))
+    for k in ("position", "a", "b"):
+        if k in o:
+            o[k][axis] = r([-o[k][axis]], 4)[0] + 0.0
+    if "rotation" in o:
+        o["rotation"] = [v if i == axis else -v + 0.0 for i, v in enumerate(o["rotation"])]
+    return o
+
+
+def parted(o):
+    """`o` with every plain union in it a group of its parts, and what a
+    mirror doubles written out: a box or a ball of a group is found at once,
+    where a union is marched, and every kind of union is a function of its own
+    in the GPU's shader (with 31 kinds that took five times as long to build
+    as with 20). Left as they are: what blends, what is cut out of something,
+    what is turned on a lathe and the barrels, one kind each."""
+    if o["type"] == "group":
+        return {**o, "children": [parted(c) for c in o["children"]]}
+    if o["type"] != "union" or o.get("smooth") or all(c["type"] == "cone" for c in o["children"]):
+        return o
+    parts = []
+    for c in o["children"]:
+        if c["type"] != "mirror":
+            parts.append(parted(c))
+            continue
+        inner = c["child"]["children"] if c["child"]["type"] == "union" else [c["child"]]
+        for axis in ("xyz".index(a) for a in c["axes"]):
+            inner = inner + [mirrored(i, axis) for i in inner]
+        parts += inner
+    # (what lies across the mirror's middle is there once, 0 and 0.0 alike)
+    once = {json.dumps(json.loads(json.dumps(p), parse_int=float), sort_keys=True): p for p in parts}
+    return {**o, "type": "group", "children": list(once.values())}
+
+
+objects = [parted(o) for o in objects]
 
 write('harbour', {
     "description": "A small old harbour at sundown, made to be walked in (Tab): down the stair to the quay, into the tavern, along the mole and up the lighthouse.",
