@@ -193,7 +193,7 @@ Patterns are filtered by the pixel's footprint (README, Materials), and two piec
 
 Measured on a machine whose GPU other programs held near 100%, so absolute times mean little: 1280 x 720, 12 frames a run, the programs in a random order each round, ratios taken within a round, and the first program run twice a round to show what is noise. The median, and in brackets the interval 95% of resampled medians fall in:
 
-| all of it, against the build before (42 to 45 rounds) | the same build again | with the filter and without the thrown-away work | 02bb052, before the new sky, clouds, foam and water |
+| all of it, against 38f4f34 (42 to 45 rounds) | 38f4f34 again | with the filter and without the thrown-away work | 02bb052, before the new sky, clouds, foam and water |
 | --- | --- | --- | --- |
 | showcase | -2.6% [-5.5, +1.0] | -2.7% [-5.5, +2.5] | -7.5% [-11.3, -3.3] |
 | night | -2.7% [-9.2, +4.2] | -8.2% [-12.1, -3.4] | -11.6% [-16.7, -8.4] |
@@ -210,7 +210,21 @@ The same build against itself is off by up to 4.4%. So this shows that the new b
 | island | -6.3% [-12.0, +2.6] | -6.9% [-11.9, -3.7] |
 | night | -2.9% [-9.3, +6.1] | +2.3% [-3.6, +5.6] |
 
-On the processor (the user time of whole runs of three frames at 640 x 360, seven pairs) all of it together costs from 4.8% less to 3.6% more: vehicles -4.8%, playground -3.2%, showcase 0.0%, island and landscape +0.9%, materials +1.2%, night-city +1.5%, physics +3.6%. The thrown-away work's part in that is within 1% either way. It is kept for being less work for the same picture, not for a measured gain. What the new sky, clouds, foam and water cost is still to be won back, and wants a GPU that nothing else is using to measure it by.
+In the moving view (`gathered_quality`, 640 x 360 from frames of 256 x 144) the filter brings the picture nearer the still view. The root mean square error against it, of 255, before and after:
+
+| | a frame alone | gathered |
+| --- | --- | --- |
+| playground, still | 13.41 → 11.01 | 7.89 → 7.16 |
+| playground, turning | 13.23 → 11.40 | 8.68 → 7.80 |
+| playground, sliding | 13.79 → 11.07 | 9.37 → 8.45 |
+| showcase, still | 16.28 → 15.99 | 8.13 → 7.73 |
+| showcase, turning | 15.82 → 15.50 | 9.02 → 8.62 |
+| showcase, sliding | 16.44 → 16.14 | 9.02 → 8.66 |
+| island, all three | within 0.02 | within 0.01 |
+
+The differences between neighbouring pixels fall with it (playground gathered, turning: 0.74 → 0.56 of the still view's). Most of that was specks over the far floor and lines broken into dashes; some of it is real: the bright edges of tiles in the middle distance go too.
+
+On the processor (user time at 640 x 360, seven pairs) all of it together costs a frame from 2.2% less to 2.8% more: playground -2.2%, materials 0.0%, island +0.3%, showcase +0.4%, night-city +1.2%, physics +2.8%; the materials' averages take less than 10 ms, once. The thrown-away work's part in that is within 1% either way. It is kept for being less work for the same picture, not for a measured gain. What the new sky, clouds, foam and water cost is still to be won back, and wants a GPU that nothing else is using to measure it by.
 
 ## The ray-tracing hardware and CUDA
 
