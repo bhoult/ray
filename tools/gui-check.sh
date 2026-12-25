@@ -42,6 +42,11 @@ finish() {
 trap finish EXIT
 fails=0
 slows=0
+# (a build from before RAY_TEST_WAIT, run to compare with: it stops at a
+# number of frames whatever has come, and a check that waits cannot tell its
+# faults from a slow machine)
+no_waits=
+grep -qa RAY_TEST_WAIT "${RAY_BIN:-./target/release/ray}" || no_waits="this build knows no RAY_TEST_WAIT"
 # section NAME: what follows is of that name. In a section not asked for
 # nothing is run and nothing said (the files it makes are made all the same:
 # a later one may use them)
@@ -58,12 +63,13 @@ section() {
 }
 pass() { [ $on = 0 ] || echo "ok   $1${2:+ | $2}"; }
 fail() { [ $on = 0 ] || { echo "FAIL $1${2:+ | $2}"; fails=$((fails + 1)); }; }
-slow() { [ $on = 0 ] || { echo "slow $1 | not judged: machine too slow${2:+: $2}"; slows=$((slows + 1)); }; }
+slow() { [ $on = 0 ] || { echo "slow $1 | not judged: ${no_waits:-machine too slow}${2:+: $2}"; slows=$((slows + 1)); }; }
 # amiss NAME WHAT RUN...: a check that did not pass, by the logs of those
 # runs: not judged where a wait in one ended with the work still going on
 amiss() {
   local name=$1 what=$2 n
   shift 2
+  [ -z "$no_waits" ] || { slow "$name" "$what"; return; }
   for n in "$@"; do
     if grep -q "^test: too slow" "$tmp/$n.log"; then slow "$name" "$what"; return; fi
   done
@@ -77,7 +83,7 @@ judge() {
   shift
   if [ $on = 0 ]; then cat > /dev/null; return; fi
   what=$(PYTHONPATH="$tmp" python3 - "$@")
-  case $? in 0) pass "$name" "$what" ;; 2) slow "$name" "$what" ;; *) fail "$name" "$what" ;; esac
+  case $? in 0) pass "$name" "$what" ;; 2) slow "$name" "$what" ;; *) if [ -n "$no_waits" ]; then slow "$name" "$what"; else fail "$name" "$what"; fi ;; esac
 }
 cat > "$tmp/passes.py" <<'PY'
 import re, sys
@@ -235,21 +241,24 @@ run slow-jet "$tmp/slow-jet.json" 330 RAY_TEST_CONFIG="$tmp/slow-jet" RAY_PASS_L
 judge "an emitter with nothing in flight leaves the view still" "$tmp/slow-jet.log" <<'PY'
 import sys
 from passes import *
-slow = passes(sys.argv[1])
-# still (many samples), moving, still again
-kinds, at = [], 0
-for i in range(1, len(slow) + 1):
-    if i == len(slow) or slow[i].moving != slow[at].moving:
-        kinds.append((slow[at].moving, i - at, max(p.samples for p in slow[at:i])))
-        at = i
-# (the first run is the scene's first picture, a moving one)
-runs = [k for k in kinds[1:] if k[0] or k[2] >= 20]
-print(", ".join(("moving " if k[0] else "still, samples to ") + str(k[1] if k[0] else k[2]) for k in runs[:3]))
-if [k[0] for k in runs[:3]] == [False, True, False] and runs[1][1] >= 5:
+# the view's runs of passes: a moving one between two still ones that each
+# gathered samples (a copy comes every two seconds, so there are two to go by)
+runs = []
+for p in passes(sys.argv[1]):
+    if not runs or runs[-1][0].moving != p.moving:
+        runs.append([])
+    runs[-1].append(p)
+def still(r):
+    return not r[0].moving and max(p.samples for p in r) >= 20
+# (a still run without them, where a pass took so long that a second has not
+# twenty: the machine, or the GPU's part still being built, and no fault)
+def slow(r):
+    return not r[0].moving and not still(r) and sum(p.ms + p.after for p in r) / len(r) > 50
+print(", ".join(f"moving {len(r)}" if r[0].moving else f"still, samples to {max(p.samples for p in r)}" for r in runs))
+threes = [(a, b, c) for a, b, c in zip(runs, runs[1:], runs[2:]) if b[0].moving and len(b) >= 5]
+if any(still(a) and still(c) for a, b, c in threes):
     sys.exit(0)
-# (a second and a half of stillness has twenty samples in it only where a
-# pass takes under 75 ms)
-sys.exit(2 if median([p.ms + p.after for p in slow if not p.moving]) > 70 else 1)
+sys.exit(2 if any(slow(a) or slow(c) for a, b, c in threes) else 1)
 PY
 
 section wheel
@@ -833,7 +842,7 @@ input again "$tmp/looked.json" 110 "20:Ctrl+K;40:Escape;50:@Scene's own;70:Ctrl+
 said again Escape "look Golden" "a look saved is known when the scene is opened again"
 if python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; sys.exit(abs(r["exposure"]-1.3)>1e-3 or abs(r["warmth"]-.1)>1e-3)' "$tmp/looked.json"; then pass "the scene's own picture comes back under a saved look"; else fail "the scene's own picture comes back under a saved look" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["render"]; print(r["exposure"], r["warmth"])' "$tmp/looked.json")"; fi
 
-[ $slows = 0 ] || echo "gui-check: $slows not judged: machine too slow"
+[ $slows = 0 ] || echo "gui-check: $slows not judged: ${no_waits:-machine too slow}"
 if [ $fails -gt 0 ]; then
   echo "gui-check: $fails failed"
   exit 1
