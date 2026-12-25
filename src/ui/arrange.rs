@@ -511,7 +511,7 @@ impl App {
         let nothing = if gaps.iter().all(Option::is_none) {
             "there is nothing below to set it down on"
         } else if about > 0 {
-            "not set down: it takes too long to measure"
+            "not set down: nowhere for it to stand was found in the time there is"
         } else {
             "it stands on something already"
         };
