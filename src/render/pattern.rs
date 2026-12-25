@@ -639,7 +639,8 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             let ((light, dark), (row_light, row_dark)) = window_light(q, n);
             let row = gone(wu * 1.3);
             let (light, dark) = (over(light, row_light, row), over(dark, row_dark, row));
-            let part = ramp(wu.max(wv), 0.01, 0.04).and(!top);
+            // (soft edges are wide ones: a point does for them the longer)
+            let part = ramp(wu.max(wv) * sharp, 0.01, 0.04).and(!top);
             let far = gone(wv * 1.3).and(!top);
             (over(over(at, glass * light, part), mean.0, far), over(over(shade, glass.neg_mul_add(dark, one), part), mean.1, far))
         }
@@ -979,6 +980,41 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{} faces: {wrong:#?}", wrong.len());
+    }
+
+    /// What pixels of a wall of windows see is near the mean of the points
+    /// they cover, with soft edges as with hard ones: glass of a low sharpness
+    /// went hard-edged while a window was still 25 pixels wide.
+    #[test]
+    fn soft_windows_stay_soft() {
+        let n = V8::splat(face(tex::WINDOWS));
+        let mut wrong = Vec::new();
+        for sharp in [0.1, 0.2, 0.4, 1.0, 3.0] {
+            for size in [0.01, 0.02, 0.04, 0.08, 0.2] {
+                let (mut worst, mut worst_dim) = (0.0f32, 0.0f32);
+                let (mut sum, mut sum_dim, mut points) = (0.0, 0.0, 0.0);
+                for q in strewn(1500) {
+                    let eval = |q: V8| eval(tex::WINDOWS, q, n, F8::zero(), F8::splat(sharp));
+                    let (mut t, mut dim) = (F8::zero(), F8::zero());
+                    for i in 0..64 {
+                        let at = |k: i32| ((k as f32 + 0.5) / 8.0 - 0.5) * size;
+                        let (a, b) = eval(q + Vec3::new(at(i % 8), at(i / 8), 0.0));
+                        (t, dim) = (t + a * (1.0 / 64.0), dim + b * (1.0 / 64.0));
+                    }
+                    let (a, b) = seen(tex::WINDOWS, q, n, F8::zero(), F8::splat(sharp), &Foot::new(F8::splat(size), n, -n), averages(tex::WINDOWS, sharp));
+                    worst = worst.max((a - t).abs().hmax());
+                    worst_dim = worst_dim.max((b - dim).abs().hmax());
+                    (sum, sum_dim) = (sum + ((a - t) * (a - t)).hsum(), sum_dim + ((b - dim) * (b - dim)).hsum());
+                    points += ((eval(q).0 - t) * (eval(q).0 - t)).hsum();
+                }
+                let rms = |s: f32| (s / 12000.0).sqrt();
+                println!("sharpness {sharp} pixel {size}: light off by {:.3} (rms), {worst:.2} at most (a point's by {:.3}); brightness by {:.3}, {worst_dim:.2}", rms(sum), rms(points), rms(sum_dim));
+                if rms(sum).max(rms(sum_dim)) > 0.03 || worst.max(worst_dim) > 0.2 {
+                    wrong.push(format!("sharpness {sharp} pixel {size}: light off by {:.3}, {worst:.2} at most, brightness by {:.3}, {worst_dim:.2}", rms(sum), rms(sum_dim)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Up close a pattern is what it was, to the bit: its points.

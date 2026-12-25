@@ -2636,7 +2636,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
                 // the glass of the cell's window, without the bar down its middle
                 let soft = 0.02 / sharp;
                 let glass = max(lines(uu - 0.5, max(0.36 - soft, 0.0), wu) - lines(uu - 0.5, 0.012 + soft * 0.5, wu), 0.0) * lines(vv - 0.53, max(0.33 - soft, 0.0), wv);
-                win = over(win, glass, ramp01(max(wu, wv), 0.01, 0.04));
+                win = over(win, glass, ramp01(max(wu, wv) * sharp, 0.01, 0.04));
                 // a wall seen along itself shows its floors long after the
                 // windows on each have run together
                 row = gone(wu * 1.3);
