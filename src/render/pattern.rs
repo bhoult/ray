@@ -336,12 +336,16 @@ fn over(a: F8, b: F8, k: F8) -> F8 {
 /// every whole number.
 #[inline(always)]
 fn lines(x: F8, c: F8, w: F8) -> F8 {
-    let upto = |x: F8| {
+    // (the lines each end is past counted apart from where it is on its own: a
+    // thousand lines from the origin the two sums differed by more rounding
+    // than line, and the share left [0, 1])
+    let end = |x: F8| {
         let r = (x + 0.5).floor();
-        (r * 2.0).mul_add(c, (x - r).max(-c).min(c))
+        (r, (x - r).max(-c).min(c))
     };
     let w = w.max(F8::splat(1e-4));
-    (upto(w.mul_add(F8::splat(0.5), x)) - upto(w.neg_mul_add(F8::splat(0.5), x))) / w
+    let ((ra, a), (rb, b)) = (end(w.mul_add(F8::splat(0.5), x)), end(w.neg_mul_add(F8::splat(0.5), x)));
+    (((ra - rb) * 2.0).mul_add(c, a - b) / w).min(F8::one())
 }
 
 /// The same of one line, `d` off its middle.
@@ -440,7 +444,9 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             } else {
                 near
             };
-            (s.neg_mul_add(F8::splat(0.5), F8::splat(0.5)), one)
+            // (the two diagonals' waves add up to more than the squares do
+            // where a pixel is long one way and narrow the other)
+            (s.neg_mul_add(F8::splat(0.5), F8::splat(0.5)).saturate(), one)
         }
         tex::GRID => {
             let c = (F8::splat(0.0275) / sharp).min(F8::splat(0.5));
@@ -637,6 +643,9 @@ pub fn finish(kind: i32, a: F8, b: F8, t: F8, sharp: F8, foot: &Foot) -> F8 {
     }
     let gloss = |r: F8| ((F8::one() - r) * (F8::one() - r)).max(F8::splat(1e-4));
     let (ga, gb) = (gloss(a), gloss(b));
+    // (a rounding below 0 is enough to divide by nothing where one of the two
+    // reflects next to nothing)
+    let t = t.saturate();
     let both = F8::lerp(ga * a * a, gb * b * b, t) / F8::lerp(ga, gb, t);
     over(blend, both.max(F8::zero()).sqrt(), k)
 }
@@ -866,6 +875,47 @@ mod tests {
             assert!(near > points * 0.6 && far == 0.0, "{}: slopes up to {points}, {near} seen near, {far} far", name(kind));
         }
         assert!(steepest(tex::NOISE, 0.05) > 0.1);
+    }
+
+    /// What a pixel sees is between the material's two sets of values, however
+    /// long it is one way and narrow the other, however far off: a checker's
+    /// far wave overshot where it was mixed in, and the roughness, a mean by
+    /// gloss, was divided by next to nothing there (21 where it should have
+    /// been between 0.05 and 0.9).
+    #[test]
+    fn a_blend_stays_between_its_two() {
+        let tilt = Vec3::new(0.45, 0.8, 0.4).normalize();
+        let mut wrong = Vec::new();
+        for (kind, warp, _) in ALL {
+            // (the furthest off, below and above: of the blend and of the
+            // roughness of each pair)
+            let mut off = [0.0f32; 2];
+            for (n, sharp) in [UP, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0), tilt].into_iter().flat_map(|n| [0.1, 0.4, 1.0, 4.0, 10.0].map(|s| (n, s))) {
+                let (n, mean) = (V8::splat(n), averages(kind, sharp));
+                for (i, q) in strewn(1500).enumerate() {
+                    // (from straight on to nearly along the surface, near the
+                    // origin and a few thousand units from it)
+                    let r = |k: usize| unit(lowbias(I8::splat((i * 8 + k * 0x9e37) as i32) + I8::iota()));
+                    let q = if i % 2 == 0 { q } else { q * 60.0 };
+                    let side = V8::new(r(1) - 0.5, r(2) - 0.5, r(3) - 0.5).normalize();
+                    let d = (side - n * (r(4) * r(4) + 0.03)).normalize();
+                    let d = V8::select(d.dot(n).lt(F8::zero()), d, d - n * (d.dot(n) * 2.0));
+                    let foot = Foot::new((r(5) * 9.0 - 7.0).exp(), n, d);
+                    let (t, _) = seen(kind, q, n, F8::splat(warp), F8::splat(sharp), &foot, mean);
+                    off[0] = off[0].max((-t).max(t - 1.0).hmax());
+                    for (a, b) in [(0.9, 0.05), (0.05, 0.9), (1.0, 0.0), (0.0, 1.0)] {
+                        let r = finish(kind, F8::splat(a), F8::splat(b), t, F8::splat(sharp), &foot);
+                        assert!(r.to_array().iter().all(|r| r.is_finite()));
+                        off[1] = off[1].max((-r + a.min(b)).max(r - a.max(b)).hmax());
+                    }
+                }
+            }
+            println!("{:9} past its two values by {:.4}, their roughness by {:.4}", name(kind), off[0], off[1]);
+            if off[0] > 0.002 || off[1] > 0.002 {
+                wrong.push(format!("{}: past its two values by {:.4}, their roughness by {:.4}", name(kind), off[0], off[1]));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// Up close a pattern is what it was, to the bit: its points.

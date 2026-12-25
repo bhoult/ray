@@ -2251,14 +2251,12 @@ fn gone(w: f32) -> f32 {
 
 /// The share of a stretch `w` wide about `x` that lies on lines `2 c` wide at
 /// every whole number (render/pattern.rs lines).
-fn lines_to(x: f32, c: f32) -> f32 {
-    let r = floor(x + 0.5);
-    return r * 2.0 * c + clamp(x - r, -c, c);
-}
-
 fn lines(x: f32, c: f32, w0: f32) -> f32 {
     let w = max(w0, 1e-4);
-    return (lines_to(x + w * 0.5, c) - lines_to(x - w * 0.5, c)) / w;
+    let ends = vec2f(x + w * 0.5, x - w * 0.5);
+    let r = floor(ends + 0.5);
+    let part = clamp(ends - r, vec2f(-c), vec2f(c));
+    return min(((r.x - r.y) * 2.0 * c + (part.x - part.y)) / w, 1.0);
 }
 
 /// The same of one line, `d` off its middle.
@@ -2323,7 +2321,8 @@ const EITHER: u32 = 0x3706u;
 /// The roughness of finishes `a` and `b`, `t` of the second, where a pixel is
 /// `w` wide on the pattern: far off, where it shows some of both, their mean
 /// by what each reflects (render/pattern.rs finish).
-fn finish(kind: u32, a: f32, b: f32, t: f32, w: f32) -> f32 {
+fn finish(kind: u32, a: f32, b: f32, t0: f32, w: f32) -> f32 {
+    let t = clamp(t0, 0.0, 1.0);
     let blend = mix(a, b, t);
     let k = ramp01(w, 0.02, 0.1);
     if (k <= 0.0 || ((EITHER >> kind) & 1u) == 0u) {
@@ -2390,7 +2389,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
                 let c = cos(vec2f(uv.x - uv.y, uv.x + uv.y) * PI) * clamp(vec2f(1.5) - wd, vec2f(0.0), vec2f(1.0));
                 s = over(s, (c.x - c.y) * up * (8.0 / (PI * PI)), k);
             }
-            return vec2f(s * -0.5 + 0.5, 1.0);
+            return vec2f(clamp(s * -0.5 + 0.5, 0.0, 1.0), 1.0);
         }
         case 2u: {
             let f = fract(q);
