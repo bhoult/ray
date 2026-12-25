@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Lining several up: a command of the Edit menu's Line up and of the palette.
+/// Lining several up: a command of Edit > Arrange and of the palette.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Line {
     /// along this axis, the low sides (-1), the middles (0) or the high sides
@@ -656,7 +656,7 @@ impl App {
         }
     }
 
-    /// Edit > Set down: each object selected straight down (or up, out of
+    /// Edit > Arrange > Set down: each object selected straight down (or up, out of
     /// what it is sunk in) until it touches what is below it, as it stands:
     /// no falling over.
     pub(super) fn set_down(&mut self) {
@@ -766,27 +766,7 @@ impl App {
         style::title(ui, &title, |ui| {
             ui.label(egui::RichText::new("selected").color(ui.visuals().weak_text_color()));
         });
-        style::note(ui, "Shift + click in the view or in the list adds one or takes it away; Esc selects nothing.");
-        ui.add_space(3.0);
-        // the last picked first
-        let mut to = None;
-        for (at, (name, kind)) in places.iter().rev().zip(&rows) {
-            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 4.0, 22.0), egui::Sense::click());
-            style::row_fill(ui, rect, false, resp.contains_pointer());
-            style::row_text(ui, rect.with_min_x(rect.left() + 6.0).with_max_x(rect.right() - 26.0), name, kind, false, false);
-            let out = egui::Rect::from_center_size(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Vec2::splat(18.0));
-            let x = ui.interact(out, resp.id.with("out"), egui::Sense::click());
-            icons::paint(ui.painter(), out.shrink(4.0), Icon::Close, egui::Color32::from_gray(if x.hovered() { 0xf0 } else { 0x9a }));
-            if x.on_hover_text("Take it out of the selection.").clicked() {
-                to = Some(self.sel.toggled(at.clone()));
-            } else if resp.on_hover_text("Select this one alone.").clicked() {
-                to = Some(Selection::of(vec![at.clone()]));
-            }
-        }
-        if places.len() > ROWS {
-            style::note(ui, format!("and {} more", places.len() - ROWS));
-        }
-        ui.add_space(4.0);
+        ui.add_space(2.0);
         let mut act = None;
         ui.horizontal_wrapped(|ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
@@ -806,6 +786,27 @@ impl App {
                 }
             }
         });
+        ui.add_space(6.0);
+        // the last picked first
+        let mut to = None;
+        for (at, (name, kind)) in places.iter().rev().zip(&rows) {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 4.0, 22.0), egui::Sense::click());
+            style::row_fill(ui, rect, false, resp.contains_pointer());
+            style::row_text(ui, rect.with_min_x(rect.left() + 6.0).with_max_x(rect.right() - 26.0), name, kind, false, false);
+            let out = egui::Rect::from_center_size(egui::pos2(rect.right() - 12.0, rect.center().y), egui::Vec2::splat(18.0));
+            let x = ui.interact(out, resp.id.with("out"), egui::Sense::click());
+            icons::paint(ui.painter(), out.shrink(4.0), Icon::Close, egui::Color32::from_gray(if x.hovered() { 0xf0 } else { 0x9a }));
+            if x.on_hover_text("Take it out of the selection.").clicked() {
+                to = Some(self.sel.toggled(at.clone()));
+            } else if resp.on_hover_text("Select this one alone.").clicked() {
+                to = Some(Selection::of(vec![at.clone()]));
+            }
+        }
+        if places.len() > ROWS {
+            style::note(ui, format!("and {} more", places.len() - ROWS));
+        }
+        ui.add_space(4.0);
+        style::note(ui, "Shift + click in the view or in the list adds one or takes it away; Esc selects nothing.");
         if let Some(a) = act {
             self.run_act(a);
         }

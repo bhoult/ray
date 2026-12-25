@@ -148,9 +148,9 @@ Shift + click (or Ctrl + click) in the view or in the object list adds to what i
 - **Duplicate, delete, copy, cut and paste** keep the arrangement too, and select the copies. A part copied or duplicated out of a group that is turned or scaled stands where it was seen.
 - **Hide, lock, drop, set down, frame, isolate**, and a material from the library.
 - **Group (Ctrl+G)** puts whole objects into one group where they stand, or members of a group into a group within it; **Take apart (Ctrl+Shift+G)** makes a group's members objects of their own again, with the material and the settings they had from it. Neither moves anything.
-- **Edit > Line up** (or *line up* in the palette): their left sides, middles or right sides level along x, and the same for y and z; or spaced out, the same gap from each to the next. By how far each shape really reaches, turned or not, not by a box round it.
-- **Edit > Set down (End)** moves each straight down until it touches what is below it, as it stands, without the physics: it does not fall over, bounce or slide. What is sunk into the ground comes up onto it.
-- **Edit > Repeat…** makes a row of copies, each further than the last by the same offset (for one object as well).
+- **Edit > Arrange** (or *line up* in the palette): their left sides, middles or right sides level along x, and the same for y and z; or spaced out, the same gap from each to the next. By how far each shape really reaches, turned or not, not by a box round it.
+- **Set down (End, Edit > Arrange)** moves each straight down until it touches what is below it, as it stands, without the physics: it does not fall over, bounce or slide. What is sunk into the ground comes up onto it.
+- **Edit > Arrange > Repeat…** makes a row of copies, each further than the last by the same offset (for one object as well).
 
 What is locked stays where it is and is counted in the message (*move 3 objects; 1 stayed: locked*), and what is both selected itself and part of something selected is moved once. An edit after which something that was fine would no longer compile is not made, and says why.
 
@@ -234,7 +234,7 @@ How soon the first moving image comes after the view begins to move, from a stil
 | Backspace | from a part to what it is in (the button beside the handles' tools does the same): a click in the view selects the part under the cursor, and the handles are those of what is selected |
 | Ctrl+G, Ctrl+Shift+G | put the objects selected into one group; take the group selected apart. Nothing moves either way |
 | Ctrl+H, Ctrl+L | hide or show, and lock or unlock, what is selected |
-| End | set the selection down: straight down onto what is below it, as it stands (Edit > Set down) |
+| End | set the selection down: straight down onto what is below it, as it stands (Edit > Arrange) |
 | Ctrl+C, Ctrl+X, Ctrl+V | copy, cut, paste: the selected object (or part) goes to the clipboard as its JSON, and pastes into this scene or another as a new object (a copy pasted where its original stands goes a little aside). It is text: an object's JSON from a file, a message or an assistant pastes the same way, a list of them all at once, and one that does not compile is refused with the reason |
 | Page Down / Page Up | select the next / the previous object in the list (from a part of one, the next part) |
 | Ctrl+Z, Ctrl+Shift+Z / Ctrl+Y | undo, redo (the Edit menu says what) |

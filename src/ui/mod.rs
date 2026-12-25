@@ -4867,12 +4867,15 @@ impl App {
                 self.item(ui, Act::TakeApart);
                 self.item(ui, Act::Hide);
                 self.item(ui, Act::Lock);
-                self.item(ui, Act::Repeat);
-                let line = ui.menu_button("Line up", |ui| self.line_up_menu(ui));
-                script::mark(ui.ctx(), "Line up", line.response.rect);
-                self.item(ui, Act::SetDown);
-                self.item(ui, Act::Drop);
+                let arrange = ui.menu_button("Arrange", |ui| {
+                    self.item(ui, Act::Repeat);
+                    self.item(ui, Act::SetDown);
+                    ui.separator();
+                    self.line_up_menu(ui);
+                });
+                script::mark(ui.ctx(), "Arrange", arrange.response.rect);
                 ui.separator();
+                self.item(ui, Act::Drop);
                 self.item(ui, Act::DropAll);
                 self.item(ui, Act::Reset);
                 self.item(ui, Act::Pause);

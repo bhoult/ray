@@ -426,7 +426,7 @@ if grep -q "drag frame 55: .*gesture false" "$tmp/in-twisted.log" && ! grep -q "
 # lined up from the palette, and a row made in the Repeat window
 many line 120 "20:F4;30:Ctrl+K;45:=line up undersides;60:Enter;85:Ctrl+Z" RAY_TEST_SELECT=1+2+3
 if [ "$(steps line)" = "undone: line up 3 objects;" ] && same line 1 5; then pass "undersides are lined up from the palette"; else fail "undersides are lined up from the palette" "$(steps line) $(grep '^test: after' "$tmp/in-line.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
-many row 130 "20:Ctrl+K;35:=repeat…;50:Enter;70:@make the row;100:Ctrl+Z" RAY_TEST_SELECT=1
+many row 130 "20:Ctrl+K;35:=repeat;50:Enter;70:@make the row;100:Ctrl+Z" RAY_TEST_SELECT=1
 if [ "$(steps row)" = "undone: repeat left box 4 times;" ] && [ "$(grep '^test: after @make the row' "$tmp/in-row.log" | grep -o '[0-9]* objects')" = "10 objects" ]; then pass "Repeat makes a row of copies"; else fail "Repeat makes a row of copies" "$(steps row) $(grep '^test: after @make' "$tmp/in-row.log" | cut -c1-120)"; fi
 # what is falling goes on as itself when the list of objects changes: copied
 # (one, then two), and two of them deleted, in the air. (One duplicated, what
