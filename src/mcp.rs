@@ -57,7 +57,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
     vec![
         (
             "viewer_status",
-            "Whether a viewer is running, and how it is: its scene file, unsaved_edits, kept_edits (unsaved edits an earlier run kept: run_command 'recover unsaved edits' puts them back), object count, error, samples gathered, render_ms (gpu_ms, cpu_ms), falling_objects and moving, scene_moving (it moves by itself, an emitter or water: run_command pause holds it still), floor_beats (above 0: such a scene is drawn that many beats a frame), jobs (views rendered so far: it goes up while anything changes), selected (its name; a list where the user has selected several), selection_outline (whether its outline shows), isolated (what the view shows alone, a list of several: run_command isolate_selection), flame_drafts (fractal flames still showing as quick drafts), shader_builds, physics_behind (seconds the physics is behind the clock), gliding, recording and last_video, game (the walker, in game mode).",
+            "Whether a viewer is running, and how it is: its scene file, unsaved_edits, kept_edits (unsaved edits an earlier run kept: run_command 'recover unsaved edits' puts them back), object count, error, samples gathered, render_ms (gpu_ms, cpu_ms), falling_objects and moving, scene_moving (it moves by itself, an emitter, water or falling rain: run_command pause holds it still), floor_beats (above 0: such a scene is drawn that many beats a frame), jobs (views rendered so far: it goes up while anything changes), selected (its name; a list where the user has selected several), selection_outline (whether its outline shows), isolated (what the view shows alone, a list of several: run_command isolate_selection), flame_drafts (fractal flames still showing as quick drafts), shader_builds, physics_behind (seconds the physics is behind the clock), gliding, recording and last_video, game (the walker, in game mode).",
             json!({"type": "object", "properties": {}}),
             "status",
         ),
@@ -101,7 +101,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "add_objects",
-            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, what each touches, and what floats or has sunk in. The first is then the selected object.",
+            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, what each touches, and what floats or has sunk in. The selection stays as it was.",
             json!({"type": "object", "properties": {"nodes": {"type": "array", "items": {"type": "object"}}}, "required": ["nodes"]}),
             "add_many",
         ),

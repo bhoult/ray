@@ -344,6 +344,17 @@ reqs = [
     ("screenshot", {"width": 160, "samples": 6, "timeout": 60}),
     ("wait", {"seconds": 0.3}),
     ("viewer_status", {}),
+    # an object shown alone, and changed meanwhile: the view shows the change
+    ("run_command", {"name": "game_mode"}),
+    ("open_scene", {"path": f"{t}/iso.json"}),
+    ("select_object", {"object": "ball"}),
+    ("set_camera", {"position": [-1, 0.3, 1.2], "look_at": [-1, 0.3, 0], "fov_degrees": 40}),
+    ("run_command", {"name": "isolate_selection"}),
+    ("screenshot", {"width": 64, "samples": 2, "timeout": 30}),
+    ("update_object", {"object": "ball", "set": {"material": {"color": [1, 0, 0], "emission": [2, 0, 0]}}}),
+    ("viewer_status", {}),
+    ("screenshot", {"width": 64, "samples": 2, "timeout": 30}),
+    ("run_command", {"name": "isolate_selection"}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -816,6 +827,31 @@ m217, s219 = re.search(r"(\d+) samples", text(217)), data(219) or {}
 got = int(m217[1]) if m217 else 0
 check(217, "a screenshot in game mode in the rain has the samples asked for", not err(217) and got >= 6, text(217), got >= 2)
 check(219, "and the rain falls on after it", not err(219) and s219.get("scene_moving") is True and s219.get("samples") == 1, f"{s219.get('samples')} samples")
+def middle(i):
+    """The colour in the middle of an answer's picture (PNG, 8 bits, RGB or RGBA)."""
+    c = ans.get(i, {}).get("result", {}).get("content", [])
+    d = base64.b64decode(next((x.get("data", "") for x in c if x.get("type") == "image"), ""))
+    if len(d) < 33:
+        return None
+    w, h, n = int.from_bytes(d[16:20], "big"), int.from_bytes(d[20:24], "big"), {2: 3, 6: 4}[d[25]]
+    raw, at = b"", 8
+    while at < len(d):
+        k = int.from_bytes(d[at:at + 4], "big")
+        raw += d[at + 8:at + 8 + k] if d[at + 4:at + 8] == b"IDAT" else b""
+        at += k + 12
+    raw, row = zlib.decompress(raw), bytearray(w * n)
+    for y in range(h // 2 + 1):
+        kind, line, up = raw[y * (w * n + 1)], bytearray(raw[y * (w * n + 1) + 1:(y + 1) * (w * n + 1)]), row
+        for x in range(w * n):
+            a, b, c = line[x - n] if x >= n else 0, up[x], up[x - n] if x >= n else 0
+            p = a + b - c
+            line[x] = (line[x] + [0, a, b, (a + b) // 2, min((a, b, c), key=lambda v: abs(p - v))][kind]) % 256
+        row = line
+    return tuple(row[w // 2 * n:w // 2 * n + 3])
+m225, m228, s227 = middle(225), middle(228), data(227) or {}
+red = lambda c: c is not None and c[0] > 150 and c[1] < 80 and c[2] < 80
+check(228, "an object shown alone and changed meanwhile: the view shows the change, still of it alone", not err(226) and m225 is not None and not red(m225) and red(m228) and (s227.get("isolated") or "").startswith("ball"), f"{m225} then {m228}, {s227.get('isolated')} alone")
+check(229, "and everything shows again", not err(229) and (data(229) or {}).get("isolated") is None)
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if slows:

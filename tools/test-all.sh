@@ -3,7 +3,7 @@
 #   lint        the linter (cargo clippy on every target, any finding a
 #               failure; left out, with a line saying so, where clippy is not
 #               installed)
-#   unit        the unit tests (cargo test: under ten seconds once the GPU's
+#   unit        the unit tests (cargo test: some minutes on two cores once the GPU's
 #               shaders are cached; with a GPU they include the
 #               CPU-against-GPU comparison)
 #   parity      the CPU against the GPU on every saved scene (tools/parity.sh)

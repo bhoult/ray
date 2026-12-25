@@ -47,6 +47,12 @@ done
 shot glass-chess 64 saves/glass.json
 shot harbour 64 saves/harbour.json
 shot harbour-tavern 64 saves/harbour.json --view "in the tavern"
+# (two of them in the rain: the scenes as they are, with `rain` set)
+for s in night-city harbour; do
+  python3 -c "import json, sys; d = json.load(open(sys.argv[1])); d['environment']['rain'] = 0.7; json.dump(d, open(sys.argv[2], 'w'))" "saves/$s.json" "$tmp/$s-rain.json"
+done
+shot night-city-rain 400 "$tmp/night-city-rain.json" --camera 3,1.7,40,0,-2 --time 12.3
+shot harbour-rain 64 "$tmp/harbour-rain.json" --time 12.3
 # (through a lens: the README's Depth of field)
 shot depth-of-field 256 saves/glass.json --set '{"aperture": 0.015}'
 shot cornell 400 saves/cornell.json

@@ -587,6 +587,8 @@ impl App {
             self.adopt(s);
             self.compiled = self.doc.version;
             self.compiled_emit = self.emitters.version;
+            // (what the view shows alone is a scene of its own)
+            self.isolate_scene();
         } else {
             self.compile();
         }

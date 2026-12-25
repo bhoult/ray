@@ -239,11 +239,14 @@ fn count(doc: &Value) -> usize {
 }
 
 /// The scene of `v` with some of its objects switched off, each in its
-/// place: the one there is where `v` is as it was and none is off.
-fn without(now: &Now, v: Option<&Value>, off: &dyn Fn(usize) -> bool, cache: &mut TerrainCache) -> Result<Arc<Scene>, String> {
+/// place: the one there is where `v` is as it was and none is off. What was
+/// under a roof that is off stays dry: such a scene has no rain and is not
+/// wet at all. `rain`: whether drops fall in it otherwise.
+fn without(now: &Now, v: Option<&Value>, off: &dyn Fn(usize) -> bool, rain: bool, cache: &mut TerrainCache) -> Result<Arc<Scene>, String> {
     let n = count(&now.doc);
+    let any = (0..n).any(off);
     // (flames that show as drafts are drawn in full for a picture)
-    if v.is_none() && !(0..n).any(off) && now.scene.drafts == 0 {
+    if v.is_none() && !any && now.scene.drafts == 0 && (rain || now.scene.env.rain <= 0.0) {
         return Ok(now.scene.clone());
     }
     let mut v = v.unwrap_or(&now.doc).clone();
@@ -260,6 +263,12 @@ fn without(now: &Now, v: Option<&Value>, off: &dyn Fn(usize) -> bool, cache: &mu
     let index = |i: &mut usize| *i = if *i < n { *i } else { now.copies.get(*i - n).map_or(usize::MAX, |c| c.0) };
     s.objects.iter_mut().for_each(|o| index(&mut o.doc_index));
     s.volumes.iter_mut().for_each(|c| index(&mut c.doc_index));
+    if any || !rain {
+        s.env.rain = 0.0;
+    }
+    if any {
+        s.env.wet = 0.0;
+    }
     Ok(Arc::new(s))
 }
 
@@ -353,7 +362,7 @@ fn look(now: &Now, l: &Look, cache: &mut TerrainCache) -> Result<Value, String> 
     let mut sheet = egui::ColorImage::filled([size.0 * columns, size.1 * rows], egui::Color32::BLACK);
     let mut least = u32::MAX;
     let mut light = [0.0f64; 3];
-    let mut compiled: Vec<(Vec<usize>, Arc<Scene>)> = Vec::new();
+    let mut compiled: Vec<(Vec<usize>, bool, Arc<Scene>)> = Vec::new();
     for (k, eye) in l.eyes.iter().enumerate() {
         let (cam, name, side) = match eye {
             Eye::Side(s) => (fit(target.unwrap_or(Aabb::cube(1.0)), s.yaw, s.pitch, if s.name == "corner" { 35.0 } else { 22.0 }, size), format!("{} ({}", s.name, s.said), true),
@@ -378,11 +387,14 @@ fn look(now: &Now, l: &Look, cache: &mut TerrainCache) -> Result<Value, String> 
             off.extend(&way);
             off.sort();
         }
-        let scene = match compiled.iter().find(|c| c.0 == off) {
-            Some(c) => c.1.clone(),
+        let dry = !off.is_empty() && now.scene.env.wet.max(now.scene.env.rain) > 0.0;
+        // (a side is seen from further off than the scene is meant to be
+        // seen from: no rain before it, as no fog)
+        let scene = match compiled.iter().find(|c| c.0 == off && c.1 == side) {
+            Some(c) => c.2.clone(),
             None => {
-                let s = without(now, shown.as_ref(), &|i| off.binary_search(&i).is_ok(), cache)?;
-                compiled.push((off, s.clone()));
+                let s = without(now, shown.as_ref(), &|i| off.binary_search(&i).is_ok(), !side, cache)?;
+                compiled.push((off, side, s.clone()));
                 s
             }
         };
@@ -407,6 +419,8 @@ fn look(now: &Now, l: &Look, cache: &mut TerrainCache) -> Result<Value, String> 
             got += 1;
         }
         least = least.min(got);
+        // (as the view's own still picture: the grain is filtered out)
+        r.denoise(&scene, &cam, &s, &View::default(), &|| Instant::now() > until);
         let Some(f) = r.picture() else { return Err("no picture".into()) };
         let (x0, y0) = (k % columns * size.0, k / columns * size.1);
         for y in 0..size.1.min(f.h) {
@@ -430,6 +444,9 @@ fn look(now: &Now, l: &Look, cache: &mut TerrainCache) -> Result<Value, String> 
         }
         if !way.is_empty() {
             text += &format!(", without {} (in the way)", some_names(&now.doc, &way));
+        }
+        if dry {
+            text += ", drawn dry";
         }
         said.push(text);
     }
@@ -559,10 +576,49 @@ mod tests {
     fn copies_stay_in_the_picture() {
         let mut now = now(json!([{ "type": "plane" }, { "type": "box", "name": "wall" }]));
         now.copies = vec![(crate::ui::emitter::BASE + 7, json!({ "type": "sphere", "radius": 0.1, "position": [0, 2, 0] }))];
-        let s = without(&now, None, &|i| i == 1, &mut TerrainCache::default()).unwrap();
+        let s = without(&now, None, &|i| i == 1, true, &mut TerrainCache::default()).unwrap();
         let mut of: Vec<usize> = s.objects.iter().map(|o| o.doc_index).collect();
         of.sort();
         assert_eq!(of, [0, crate::ui::emitter::BASE + 7]);
+    }
+
+    /// A room seen from above without its ceiling is as dry as with it, and
+    /// is said to be drawn so; a side shows no drops before it; a look from
+    /// a place has the weather that is there.
+    #[test]
+    fn it_does_not_rain_into_an_open_room() {
+        let mut now = now(json!([
+            { "type": "box", "name": "floor", "size": [4, 0.1, 4] },
+            { "type": "box", "name": "table", "size": [1, 0.6, 1], "position": [0, 0.35, 0] },
+            { "type": "box", "name": "ceiling", "size": [4, 0.1, 4], "position": [0, 2.5, 0] }
+        ]));
+        now.doc["environment"] = json!({ "rain": 0.6 });
+        let mut cache = TerrainCache::default();
+        now.scene = Arc::new(Scene::from_value(&now.doc, &mut cache).unwrap());
+        let mut air = |off: Option<usize>, rain: bool| {
+            let s = without(&now, None, &|i| Some(i) == off, rain, &mut cache).unwrap();
+            (s.env.rain, s.env.wet > 0.0)
+        };
+        assert_eq!([air(None, true), air(None, false), air(Some(2), true), air(Some(2), false)], [(0.6, true), (0.0, true), (0.0, false), (0.0, false)]);
+        let mut note = |l: Look| look(&now, &l, &mut cache).unwrap()["note"].as_str().unwrap().to_string();
+        let top = note(ask(sides(&["top"]), vec![]));
+        assert!(top.contains("without ceiling (in the way), drawn dry"), "{top}");
+        let inside = Camera::new(Vec3::new(0.0, 1.5, 1.8), 0.0, -0.3, 60.0);
+        assert!(!note(ask(vec![Eye::From(inside, "inside".into())], vec![])).contains("dry"));
+    }
+
+    /// The grain is filtered out of a picture of few samples, where the
+    /// view's own is.
+    #[test]
+    fn its_grain_is_filtered() {
+        let mut now = now(json!([{ "type": "plane" }, { "type": "sphere", "radius": 0.5, "position": [0, 0.5, 0], "material": { "roughness": 0.4, "metallic": 1.0 } }]));
+        let l = Look { samples: 4, ..ask(sides(&["corner"]), vec![1]) };
+        let mut cache = TerrainCache::default();
+        let filtered = picture(&look(&now, &l, &mut cache).unwrap());
+        now.settings.denoise = false;
+        let traced = picture(&look(&now, &l, &mut cache).unwrap());
+        // (a picture's size as a PNG goes by its grain; 0.93 of it here)
+        assert!(filtered > 0 && filtered < traced * 96 / 100, "{filtered} and {traced} bytes");
     }
 
     /// An edit's answer waits for no picture; and one that waited too long
@@ -592,7 +648,7 @@ mod tests {
     fn an_idle_thread_keeps_no_scene() {
         let (tx, rx) = channel();
         let mut cache = TerrainCache::default();
-        without(&now(json!([{ "type": "plane" }, { "type": "box" }])), None, &|i| i == 1, &mut cache).unwrap();
+        without(&now(json!([{ "type": "plane" }, { "type": "box" }])), None, &|i| i == 1, true, &mut cache).unwrap();
         assert_eq!(cache.read, 2);
         let asks = |tx: &Sender<Task>| {
             let (reply, _) = channel();
