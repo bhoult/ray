@@ -4814,7 +4814,10 @@ impl App {
             s.max_samples = st.wants(s.max_samples);
             // (in about eight passes: each pass's post and hand-over cost as
             // much as a sample of a simple scene)
-            s.spp = s.spp.max(s.max_samples.div_ceil(8)).min(64);
+            // (and never in one, where the picture is filtered: that goes by
+            // how far the passes are apart)
+            let eighth = s.max_samples.div_ceil(8);
+            s.spp = if s.denoise { eighth } else { s.spp.max(eighth) }.min(64);
         }
         if self.moving() {
             s.spp = 1;

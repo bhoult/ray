@@ -591,6 +591,7 @@ A light is any object whose material has emission. The scene panel's **+ Light**
 | `src/render/shade.rs` | surfaces, textures, lighting, and the Direct, path-traced and debug integrators |
 | `src/render/mod.rs` | frames, accumulation, the tile pass |
 | `src/render/temporal.rs` | the moving view gathered over its frames |
+| `src/render/denoise.rs` | the grain filtered out of still pictures with few samples |
 | `src/render/post.rs` | bloom (five levels, a quarter to a sixty-fourth of the resolution), edge AA, tone mapping |
 | `src/render/atmos.rs` | sky and fog |
 | `src/render/pattern.rs` | procedural patterns (Voronoi, marble, wood, bricks, ...) as points and as a pixel sees them, and bump |

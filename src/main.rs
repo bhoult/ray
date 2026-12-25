@@ -61,6 +61,8 @@ headless options:
   --view N|NAME       from one of the scene's saved views (its number, from 1,
                       or its name)
   --set JSON          render settings, e.g. '{\"ao\": false, \"max_steps\": 96}'
+                      ({\"denoise\": false}: the grain of a few frames is left in;
+                      it is filtered out from two frames on)
   --bench             print the time of every frame
   --device D          gpu+cpu sharing (both, the default), gpu or cpu
   --time T            the water's clock (its waves as at T seconds) and the stars' twinkle (RAY_TEST_RIPPLES=
@@ -520,10 +522,10 @@ fn run_args() -> Result<(), String> {
     let mut times = Vec::new();
     #[cfg(feature = "profile")]
     println!("heap before the first frame: {}", prof::heap_since(&mut heap));
+    // (--time also sets the stars' twinkle)
+    let view = render::View { profile: args.bench, twinkle: (args.time != 0.0).then_some(args.time), ..Default::default() };
     for f in 0..args.frames.max(1) {
-        // --time also sets the stars' twinkle
-        let twinkle = (args.time != 0.0).then_some(args.time);
-        r.render(&scene, &cam, &s, w, h, 0, &render::View { profile: args.bench, twinkle, ..Default::default() }, &waves);
+        r.render(&scene, &cam, &s, w, h, 0, &view, &waves);
         let fs = r.stats;
         times.push(fs.trace_ms + fs.post_ms);
         if args.bench {
@@ -540,6 +542,12 @@ fn run_args() -> Result<(), String> {
             #[cfg(feature = "profile")]
             println!("  heap: {}", prof::heap_since(&mut heap));
         }
+    }
+    // the grain filtered out, of the last frame (settings `denoise`).
+    // RAY_DENOISE=0: left as traced whatever the scene says (tools/parity.sh
+    // compares what the two devices trace)
+    if std::env::var_os("RAY_DENOISE").is_none_or(|v| v != "0") && r.denoise(&scene, &cam, &s, &view, &|| false) {
+        println!("grain filtered out in {:.1} ms", r.stats.denoise_ms);
     }
     if let Some(g) = &r.gpu {
         match &g.error {

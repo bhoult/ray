@@ -148,7 +148,7 @@ impl App {
             // settled as it gets (a fountain's never gathered the samples
             // asked for, and its screenshot came when the time was up)
             let moving = self.restless() || !self.world.bodies.is_empty();
-            let settled = self.stats.samples >= p.samples || !self.stats.traced || moving;
+            let settled = self.stats.settled() >= p.samples || !self.stats.traced || moving;
             let late = Instant::now() > p.deadline;
             if !(current && settled || late) {
                 waiting.push(p);

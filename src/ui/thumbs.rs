@@ -218,7 +218,7 @@ fn draw(bytes: &[u8], sh: &Shared, first: &(dyn Fn(egui::ColorImage) + Sync)) ->
     let cam = crate::start_camera(&scene);
     let s = crate::initial_settings(&scene, None).ok()?;
     let samples = if s.mode == Mode::PathTrace { PATH_SAMPLES } else { SAMPLES };
-    let s = Settings { device: Device::Cpu, spp: 1, max_samples: samples, accumulate: true, fast_motion: false, scale: 1.0, ..s };
+    let s = Settings { device: Device::Cpu, spp: 1, max_samples: samples, accumulate: true, fast_motion: false, scale: 1.0, denoise: false, ..s };
     let mut r = Renderer::new();
     let t = Instant::now();
     let mut img = None;

@@ -9,6 +9,7 @@
 pub mod atmos;
 pub mod nurbs;
 pub mod pattern;
+pub mod denoise;
 mod post;
 pub mod shade;
 pub mod temporal;
@@ -367,6 +368,19 @@ pub struct Frame {
     /// Nothing else reads it, and it is a plane of a frame's few (26 MB of
     /// a 4K view's) that every pass of the CPU's wrote
     pub cost: Vec<f32>,
+    /// of every pass, the mean over the channels of its sum squared, by its
+    /// samples: how far the passes are apart, which is the noise the filter
+    /// goes by (denoise.rs). There only while a still view with few samples
+    /// is to be filtered, and of how many passes
+    squares: Vec<f32>,
+    passes: u32,
+    /// one over three times the samples of the pass in hand, while its
+    /// squares are added up
+    measure: Option<f32>,
+    /// the filtered picture, and the samples it was made from (0: none is
+    /// there, and the picture shown is the samples' own)
+    denoiser: denoise::Denoiser,
+    calm: u32,
     /// 0xAARRGGBB, `pw` x `ph`
     pub out: Vec<u32>,
     bloom: post::Bloom,
@@ -389,6 +403,11 @@ impl Frame {
             inv: 1.0,
             ids: vec![-1; n],
             cost: Vec::new(),
+            squares: Vec::new(),
+            passes: 0,
+            measure: None,
+            denoiser: Default::default(),
+            calm: 0,
             out: vec![0u32; pw * ph],
             bloom: post::Bloom::new(pw, ph),
         }
@@ -421,7 +440,14 @@ impl Frame {
         fit(&mut self.ids, n, 8, -1);
         fit(&mut self.out, pw * ph, 0, 0);
         self.bloom = post::Bloom::new(pw, ph);
+        self.unfiltered();
         (self.w, self.h, self.pw, self.ph) = (w, h, pw, ph);
+    }
+
+    /// The filter's memory given back: the picture is the samples' own.
+    fn unfiltered(&mut self) {
+        (self.squares, self.passes, self.measure, self.calm) = (Vec::new(), 0, None, 0);
+        self.denoiser.free();
     }
 
     /// The pixels' cost plane: made (`on`, the cost heat map is shown) or
@@ -517,6 +543,21 @@ pub struct FrameStats {
     pub gpu_chunks: u32,
     /// with depth of field: the distance in focus, metres (0: a pinhole)
     pub focus: f32,
+    /// a still picture with few samples, to be filtered (settings
+    /// `denoise`); the samples the filtered picture shown was made from (0:
+    /// it is as traced), and how long the filter took
+    pub grainy: bool,
+    pub denoised: u32,
+    pub denoise_ms: f32,
+}
+
+impl FrameStats {
+    /// The samples behind the picture shown, which is asked for one with so
+    /// many (a screenshot): those traced, or where it is to be filtered the
+    /// ones the filter has had.
+    pub fn settled(&self) -> u32 {
+        if self.grainy { self.denoised } else { self.samples }
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -886,7 +927,8 @@ const STREAM_PIXELS: usize = 2_200_000;
 /// allocator's do): then so does each of their rows, which are whole lines
 /// of the cache apart, and they can be written past it four pixels at a time.
 fn planes_on16(frame: &Frame) -> bool {
-    frame.pw.is_multiple_of(4) && frame.acc.iter().map(|p| p.as_ptr() as usize).chain([frame.ids.as_ptr() as usize]).all(|p| p & 15 == 0)
+    let squares = Some(&frame.squares).filter(|p| !p.is_empty());
+    frame.pw.is_multiple_of(4) && frame.acc.iter().chain(squares).map(|p| p.as_ptr() as usize).chain([frame.ids.as_ptr() as usize]).all(|p| p & 15 == 0)
 }
 
 /// `merge`, the rows written past the cache if `stream` (and the planes
@@ -898,6 +940,8 @@ fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, stre
     let [a0, a1, a2] = &mut frame.acc;
     let acc = [Shared::new(a0), Shared::new(a1), Shared::new(a2)];
     let ids = Shared::new(&mut frame.ids);
+    let measure = frame.measure;
+    let squares = Shared::new(&mut frame.squares);
     bands.par_iter().enumerate().for_each(|(bi, &band)| {
         for r in 0..TILE {
             let row = band as usize * TILE + r;
@@ -907,7 +951,8 @@ fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, stre
             // what the crate is built for (.cargo/config.toml); and with
             // `stream` every plane's row starts on a 16-byte boundary
             unsafe {
-                merge_row(src, [acc[0].slice(at, pw), acc[1].slice(at, pw), acc[2].slice(at, pw)], ids.slice(at, pw), fresh, stream);
+                let squares = measure.map(|k| (squares.slice(at, pw), k));
+                merge_row(src, [acc[0].slice(at, pw), acc[1].slice(at, pw), acc[2].slice(at, pw)], ids.slice(at, pw), squares, fresh, stream);
             }
         }
         if stream {
@@ -929,10 +974,19 @@ fn merge_rows(frame: &mut Frame, words: &[u32], bands: &[u32], fresh: bool, stre
 /// The CPU has AVX2 (the crate is built for it: .cargo/config.toml), and
 /// with `stream` every plane's row starts on a 16-byte boundary.
 #[inline]
-unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], ids: &mut [i32], fresh: bool, stream: bool) {
+unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], ids: &mut [i32], squares: Option<(&mut [f32], f32)>, fresh: bool, stream: bool) {
     use std::arch::x86_64::*;
     let n = ids.len();
     assert!(src.len() >= n * 2 && acc.iter().all(|p| p.len() >= n));
+    // (the pass's squares, where they are measured: Frame::squares)
+    let (pq, per) = match squares {
+        Some((q, k)) => {
+            assert!(q.len() >= n);
+            (q.as_mut_ptr(), k)
+        }
+        None => (std::ptr::null_mut(), 0.0),
+    };
+    let measured = !pq.is_null();
     let [ar, ag, ab] = acc;
     let (pr, pg, pb, pi) = (ar.as_mut_ptr(), ag.as_mut_ptr(), ab.as_mut_ptr(), ids.as_mut_ptr());
     // (one pixel: the row's ends)
@@ -942,6 +996,10 @@ unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], ids: &mut [i32], fresh: b
         unsafe {
             (*pr.add(x), *pg.add(x), *pb.add(x)) = if fresh { (c[0], c[1], c[2]) } else { (*pr.add(x) + c[0], *pg.add(x) + c[1], *pb.add(x) + c[2]) };
             *pi.add(x) = src[x * 2 + 1] as i32;
+            if measured {
+                let q = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) * per;
+                *pq.add(x) = if fresh { q } else { *pq.add(x) + q };
+            }
         }
     };
     let whole = n / 8 * 8;
@@ -969,6 +1027,17 @@ unsafe fn merge_row(src: &[u32], acc: [&mut [f32]; 3], ids: &mut [i32], fresh: b
                 _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<9>(c), nine)), scale),
                 _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32::<18>(c), nine)), scale),
             ];
+            if measured {
+                let q = _mm256_fmadd_ps(chan[0], chan[0], _mm256_fmadd_ps(chan[1], chan[1], _mm256_mul_ps(chan[2], chan[2])));
+                let (q, to) = (_mm256_mul_ps(q, _mm256_set1_ps(per)), pq.add(x));
+                if !fresh {
+                    _mm256_storeu_ps(to, _mm256_add_ps(_mm256_loadu_ps(to), q));
+                } else if stream {
+                    past(to, q);
+                } else {
+                    _mm256_storeu_ps(to, q);
+                }
+            }
             for (v, sum) in chan.into_iter().zip([pr, pg, pb]) {
                 // (a sum that is added to is read, and so in the cache:
                 // written there)
@@ -1100,7 +1169,12 @@ impl Renderer {
         // gathered. It used to show what the last pass's CPU rows cost, the
         // GPU's rows empty, and a view that had all its samples stayed so)
         let heat_new = self.frame.as_mut().unwrap().heat_plane(view.heat);
-        let fresh = !accumulate || self.key.as_ref() != Some(&key);
+        // (a still view with few samples is filtered: that goes by how far
+        // its passes are apart, from the first on. Turned on over samples
+        // gathered without, the picture is begun anew)
+        let filtered = s.denoise && accumulate && !self.live;
+        let unmeasured = filtered && self.samples > 0 && self.samples < denoise::OFF && self.frame.as_ref().unwrap().passes == 0;
+        let fresh = !accumulate || self.key.as_ref() != Some(&key) || unmeasured;
         // not accumulating, a frame of an unchanged view is the same frame
         // again (the same jitter and seeds): done once it is traced (the
         // debug views ran CPU and GPU flat out redrawing it)
@@ -1119,6 +1193,12 @@ impl Renderer {
         }
         if fresh && !done {
             self.samples = 0;
+        }
+        let frame = self.frame.as_mut().unwrap();
+        if !filtered || self.samples >= denoise::OFF {
+            frame.unfiltered();
+        } else if self.samples == 0 {
+            (frame.passes, frame.calm) = (0, 0);
         }
         self.key = Some(key);
         self.stopped = false;
@@ -1156,6 +1236,15 @@ impl Renderer {
             }
             let base = self.samples;
             let total = base + spp;
+            frame.measure = None;
+            if filtered && base < denoise::OFF {
+                let n = frame.pw * frame.ph + 8;
+                if frame.squares.len() != n {
+                    frame.squares = vec![0.0; n];
+                }
+                frame.measure = Some(1.0 / (3 * spp) as f32);
+                frame.passes += 1;
+            }
             // who traces which bands (the heat map measures CPU cycles: CPU only)
             let n_bands = frame.ph / TILE;
             let gpu_ok = match (&mut self.gpu, s.device) {
@@ -1370,18 +1459,7 @@ impl Renderer {
         cam = full;
         cam.setup(frame.w as u32, frame.h as u32);
         let heat_max = (cycles as f32 / cpu_pixels * 3.0).max(1.0);
-        if debug {
-            post::plain(frame, s.mode == Mode::Albedo);
-        } else {
-            let tw = view.twinkle.filter(|_| s.twinkle).map(|time| post::Twinkle { cam: &cam, env: &scene.env, cone, time });
-            post::run(s, frame, s.edge_aa && self.samples < 4 && gather.is_none(), tw.as_ref());
-        }
-        if view.heat {
-            post::heat(frame, heat_max);
-        }
-        if let Some((a, b)) = view.selected {
-            post::outline(frame, a as i32, b as i32);
-        }
+        finish(frame, scene, &cam, cone, s, view, s.edge_aa && self.samples < 4 && gather.is_none(), heat_max);
         let post_ms = t1.elapsed().as_secs_f32() * 1000.0;
         self.stats = FrameStats {
             trace_ms,
@@ -1398,8 +1476,64 @@ impl Renderer {
             cpu_ms,
             gpu_chunks,
             focus,
+            grainy: filtered && self.samples < denoise::OFF && s.max_samples >= denoise::LEAST,
+            denoised: frame.calm,
+            denoise_ms: self.stats.denoise_ms,
         };
         frame
+    }
+
+    /// Whether the picture in hand is one for the filter (settings
+    /// `denoise`): a still view's, with few samples, and more of them than
+    /// the filter has had.
+    pub fn grainy(&self) -> bool {
+        self.stats.grainy && self.samples >= denoise::LEAST && self.frame.as_ref().is_some_and(|f| f.passes >= 2 && f.calm < self.samples)
+    }
+
+    /// Filters the picture of the last `render` (of this scene, view and
+    /// settings), where it is one to filter (`grainy`), and makes the picture
+    /// to be shown from that. It stays what is shown, with whatever changes
+    /// after the trace, until a newer one is made or the view changes; the
+    /// samples go on as if nothing were. False: there was nothing to filter,
+    /// or `stop` said to leave off.
+    pub fn denoise(&mut self, scene: &Scene, cam: &Camera, s: &Settings, view: &View, stop: &(dyn Fn() -> bool + Sync)) -> bool {
+        if !self.grainy() {
+            return false;
+        }
+        let t = Instant::now();
+        let samples = self.samples;
+        let frame = self.frame.as_mut().unwrap();
+        // (its planes are written over from here on)
+        frame.calm = 0;
+        let noisy = denoise::Noisy { sums: [&frame.acc[0], &frame.acc[1], &frame.acc[2]], squares: &frame.squares, samples, passes: frame.passes, w: frame.pw, h: frame.ph };
+        let made = frame.denoiser.run(&noisy, stop);
+        if made {
+            frame.calm = samples;
+            let mut cam = *cam;
+            cam.setup(frame.w as u32, frame.h as u32);
+            finish(frame, scene, &cam, cam.pixel_angle * s.detail.max(0.05), s, view, s.edge_aa && samples < 4, self.stats.heat_max);
+        }
+        self.stats.denoised = frame.calm;
+        self.stats.denoise_ms = t.elapsed().as_secs_f32() * 1000.0;
+        made
+    }
+}
+
+/// From a frame's colours to the picture shown: the post pass, and what is
+/// drawn over it. `cam` is set up for the frame, `cone` its pixels' width.
+#[allow(clippy::too_many_arguments)]
+fn finish(frame: &mut Frame, scene: &Scene, cam: &Camera, cone: f32, s: &Settings, view: &View, edge_aa: bool, heat_max: f32) {
+    if !matches!(s.mode, Mode::Direct | Mode::PathTrace) {
+        post::plain(frame, s.mode == Mode::Albedo);
+    } else {
+        let tw = view.twinkle.filter(|_| s.twinkle).map(|time| post::Twinkle { cam, env: &scene.env, cone, time });
+        post::run(s, frame, edge_aa, tw.as_ref());
+    }
+    if view.heat {
+        post::heat(frame, heat_max);
+    }
+    if let Some((a, b)) = view.selected {
+        post::outline(frame, a as i32, b as i32);
     }
 }
 
@@ -1417,6 +1551,9 @@ struct Planes<'a> {
     /// (only where `heat`: the plane is empty otherwise)
     cost: Shared<'a, f32>,
     heat: bool,
+    /// the passes' squares (Frame::squares), and what a sum's is times
+    squares: Shared<'a, f32>,
+    measure: Option<f32>,
     pw: usize,
 }
 
@@ -1448,6 +1585,8 @@ fn trace_pass(
         ids: Shared::new(&mut frame.ids),
         heat: !frame.cost.is_empty(),
         cost: Shared::new(&mut frame.cost),
+        squares: Shared::new(&mut frame.squares),
+        measure: frame.measure,
         pw: frame.pw,
     };
     let steps = AtomicU64::new(0);
@@ -1571,6 +1710,13 @@ fn render_rows(
                     let total = if fresh { c[ch] } else { F8::load(acc) + c[ch] };
                     total.store(acc);
                 }
+            }
+            if let Some(k) = p.measure {
+                // SAFETY: as above (and the plane is there while they are
+                // measured)
+                let to = unsafe { p.squares.slice(i, 8) };
+                let q = sum.length_sq() * k;
+                (if fresh { q } else { F8::load(to) + q }).store(to);
             }
             let spent = vm::ticks() - c0;
             cycles += spent;
@@ -2655,10 +2801,11 @@ mod tests {
         let src: Vec<u32> = (0..n * 2).map(|_| next()).collect();
         let mut planes: Vec<Vec<f32>> = (0..3).map(|k| before[k][..n + 3].to_vec()).collect();
         let mut ids = vec![77i32; n + 3];
+        let mut squares = vec![0.5f32; n + 3];
         {
             let [a0, a1, a2] = &mut planes[..] else { unreachable!() };
             // SAFETY: AVX2 is what the crate is built for; nothing is written past the cache
-            unsafe { merge_row(&src, [&mut a0[..n], &mut a1[..n], &mut a2[..n]], &mut ids[..n], false, false) };
+            unsafe { merge_row(&src, [&mut a0[..n], &mut a1[..n], &mut a2[..n]], &mut ids[..n], Some((&mut squares[..n], 0.25)), false, false) };
         }
         for x in 0..n + 3 {
             let c = gpu::rgb9e5(src[(x * 2).min(n * 2 - 1)]);
@@ -2667,6 +2814,9 @@ mod tests {
                 assert_eq!(planes[k][x].to_bits(), sum.to_bits(), "a row of 13: pixel {x}, channel {k}");
             }
             assert_eq!(ids[x], if x < n { src[x * 2 + 1] as i32 } else { 77 }, "a row of 13: pixel {x}: the object");
+            // (the pass's squares, for the filter: by eights and one by one)
+            let q = if x < n { 0.5 + 0.25 * (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]) } else { 0.5 };
+            assert!((squares[x] - q).abs() <= q * 1e-6, "a row of 13: pixel {x}: its squares {} for {q}", squares[x]);
         }
     }
 
@@ -3325,6 +3475,81 @@ mod tests {
                     assert!(top > 6.0, "{device:?}: the disk is not mirrored ({top})");
                 }
             }
+        }
+    }
+
+    /// A still view's grain is filtered (settings `denoise`): the picture
+    /// shown is calmer and stays so while more samples come, the samples
+    /// themselves are to the bit what they are without the filter, and with
+    /// `denoise::OFF` of them so is the picture. A single pass, a moving view
+    /// and one with the setting off are not filtered at all.
+    #[test]
+    fn a_still_view_is_filtered_and_its_samples_are_not() {
+        let sc = scene(serde_json::json!({
+            "environment": { "clouds": 0, "fog_density": 0 },
+            "objects": [{ "type": "plane", "material": { "color": [0.5, 0.5, 0.5], "roughness": 0.9 } }, { "type": "sphere", "radius": 0.5, "position": [0, 0.5, 0] }]
+        }));
+        let cam = Camera::new(Vec3::new(0.0, 1.0, 3.0), 0.0, -0.2, 50.0);
+        let (view, waves) = (View::default(), Waves::default());
+        let with = |denoise: bool, spp: u32| Settings { mode: Mode::PathTrace, bounces: 2, device: Device::Cpu, max_samples: 2048, spp, denoise, ..Settings::default() };
+        let mut plain = Renderer::new();
+        let mut calm = Renderer::new();
+        let pass = |r: &mut Renderer, s: &Settings| {
+            r.render(&sc, &cam, s, 64, 40, 1, &view, &waves);
+        };
+        let sums = |r: &Renderer| r.frame.as_ref().unwrap().acc.iter().flatten().map(|v| v.to_bits()).collect::<Vec<u32>>();
+        let out = |r: &Renderer| r.frame.as_ref().unwrap().out.clone();
+        // (how far its pixels are from those beside them)
+        let rough = |r: &Renderer| {
+            let f = r.frame.as_ref().unwrap();
+            (0..f.h).flat_map(|y| (1..f.w).map(move |x| (y, x))).map(|(y, x)| ((f.out[y * f.pw + x] >> 8 & 255) as i32 - (f.out[y * f.pw + x - 1] >> 8 & 255) as i32).unsigned_abs()).sum::<u32>()
+        };
+        let (on, off) = (with(true, 1), with(false, 1));
+        pass(&mut calm, &on);
+        assert!(!calm.denoise(&sc, &cam, &on, &view, &|| false), "one pass, which says nothing of its noise, was filtered");
+        assert_eq!((calm.stats.samples, calm.stats.settled()), (1, 0));
+        for _ in 1..4 {
+            pass(&mut calm, &on);
+        }
+        assert!(!calm.denoise(&sc, &cam, &on, &view, &|| true), "told to leave off, it did not");
+        assert!(calm.denoise(&sc, &cam, &on, &view, &|| false));
+        assert!(!calm.denoise(&sc, &cam, &on, &view, &|| false), "the same samples filtered again");
+        assert_eq!((calm.stats.samples, calm.stats.settled()), (4, 4));
+        for _ in 0..4 {
+            pass(&mut plain, &off);
+            assert!(!plain.denoise(&sc, &cam, &off, &view, &|| false), "filtered with the setting off");
+        }
+        assert_eq!(plain.stats.settled(), 4);
+        assert_eq!(sums(&plain), sums(&calm), "the filter changed the samples");
+        assert!(rough(&calm) * 2 < rough(&plain), "not calmer: {} for {}", rough(&calm), rough(&plain));
+        let shown = out(&calm);
+        pass(&mut calm, &on);
+        assert_eq!((calm.stats.samples, calm.stats.settled()), (5, 4));
+        assert!(out(&calm) == shown, "the filtered picture went as another sample came");
+        // to the last sample: nothing of the filter is left
+        for (r, denoise) in [(&mut calm, true), (&mut plain, false)] {
+            let s = with(denoise, 64);
+            r.key = None;
+            for _ in 0..denoise::OFF / 64 {
+                pass(r, &s);
+                r.denoise(&sc, &cam, &s, &view, &|| false);
+            }
+            assert_eq!(r.stats.settled(), denoise::OFF);
+        }
+        assert!(sums(&calm) == sums(&plain) && out(&calm) == out(&plain), "with {} samples the picture is not as traced", denoise::OFF);
+        // turned on over samples gathered without: begun anew, as nothing
+        // is known of their noise
+        plain.key = None;
+        for _ in 0..3 {
+            pass(&mut plain, &off);
+        }
+        pass(&mut plain, &on);
+        assert_eq!(plain.stats.samples, 1);
+        // a moving view, at the still one's size
+        calm.view_kind(true, 32, 24);
+        for _ in 0..3 {
+            calm.render(&sc, &cam, &on, 32, 24, 1, &view, &waves);
+            assert!(!calm.denoise(&sc, &cam, &on, &view, &|| false), "a moving view was filtered");
         }
     }
 
