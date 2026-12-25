@@ -188,8 +188,10 @@ impl Paced {
     /// two beats to begin with, and as many more as its frames then take
     /// (by the pixels it would be more than they need: a part of a frame's
     /// time is not its pixels').
-    pub fn watch(&mut self, scale: f32, most: f32) {
-        if scale >= Paced::floor(most) * (SELF_UNDER / SELF_FLOOR) {
+    /// Not where its frames are `gathered` into a sharper picture: that is
+    /// not coarse, and half the pictures would be a price for nothing.
+    pub fn watch(&mut self, scale: f32, most: f32, gathered: bool) {
+        if gathered || scale >= Paced::floor(most) * (SELF_UNDER / SELF_FLOOR) {
             self.under = 0;
             return;
         }
@@ -653,24 +655,33 @@ mod tests {
         let mut p = Paced::default();
         // a little under the floor is let be, however long
         for _ in 0..200 {
-            p.watch(0.353, 1.0);
+            p.watch(0.353, 1.0, false);
         }
         assert!(!p.on);
         // a dip after a late frame (HOLD_FIRST frames, then back up): no
         for _ in 0..HOLD_FIRST {
-            p.watch(0.3, 1.0);
+            p.watch(0.3, 1.0, false);
         }
-        p.watch(0.42, 1.0);
+        p.watch(0.42, 1.0, false);
         for _ in 0..HOLD_FIRST {
-            p.watch(0.3, 1.0);
+            p.watch(0.3, 1.0, false);
         }
         assert!(!p.on, "two dips are not a fraction that stays under");
+        // under for as long as it likes where frames are gathered: a sharp
+        // picture already, at every beat
+        for _ in 0..200 {
+            p.watch(0.2, 1.0, true);
+        }
+        assert!(!p.on);
+        for _ in 0..HOLD_FIRST {
+            p.watch(0.3, 1.0, false);
+        }
         // under for longer: the floor, two beats to begin with
-        p.watch(0.3, 1.0);
+        p.watch(0.3, 1.0, false);
         assert!(p.on && p.k == 2, "k {}", p.k);
         let mut far = Paced::default();
         for _ in 0..=HOLD_FIRST {
-            far.watch(0.2, 1.0);
+            far.watch(0.2, 1.0, false);
         }
         assert!(far.on && far.k == 2);
         // its frames take 42 ms: three beats after a few of them, and they
@@ -713,11 +724,11 @@ mod tests {
         assert_eq!((Paced::floor(1.0), Paced::floor(0.3)), (SELF_FLOOR, 0.3));
         let mut low = Paced::default();
         for _ in 0..200 {
-            low.watch(0.27, 0.3);
+            low.watch(0.27, 0.3, false);
         }
         assert!(!low.on, "0.27 of an allowed 0.3 is a little under");
         for _ in 0..=HOLD_FIRST {
-            low.watch(0.2, 0.3);
+            low.watch(0.2, 0.3, false);
         }
         assert!(low.on);
         // and the frame rate's fraction, handed the floor, goes on from it

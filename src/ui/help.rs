@@ -37,7 +37,7 @@ const CONTROLS: &[(&str, &str)] = &[
     ("[ and ]", "Fly speed down / up."),
     ("Ctrl+K", "Find a command: type a few letters of any command, render mode, look, shape to add or object to select; the arrows choose, Enter runs it."),
     ("1 - 7", "Render modes: direct, path traced, normals, albedo, depth, search steps, object cost."),
-    ("game mode: mouse, W A S D, Shift", "Look, walk, run (hold Shift, or tap it while moving: you run on until you stop). You hop onto ledges up to a third of your height."),
+    ("game mode: mouse, W A S D, Shift", "Look, walk, run (hold Shift, or tap it while moving: you run on until you stop). You step up onto ledges up to a third of your height, and loose things you walk into give way, the light ones first."),
     ("game mode: Space", "Jump: a metre on Earth, higher where gravity is weaker (Environment > World). With W, A, S or D held, a leap that way."),
     ("game mode: left button", "Gravity gun: hold to charge (the ring round the crosshair fills over a second and a half), let go to fire. Whatever is under the crosshair within about 30 m is sent off the way you look, harder the longer you held it: a tap nudges, a full charge sends 20 kg at 40 m/s (heavier things slower), spinning it when hit off centre. The crosshair turns orange over something it can move; locked objects stay put. Ctrl+Z (back in editing) puts a shot object back."),
     ("game mode: right button", "Rocket pack, held: it builds up over two seconds (the gauge bottom right; past its tick it lifts you). It is on your back: look down to lean forward and fly forward, up to lean back; never more than 40 degrees."),

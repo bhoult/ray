@@ -80,6 +80,8 @@ pub struct Surf {
     /// lanes on anchored objects (sdf::Program::anchored): f32's floor there
     /// is the offset's, not the world position's
     pub fine: M8,
+    /// how much it curves (one over its radius) where that is known: on balls
+    pub curve: F8,
 }
 
 pub struct Sample {
@@ -199,6 +201,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
     // (the pixel's footprint: close up, secondary rays start that close and AO
     // looks that small; terrain keeps 1, its grit and cavities scale themselves)
     let mut foot = hit.t * cone;
+    let mut curve = F8::zero();
     let mut terrain = M8::none_set();
     // terrain lanes coloured by fraktal's terrain material
     let mut terrain_tex = M8::none_set();
@@ -215,6 +218,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
         match &o.shape {
             Shape::Sphere { c, r } => {
                 n = V8::select(g, (p - *c) * (1.0 / r), n);
+                curve = F8::select(g, F8::splat(1.0 / r), curve);
                 mat = I8::select(g, om, mat);
             }
             Shape::Box { c, rot, half } => {
@@ -333,6 +337,9 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
         let bscale = g1(&ms.bump_scale, m.bump_scale);
         let warp = g1(&ms.warp, m.warp);
         let sharp = g1(&ms.sharpness, m.sharpness);
+        let mean = (g1(&ms.mean[0], m.mean[0]), g1(&ms.mean[1], m.mean[1]));
+        // the pixel, as wide as this sample speaks for (Ray.run, Ray.wide)
+        let wide = ((ray.run + hit.t) * cone + ray.wide * hit.t) * regs.share;
         let world = if uniform { I8::splat(m.world as i32) } else { I8::gather(&ms.world, mat) }.eq(I8::splat(1));
         let mut todo = pat;
         while todo.any() {
@@ -345,14 +352,18 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
             let at = V8::select(world, p, lp);
             let q = at * tscale;
             let qn = V8::select(world, n, ln);
+            // (the pixel in the pattern's units: an object's frame is scaled)
+            let size = wide * F8::select(world, F8::one(), F8::splat(o.local_m.m[0].length()));
+            let foot = pattern::Foot::new(size, qn, V8::select(world, ray.d, pattern::mat_apply(&o.local_m, ray.d).normalize()));
             let mut kinds = g & colour;
             while kinds.any() {
                 let k = texk.lane(kinds.bits().trailing_zeros() as usize);
                 let km = texk.eq(I8::splat(k)) & kinds;
                 kinds = kinds.and_not(km);
-                let (t, shade) = if k == tex::ORBIT { (orbit(trap, tscale, sharp), F8::one()) } else { pattern::eval(k, q, qn, warp, sharp) };
+                let foot = foot.scaled(tscale);
+                let (t, shade) = if k == tex::ORBIT { (orbit(trap, tscale, sharp), F8::one()) } else { pattern::seen(k, q, qn, warp, sharp, &foot, mean) };
                 albedo = V8::select(km, V8::lerp(albedo, albedo2, t) * shade, albedo);
-                rough = F8::select(km, F8::lerp(rough, rough2, t), rough);
+                rough = F8::select(km, pattern::finish(k, rough, rough2, t, sharp, &foot), rough);
                 metal = F8::select(km, F8::lerp(metal, metal2, t), metal);
                 emission = V8::select(km, V8::lerp(emission, emission2, t), emission);
             }
@@ -362,7 +373,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
                 let k = bumpk.lane(kinds.bits().trailing_zeros() as usize);
                 let km = bumpk.eq(I8::splat(k)) & kinds;
                 kinds = kinds.and_not(km);
-                let gq = pattern::gradient(k, qb, qn, warp, sharp);
+                let gq = pattern::gradient(k, qb, qn, warp, sharp, &foot.scaled(bscale));
                 // back to world directions: q = scale * m (p - t), so the
                 // world gradient is scale * m^T gq (the pattern scale cancels
                 // out of the relief, so fine and coarse patterns bump alike)
@@ -395,7 +406,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
     let scatter = V8::select(water, albedo2 * ctx.env.daylight, V8::zero());
     let absorb = V8::select(water, V8::splat(WATER_ABSORB), absorb);
 
-    Surf { p, n, albedo, emission, rough, metal, trans, ior, spec, absorb, scatter, ao, terrain, node, transl, foot, dp, fine }
+    Surf { p, n, albedo, emission, rough, metal, trans, ior, spec, absorb, scatter, ao, terrain, node, transl, foot, dp, fine, curve }
 }
 
 /// The orbit pattern: a fractal's orbit trap through the two colours and
@@ -540,9 +551,16 @@ fn water_foam(ctx: &Ctx, p: V8, steep: F8, foot: F8, live: M8) -> F8 {
     let seed = I8::splat(0x27d4_eb2f);
     let shown = |k: f32| (F8::splat(1.5) - foot * k).clamp(0.0, 1.0);
     let (n1, _, _) = noised8(p.x * 1.1 + tt * 0.10, p.z * 1.1 - tt * 0.08, seed);
-    // (bubbles: their mean where they are too fine to see)
-    let n2 = (noised8(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).0 - 0.5) * shown(16.0);
-    let n3 = (noised8(p.x * 17.0, p.z * 17.0, seed).0 - 0.5) * shown(51.0);
+    // (bubbles: their mean where they are too fine to see, and no noise
+    // worked out for them there: most of a sea is far off)
+    let (f2, f3) = (shown(16.0), shown(51.0));
+    let (mut n2, mut n3) = (F8::zero(), F8::zero());
+    if (f2.gt(F8::zero()) & some).any() {
+        n2 = (noised8(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).0 - 0.5) * f2;
+    }
+    if (f3.gt(F8::zero()) & some).any() {
+        n3 = (noised8(p.x * 17.0, p.z * 17.0, seed).0 - 0.5) * f3;
+    }
     // the lines: closer together and fuller toward the shore
     let wave = (shore * 9.0 - tt * 0.9 + n1 * 5.0).sin() * 0.5 + 0.5;
     let lace = n2 * 0.9 + n3 * 0.7;
@@ -567,8 +585,11 @@ fn terrain_material(tr: &Terrain, p: V8, rt: F8, n: V8, d: V8, cone: f32) -> (V8
     let fade = (F8::one() - rt * 0.01).max(F8::zero()) * 0.35;
     let nx = g1x.neg_mul_add(fade, n.x);
     let nz = g1z.neg_mul_add(fade, n.z);
-    let (n2, _, _) = noised8(p.x * 2.9, p.z * 2.9, seed);
-    let n2 = (n2 - 0.5).mul_add(shown(F8::splat(2.9)), F8::splat(0.5));
+    let f2 = shown(F8::splat(2.9));
+    let mut n2 = F8::splat(0.5);
+    if f2.gt(F8::zero()).any() {
+        n2 = (noised8(p.x * 2.9, p.z * 2.9, seed).0 - 0.5).mul_add(f2, n2);
+    }
     let (macro_n, g3x, g3z) = noised8(p.x * 0.06, p.z * 0.06, seed);
     let macro_n = macro_n - 0.5;
     let fade = (F8::one() - rt * 0.04).max(F8::zero()) * 0.08;
@@ -659,6 +680,24 @@ fn through(ctx: &Ctx, sf: &Surf, d: V8, n: V8) -> V8 {
     let rim = F8::one() - n.dot(-d).abs().min(F8::one());
     let amount = (t2 * t2 * (rim + 0.6)).mul_add(F8::splat(1.5), F8::splat(0.12));
     V8::splat(ctx.env.sun_col) * (amount * sf.transl)
+}
+
+/// How much of a pixel sample `k` speaks for, across. A moving view's only
+/// sample stands for all of it; of a still view's, which are spread over the
+/// pixel, the k-th for the k-th part of its area: so its first pictures are
+/// calm, and the one it settles to is as sharp as its samples make it.
+pub fn share(k: u32) -> f32 {
+    1.0 / ((k + 1) as f32).sqrt()
+}
+
+/// `ray`, sent on by the surface that `from` met after `t` metres, as wide as
+/// the pixel is there. A ball spreads the rays it sends on (`turn`: the
+/// angle it turns them by for each its normal turns by, 2 in a mirror), and
+/// a rough surface scatters them.
+#[inline(always)]
+fn widened(ray: Ray, from: &Ray, t: F8, sf: &Surf, turn: F8, cone: f32) -> Ray {
+    let run = from.run + t + from.wide * t * (1.0 / cone.max(1e-9));
+    Ray { run, wide: from.wide + run * cone * sf.curve * turn + sf.rough * sf.rough, ..ray }
 }
 
 /// How far to start secondary rays off the surface.
@@ -861,13 +900,16 @@ impl Path {
     fn advance(&mut self, ctx: &Ctx, regs: &mut Regs, hit: &Hit, col: &mut V8, disk: M8, cone: f32) -> Option<Surf> {
         let miss = self.active & hit.obj.eq(I8::splat(-1));
         if miss.any() {
-            let sky = atmos::sky(ctx, self.ray.d, disk);
-            // the sky as fill light (seen after a diffuse bounce) follows the ambient level
-            let sky = V8::select(disk, sky, sky * ctx.env.ambient);
             // in a medium (under water) out to nowhere: all that the water
             // scatters this way, its own deep colour (black, it drew a hard
-            // line under the horizon looking down into a bottomless lake)
-            let sky = V8::select(self.medium, self.scatter, sky);
+            // line under the horizon looking down into a bottomless lake); a
+            // group of rays all in it works out no sky
+            let mut sky = self.scatter;
+            if miss.and_not(self.medium).any() {
+                let above = atmos::sky(ctx, self.ray.d, disk);
+                // the sky as fill light (seen after a diffuse bounce) follows the ambient level
+                sky = V8::select(self.medium, sky, V8::select(disk, above, above * ctx.env.ambient));
+            }
             *col = V8::select(miss, self.thr.hadamard(sky) + *col, *col);
             self.active = self.active.and_not(miss);
         }
@@ -1095,6 +1137,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
         let mut w = V8::zero();
         let mut keep = M8::none_set();
         let mut inside = path.ray.inside;
+        let mut turn = F8::splat(2.0);
         let tm = act & sf.trans.gt(F8::splat(0.5));
         if tm.any() {
             let eta = F8::select(entering, F8::one() / sf.ior, sf.ior);
@@ -1104,12 +1147,14 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             let through = tm.and_not(tir);
             if bounce < 2 && through.any() {
                 // the reflection, traced once with simple shading
-                let rc = simple(ctx, regs, above, above_d, gdir, through, cone);
+                let ray = widened(Ray::new(above, above_d, gdir, I8::splat(-1)), &path.ray, hit.t, &sf, F8::splat(2.0), cone);
+                let rc = simple(ctx, regs, &ray, through, cone);
                 col = V8::select(through, path.thr.hadamard(rc) * fr + col, col);
             }
             let frost = V8::lerp(rd, -cdir, r2).normalize();
             new_d = V8::select(through, frost, new_d);
             new_o = V8::select(through, below, new_o);
+            turn = F8::select(through, sf.ior - 1.0, turn);
             new_od = V8::select(through, below_d, new_od);
             let wt = F8::select(tir, F8::one(), (F8::one() - fr) * sf.trans);
             w = V8::select(tm, V8::new(wt, wt, wt), w);
@@ -1129,7 +1174,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
         if path.active.none() {
             break;
         }
-        path.ray = Ray::new(new_o, new_od, new_d, inside);
+        path.ray = widened(Ray::new(new_o, new_od, new_d, inside), &path.ray, hit.t, &sf, turn, cone);
     }
     out.col = col;
     out
@@ -1137,10 +1182,10 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
 
 /// One traced reflection with simple shading (sun without shadow, ambient,
 /// sky reflections for shiny lanes): fraktal256's trace2.
-fn simple(ctx: &Ctx, regs: &mut Regs, o: V8, od: V8, d: V8, lm: M8, cone: f32) -> V8 {
+fn simple(ctx: &Ctx, regs: &mut Regs, ray: &Ray, lm: M8, cone: f32) -> V8 {
     let env = ctx.env;
-    let ray = Ray::new(o, od, d, I8::splat(-1));
-    let hit = trace::intersect(ctx, regs, &ray, F8::splat(ctx.s.max_dist), lm, cone);
+    let d = ray.d;
+    let hit = trace::intersect(ctx, regs, ray, F8::splat(ctx.s.max_dist), lm, cone);
     let miss = lm & hit.obj.eq(I8::splat(-1));
     let mut col = V8::zero();
     if miss.any() {
@@ -1148,7 +1193,7 @@ fn simple(ctx: &Ctx, regs: &mut Regs, o: V8, od: V8, d: V8, lm: M8, cone: f32) -
     }
     let hm = lm.and_not(miss);
     if hm.any() {
-        let sf = surface(ctx, regs, &ray, &hit, hm, cone);
+        let sf = surface(ctx, regs, ray, &hit, hm, cone);
         let nf = facing(d, &sf);
         let ndl = nf.dot3(env.sun_dir).max(F8::zero());
         let light = V8::splat(env.sun_col) * ndl + V8::splat(env.amb_col) * ((nf.y * 0.45 + 0.55) * sf.ao * (AMBIENT * env.ambient));
@@ -1266,6 +1311,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
         let mut w = V8::select(diff, sf.albedo, V8::one());
         w = V8::select(mm, schlick(sf.albedo, cosi), w);
         let mut inside = path.ray.inside;
+        let mut turn = F8::splat(2.0);
         let mut reflected = sm | mm;
         if tm.any() {
             let eta = F8::select(entering, F8::one() / sf.ior, sf.ior);
@@ -1277,6 +1323,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
             let frost = V8::lerp(rd, -cdir, r2).normalize();
             new_d = V8::select(through, frost, new_d);
             new_o = V8::select(through, below, new_o);
+            turn = F8::select(through, sf.ior - 1.0, turn);
             new_od = V8::select(through, below_d, new_od);
             path.cross(through, entering, &sf, hit.obj, &mut inside);
             reflected |= mirror;
@@ -1295,7 +1342,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
         if path.active.none() {
             break;
         }
-        path.ray = Ray::new(new_o, new_od, new_d, inside);
+        path.ray = widened(Ray::new(new_o, new_od, new_d, inside), &path.ray, hit.t, &sf, turn, cone);
     }
     clamp_indirect(&mut col, before);
     out.col = col;

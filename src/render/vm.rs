@@ -27,6 +27,9 @@ pub struct Regs {
     /// thr_jitter): detail at the edge of what the pixels resolve fades in
     /// over the samples instead of at one distance
     pub thr_k: F8,
+    /// how much of a pixel this sample speaks for, across: what the patterns
+    /// are filtered by (render/shade.rs share)
+    pub share: f32,
     /// the anchor table of the object being evaluated this frame (render/mod.rs
     /// anchors; null: none), set with ln_thr by Ctx::prepare before every
     /// evaluation of an object, from a Ctx that outlives it
@@ -56,6 +59,7 @@ impl Regs {
             o: [F8::zero(); NREG],
             ln_thr: f32::INFINITY,
             thr_k: F8::one(),
+            share: 1.0,
             table: (std::ptr::null(), 0),
             dp: V8::zero(),
             prof: Vec::new(),

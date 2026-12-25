@@ -131,7 +131,7 @@ const TX_WATER: u32 = 5u;
 const TX_ORBIT: u32 = 18u;
 
 const OBJ: u32 = 48u;
-const MAT: u32 = 30u;
+const MAT: u32 = 32u;
 const TER: u32 = 32u;
 
 const BIG: f32 = 1.0e9;
@@ -158,6 +158,14 @@ var<private> DP: vec3f = vec3f(0.0);
 
 /// This sample's factor on the marches' hit threshold (render/mod.rs thr_jitter).
 var<private> THR_K: f32 = 1.0;
+
+/// How much of a pixel this sample speaks for, across (render/shade.rs
+/// share); and of the ray whose hit `surface` is asked for, how wide the pixel
+/// was where it set out and how much more it widens (render/trace.rs Ray.run,
+/// Ray.wide): what the patterns are filtered by.
+var<private> SHARE: f32 = 1.0;
+var<private> RUN: f32 = 0.0;
+var<private> WIDE: f32 = 0.0;
 
 fn thr_jitter(smp: u32, pix: u32) -> f32 {
     if (smp == 0u) {
@@ -2195,142 +2203,402 @@ fn sstep(a: f32, b: f32, x: f32) -> f32 {
     return t * t * (3.0 - t - t);
 }
 
-/// (blend t, brightness) of pattern `kind` at `q` with normal `n`.
-fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32) -> vec2f {
+/// What a pixel covers of a surface, in the units of the pattern on it
+/// (render/pattern.rs Foot): across the view, the longest way, between the
+/// two; the surface's normal, and its slope along the ray.
+struct Foot {
+    s: f32,
+    long: f32,
+    round: f32,
+    n: vec3f,
+    g: vec3f,
+}
+
+/// A point: the pattern is `eval`'s of render/pattern.rs (shapes carved by it).
+const NO_FOOT = Foot(0.0, 0.0, 0.0, vec3f(0.0), vec3f(0.0));
+
+fn make_foot(s: f32, n: vec3f, d: vec3f) -> Foot {
+    let dn = dot(d, n);
+    let g = d / (select(1.0, -1.0, dn < 0.0) * max(abs(dn), 0.01)) - n;
+    let stretch = sqrt(dot(g, g) + 1.0);
+    return Foot(s, s * stretch, s * sqrt(stretch), n, g);
+}
+
+/// How far it reaches along `v` (times its length).
+fn along(ft: Foot, v: vec3f) -> f32 {
+    let a = dot(v, ft.n);
+    let b = dot(v, ft.g);
+    return ft.s * sqrt(max(dot(v, v) - a * a + b * b, 0.0));
+}
+
+fn shown(w: f32, f: f32) -> f32 {
+    return clamp(1.5 - w * (3.0 * f), 0.0, 1.0);
+}
+
+fn ramp01(w: f32, a: f32, b: f32) -> f32 {
+    return clamp((w - a) * (1.0 / (b - a)), 0.0, 1.0);
+}
+
+/// `a` where `k` is 0 (to the bit), over to `b` at 1.
+fn over(a: f32, b: f32, k: f32) -> f32 {
+    return select(a, mix(a, b, k), k > 0.0);
+}
+
+/// How much is gone of what is random from cell to cell.
+fn gone(w: f32) -> f32 {
+    return ramp01(w, 0.5, 1.5);
+}
+
+/// The share of a stretch `w` wide about `x` that lies on lines `2 c` wide at
+/// every whole number (render/pattern.rs lines).
+fn lines_to(x: f32, c: f32) -> f32 {
+    let r = floor(x + 0.5);
+    return r * 2.0 * c + clamp(x - r, -c, c);
+}
+
+fn lines(x: f32, c: f32, w0: f32) -> f32 {
+    let w = max(w0, 1e-4);
+    return (lines_to(x + w * 0.5, c) - lines_to(x - w * 0.5, c)) / w;
+}
+
+/// The same of one line, `d` off its middle.
+fn line1(d: f32, c: f32, w: f32) -> f32 {
+    return max(min(d + w * 0.5, c) - max(d - w * 0.5, -c), 0.0) / max(w, 1e-4);
+}
+
+/// fbm3 without the octaves a pixel `w` wide does not show.
+fn fbm_seen(p: vec3f, octaves: u32, seed: u32, w: f32) -> f32 {
+    var sum = 0.0;
+    var amp = 0.5;
+    var f = 1.0;
+    var q = p;
+    for (var i = 0u; i < octaves; i++) {
+        let k = select(shown(w, f), 1.0, i == 0u);
+        if (k <= 0.0) {
+            break;
+        }
+        sum += perlin3(q, seed) * (amp * k);
+        q = vec3f(q.x * 1.6 + q.z * 1.2, q.y * 2.0, q.z * 1.6 - q.x * 1.2);
+        amp *= 0.5;
+        f *= 2.0;
+    }
+    return sum;
+}
+
+const WARP_SLOPE: f32 = 0.5;
+
+/// The mean of marble's (1 - |sin|)^k over a turn.
+fn vein_mean(k: f32) -> f32 {
+    return 1.0 / (k * 1.571 + 1.0 + k * 0.571 / (k + 2.2));
+}
+
+/// A checker's axis: -1 or 1 from cell to cell, averaged over `w`.
+fn check_to(x: f32) -> f32 {
+    return 1.0 - abs(fract(x * 0.5) * 2.0 - 1.0);
+}
+
+fn check_wave(x: f32, w: f32) -> f32 {
+    let v = max(w, 1e-3);
+    return over(1.0 - fract(floor(x) * 0.5) * 4.0, (check_to(x + v * 0.5) - check_to(x - v * 0.5)) / v, ramp01(w, 0.125, 0.25));
+}
+
+/// Upto the end of wood's rings (render/pattern.rs `upto`).
+fn rings_to(x: f32, k: f32) -> f32 {
+    let r = floor(x);
+    return pow(max(x - r, 1e-6), k + 1.0) + r;
+}
+
+/// (u, v) from the middle of the hexagon it is in.
+fn hex_cell(uv: vec2f) -> vec2f {
+    let rr = vec2f(1.0, 1.7320508);
+    let a = uv - floor(uv / rr) * rr - rr * 0.5;
+    let bq = uv - rr * 0.5;
+    let b = bq - floor(bq / rr) * rr - rr * 0.5;
+    return select(b, a, dot(a, a) < dot(b, b));
+}
+
+/// The patterns that are one of their two finishes or the other: a bit each.
+const EITHER: u32 = 0x3706u;
+
+/// The roughness of finishes `a` and `b`, `t` of the second, where a pixel is
+/// `w` wide on the pattern: far off, where it shows some of both, their mean
+/// by what each reflects (render/pattern.rs finish).
+fn finish(kind: u32, a: f32, b: f32, t: f32, w: f32) -> f32 {
+    let blend = mix(a, b, t);
+    let k = ramp01(w, 0.02, 0.1);
+    if (k <= 0.0 || ((EITHER >> kind) & 1u) == 0u) {
+        return blend;
+    }
+    let ga = max((1.0 - a) * (1.0 - a), 1e-4);
+    let gb = max((1.0 - b) * (1.0 - b), 1e-4);
+    return over(blend, sqrt(max(mix(ga * a * a, gb * b * b, t) / mix(ga, gb, t), 0.0)), k);
+}
+
+/// (blend t, brightness) of pattern `kind` at `q` with normal `n`, as a pixel
+/// sees it that covers `ft` of the surface (render/pattern.rs seen; with
+/// NO_FOOT, eval). `mean`: its averages, which it goes over to.
+fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean: vec2f) -> vec2f {
     let seed = 0x3c6ef372u;
     // noise, cells, cracks and spots work on warped points (cracks always)
     let warps = kind == 3u || kind == 8u || kind == 9u || kind == 10u;
     let w = select(warp, warp + 0.3, kind == 9u);
     var q = q0;
-    if (warps && w > 0.0) {
-        q = warped(q0, w);
+    let far = ft.s > 0.0;
+    var wa = vec3f(0.0);
+    if (far) {
+        wa = ft.s * sqrt(max(ft.g * ft.g + (vec3f(1.0) - ft.n * ft.n), vec3f(0.0)));
+    }
+    // how far the pixel reaches where the points are warped, and how much of
+    // these patterns it shows
+    let wide = ft.round * (w * WARP_SLOPE + 1.0);
+    var keep = 1.0;
+    if (warps) {
+        if (far) {
+            keep = shown(wide, 0.7);
+            if (keep <= 0.0) {
+                return mean;
+            }
+        }
+        if (w > 0.0) {
+            q = warped(q0, w);
+        }
     }
     switch kind {
         case 1u: {
             let p = n * -0.25 + q;
-            let c = floor(p.x) + floor(p.y) + floor(p.z);
-            return vec2f(select(0.0, 1.0, fract(c * 0.5) > 0.25), 1.0);
+            if (!far) {
+                let c = floor(p.x) + floor(p.y) + floor(p.z);
+                return vec2f(select(0.0, 1.0, fract(c * 0.5) > 0.25), 1.0);
+            }
+            let sx = check_wave(p.x, wa.x);
+            let sy = check_wave(p.y, wa.y);
+            let sz = check_wave(p.z, wa.z);
+            var s = sx * sy * sz;
+            // far off, a wave down either diagonal (render/pattern.rs)
+            let k = ramp01(max(wa.x, max(wa.y, wa.z)), 0.6, 1.2);
+            if (k > 0.0) {
+                let a = abs(n);
+                let top = a.y >= a.x && a.y >= a.z;
+                let side = a.x >= a.z && !top;
+                let uv = plane_uv(p, n);
+                let up = select(select(sz, sx, side), sy, top);
+                let nn = plane_uv(ft.n, n);
+                let gg = plane_uv(ft.g, n);
+                let dn = vec2f(nn.x - nn.y, nn.x + nn.y);
+                let dg = vec2f(gg.x - gg.y, gg.x + gg.y);
+                let wd = ft.s * sqrt(max(dg * dg + (vec2f(2.0) - dn * dn), vec2f(0.0)));
+                let c = cos(vec2f(uv.x - uv.y, uv.x + uv.y) * PI) * clamp(vec2f(1.5) - wd, vec2f(0.0), vec2f(1.0));
+                s = over(s, (c.x - c.y) * up * (8.0 / (PI * PI)), k);
+            }
+            return vec2f(s * -0.5 + 0.5, 1.0);
         }
         case 2u: {
-            var d = 1.0;
-            let fx = fract(q.x);
-            let fy = fract(q.y);
-            let fz = fract(q.z);
-            let lx = select(1.0, min(fx, 1.0 - fx), abs(n.x) < 0.7);
-            let ly = select(1.0, min(fy, 1.0 - fy), abs(n.y) < 0.7);
-            let lz = select(1.0, min(fz, 1.0 - fz), abs(n.z) < 0.7);
-            d = min(lx, min(ly, lz));
-            return vec2f(1.0 - sstep(0.02, 0.035, d * sharp), 1.0);
+            let f = fract(q);
+            let on = abs(n) < vec3f(0.7);
+            let l = select(vec3f(1.0), min(f, vec3f(1.0) - f), on);
+            var t = 1.0 - sstep(0.02, 0.035, min(l.x, min(l.y, l.z)) * sharp);
+            if (far) {
+                let c = min(0.0275 / sharp, 0.5);
+                var bare = 1.0;
+                var k = 0.0;
+                for (var i = 0; i < 3; i++) {
+                    if (on[i]) {
+                        bare *= 1.0 - over(lines(q[i], c, wa[i]), c * 2.0, gone(wa[i]));
+                        k = max(k, wa[i] / c - 0.5);
+                    }
+                }
+                t = over(t, 1.0 - bare, clamp(k, 0.0, 1.0));
+            }
+            return vec2f(t, 1.0);
         }
         case 3u: {
-            let f = fbm3(q, 5u, seed);
-            return vec2f(clamp((f * 1.6) * sharp + 0.5, 0.0, 1.0), 1.0);
+            let f = fbm_seen(q, 5u, seed, wide);
+            return vec2f(over(0.5, clamp((f * 1.6) * sharp + 0.5, 0.0, 1.0), keep), 1.0);
         }
         case 6u: {
-            let w = fbm3(q * 0.5, 5u, seed);
-            let v = sin(q.x * 1.5 + q.y * 0.5 + w * (warp * 6.0 + 2.0));
-            return vec2f(pow(max(1.0 - abs(v), 1e-6), sharp * 6.0), 1.0);
+            // the veins widen and pale, their average kept
+            let turb = warp * 6.0 + 2.0;
+            let k = sharp * 6.0;
+            var soft = k;
+            var gain = 1.0;
+            var end = 0.0;
+            if (far) {
+                let v = length(vec2f(along(ft, vec3f(1.5, 0.5, 0.0)), ft.round * turb * 0.45));
+                end = ramp01(v, 2.0, 5.0);
+                if (end >= 1.0) {
+                    return vec2f(vein_mean(k), 1.0);
+                }
+                soft = k / (1.0 + k * 0.5 * max(v - 0.1 / sharp, 0.0));
+                gain = vein_mean(k) / vein_mean(soft);
+            }
+            let f = fbm_seen(q * 0.5, 5u, seed, ft.round * 0.5);
+            let v = sin(q.x * 1.5 + q.y * 0.5 + f * turb);
+            return vec2f(over(pow(max(1.0 - abs(v), 1e-6), soft) * gain, vein_mean(k), end), 1.0);
         }
         case 7u: {
-            let w = fbm3(q * 0.7, 3u, seed);
-            let rr = length(q.xz) * 3.0 + w * (warp * 2.0 + 0.3) + q.y * 0.05;
-            let f = fract(rr);
-            let rings = pow(max(f, 1e-6), sharp * 3.0);
-            let grain = perlin3(vec3f(q.x * 30.0, q.y * 1.5, q.z * 30.0), seed) * 0.08 + 1.0;
-            return vec2f(rings, grain);
+            let turb = warp * 2.0 + 0.3;
+            let k = sharp * 3.0;
+            let mean_t = 1.0 / (k + 1.0);
+            let r = length(q.xz);
+            var v = 0.0;
+            if (far) {
+                let out = 3.0 / max(r, 1e-6);
+                v = length(vec2f(along(ft, vec3f(q.x * out, 0.05, q.z * out)), ft.round * turb * 0.5));
+            }
+            let fine = shown(max(wa.x, wa.z), 21.0);
+            var grain = 1.0;
+            if (fine > 0.0) {
+                grain = perlin3(vec3f(q.x * 30.0, q.y * 1.5, q.z * 30.0), seed) * 0.08 * fine + 1.0;
+            }
+            let end = ramp01(v, 0.75, 1.5);
+            if (end >= 1.0) {
+                return vec2f(mean_t, grain);
+            }
+            let f = fbm_seen(q * 0.7, 3u, seed, ft.round * 0.7);
+            let x = r * 3.0 + f * turb + q.y * 0.05;
+            var t = pow(max(fract(x), 1e-6), k);
+            let part = ramp01(v, 0.08, 0.2);
+            if (part > 0.0) {
+                // the rings' average over the pixel, end to end
+                t = mix(t, (rings_to(x + v * 0.5, k) - rings_to(x - v * 0.5, k)) * mean_t / v, part);
+            }
+            return vec2f(over(t, mean_t, end), grain);
         }
-        case 8u: {
+        case 8u, 9u: {
             let v = voronoi(q);
-            return vec2f(1.0 - sstep(0.0, 0.08, (v.y - v.x) * sharp), v.z * 0.5 + 0.75);
-        }
-        case 9u: {
-            let v = voronoi(q);
-            return vec2f(1.0 - sstep(0.0, 0.04, (v.y - v.x) * sharp), 1.0);
+            let gap = select(0.08, 0.04, kind == 9u);
+            let c = gap * 0.5 / sharp;
+            let d = v.y - v.x;
+            // (the difference of the two distances changes faster than the point moves)
+            let dw = wide * 1.5;
+            var t = 1.0 - sstep(0.0, gap, d * sharp);
+            if (far) {
+                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0)), keep);
+            }
+            return vec2f(t, select(over(mean.y, v.z * 0.5 + 0.75, keep), 1.0, kind == 9u));
         }
         case 10u: {
             let v = voronoi(q);
             let rr = v.z * 0.15 + 0.2;
-            let edge = 0.03 / sharp;
+            let edge = max(0.03 / sharp, wide * 0.5);
             let t = clamp(1.0 - ((v.x - rr + edge) / (edge + edge)), 0.0, 1.0);
-            return vec2f(t * t * (3.0 - t - t), 1.0);
+            return vec2f(over(mean.x, t * t * (3.0 - t - t), keep), 1.0);
         }
-        case 11u: {
-            var w = 0.0;
-            if (warp > 0.0) {
-                w = fbm3(q, 3u, seed) * (warp * 4.0);
+        case 11u, 14u, 15u: {
+            // stripes, waves, ripples: a sine, faded by the cycles a pixel spans
+            var k = 1.0;
+            if (far) {
+                var cycles = wa.y;
+                var bend = warp * 0.5;
+                if (kind == 14u) {
+                    cycles = sqrt(wa.x * wa.x * 0.45 + wa.y * wa.y + wa.z * wa.z * 0.33);
+                    bend = warp * 0.8;
+                } else if (kind == 15u) {
+                    let out = 1.0 / max(length(q.xz), 1e-6);
+                    cycles = along(ft, vec3f(q.x * out, 0.0, q.z * out));
+                    bend = warp * 0.4;
+                }
+                k = shown(length(vec2f(cycles, bend * ft.round)), 1.0);
+                if (k <= 0.0) {
+                    return vec2f(0.5, 1.0);
+                }
             }
-            let v = sin(q.y * TAU + w);
-            return vec2f(clamp(v * sharp * 2.0 + 0.5, 0.0, 1.0), 1.0);
+            var f = 0.0;
+            if (warp > 0.0) {
+                f = fbm3(q, 3u, seed);
+            }
+            var t: f32;
+            if (kind == 11u) {
+                t = clamp(sin(q.y * TAU + f * (warp * 4.0)) * sharp * 2.0 + 0.5, 0.0, 1.0);
+            } else if (kind == 14u) {
+                let b = f * (warp * 2.0) + (sin(q.x * PI) * 0.3 + sin(q.z * (PI * 1.3)) * 0.2);
+                t = clamp((sin((q.y + b) * TAU) * sharp) * 0.5 + 0.5, 0.0, 1.0);
+            } else {
+                t = clamp((sin((f * (warp * 0.5) + length(q.xz)) * TAU) * sharp) * 0.5 + 0.5, 0.0, 1.0);
+            }
+            return vec2f(over(0.5, t, k), 1.0);
         }
         case 12u: {
-            let a = abs(n);
-            let top = a.y >= a.x && a.y >= a.z;
-            let side = a.x >= a.z && !top;
-            let uu = select(select(q.x, q.z, side), q.x, top);
-            let vv = select(q.y, q.z, top) * 2.0;
-            let rw = floor(vv);
-            let ub = uu * 0.5 + rw * 0.5;
+            let uv = plane_uv(q, n) * vec2f(1.0, 2.0);
+            let rw = floor(uv.y);
+            let ub = uv.x * 0.5 + rw * 0.5;
             let fu = fract(ub);
-            let fv = fract(vv);
+            let fv = fract(uv.y);
             let edge = min(min(fu, 1.0 - fu) * 2.0, min(fv, 1.0 - fv));
-            let mortar = 1.0 - sstep(0.04, 0.08, edge * sharp);
-            let shade = unit(lowbias((fi(floor(ub)) * PK1) ^ (fi(rw) * PK2))) * 0.3 + 0.85;
+            var mortar = 1.0 - sstep(0.04, 0.08, edge * sharp);
+            var shade = unit(lowbias((fi(floor(ub)) * PK1) ^ (fi(rw) * PK2))) * 0.3 + 0.85;
+            if (far) {
+                let wv = plane_uv(wa, n) * vec2f(0.5, 2.0);
+                let c = min(0.06 / sharp, 0.5);
+                // (the upright joints alternate from row to row)
+                let upright = over(lines(ub, c * 0.5, wv.x), c, gone(max(wv.x, wv.y)));
+                let level = over(lines(uv.y, c, wv.y), c * 2.0, gone(wv.y));
+                let ww = max(wv.x * 2.0, wv.y);
+                mortar = over(mortar, 1.0 - (1.0 - upright) * (1.0 - level), clamp(ww / c - 0.5, 0.0, 1.0));
+                shade = over(shade, mean.y, gone(ww));
+            }
             return vec2f(mortar, shade);
         }
         case 13u: {
             let uv = plane_uv(q, n);
-            let rr = vec2f(1.0, 1.7320508);
-            let a = uv - floor(uv / rr) * rr - rr * 0.5;
-            let bq = uv - rr * 0.5;
-            let b = bq - floor(bq / rr) * rr - rr * 0.5;
-            let g = select(b, a, dot(a, a) < dot(b, b));
-            let hex = max(abs(g.x), abs(g.x) * 0.5 + abs(g.y) * 0.8660254);
-            let grout = 1.0 - sstep(0.03, 0.06, (0.5 - hex) * sharp);
+            let g = hex_cell(uv);
+            let ha = abs(g.x);
+            let hb = abs(g.x) * 0.5 + abs(g.y) * 0.8660254;
+            let off = 0.5 - max(ha, hb);
+            var grout = 1.0 - sstep(0.03, 0.06, off * sharp);
             let c = round(vec2f((uv.x - g.x) * 2.0, (uv.y - g.y) * (1.0 / 0.8660254)));
-            let shade = unit(lowbias((fi(c.x) * PK1) ^ (fi(c.y) * PK2))) * 0.3 + 0.85;
+            var shade = unit(lowbias((fi(c.x) * PK1) ^ (fi(c.y) * PK2))) * 0.3 + 0.85;
+            if (far) {
+                // from the nearest side, and the pixel's reach across that one
+                let cw = min(0.045 / sharp, 0.5);
+                let sg = select(vec2f(1.0), vec2f(-1.0), g < vec2f(0.0));
+                let dir = select(vec2f(0.5, 0.8660254) * sg, vec2f(1.0, 0.0), ha >= hb);
+                let nd = dot(dir, plane_uv(ft.n, n));
+                let gd = dot(dir, plane_uv(ft.g, n));
+                let v = ft.s * sqrt(max(1.0 - nd * nd + gd * gd, 0.0));
+                let wv = plane_uv(wa, n);
+                let end = ramp01(max(wv.x, wv.y), 0.25, 0.8);
+                grout = over(over(grout, line1(off, cw, v), clamp(v / cw - 0.5, 0.0, 1.0)), mean.x, end);
+                shade = over(shade, mean.y, end);
+            }
             return vec2f(grout, shade);
         }
-        case 14u: {
-            var w = sin(q.x * PI) * 0.3 + sin(q.z * (PI * 1.3)) * 0.2;
-            if (warp > 0.0) {
-                w = fbm3(q, 3u, seed) * (warp * 2.0) + w;
+        case 16u, 17u: {
+            var k = 1.0;
+            if (far) {
+                let wv = plane_uv(wa, n);
+                k = shown(max(wv.x, wv.y), select(0.7, 1.4, kind == 17u));
+                if (k <= 0.0) {
+                    return mean;
+                }
             }
-            let v = sin((q.y + w) * TAU);
-            return vec2f(clamp((v * sharp) * 0.5 + 0.5, 0.0, 1.0), 1.0);
-        }
-        case 15u: {
-            var r = length(q.xz);
-            if (warp > 0.0) {
-                r = fbm3(q, 3u, seed) * (warp * 0.5) + r;
+            var r = vec2f(0.0);
+            if (kind == 16u) {
+                let uv = plane_uv(q, n);
+                let rw = floor(uv.y);
+                let uu = rw * 0.5 + uv.x;
+                let fu = fract(uu) - 0.5;
+                let fv = fract(uv.y);
+                let d = sqrt(fu * fu + fv * fv);
+                r = vec2f(sstep(0.45, 0.72, d * sharp), unit(lowbias((fi(floor(uu)) * PK1) ^ (fi(rw) * PK2))) * 0.25 + 0.88);
+            } else {
+                let uv = plane_uv(q, n) * 2.0;
+                let along_u = fract((floor(uv.x) + floor(uv.y)) * 0.5) < 0.25;
+                let across = select(fract(uv.x), fract(uv.y), along_u);
+                let along_ = select(fract(uv.y), fract(uv.x), along_u);
+                let thread = sin(across * PI);
+                let gap = max(1.0 - sstep(0.0, 0.35, thread * sharp), select(0.3, 0.0, along_u));
+                r = vec2f(gap, (thread * 0.4 + 0.6) * (sin(along_ * PI) * 0.2 + 0.8));
             }
-            let v = sin(r * TAU);
-            return vec2f(clamp((v * sharp) * 0.5 + 0.5, 0.0, 1.0), 1.0);
-        }
-        case 16u: {
-            let uv = plane_uv(q, n);
-            let rw = floor(uv.y);
-            let uu = rw * 0.5 + uv.x;
-            let fu = fract(uu) - 0.5;
-            let fv = fract(uv.y);
-            let d = sqrt(fu * fu + fv * fv);
-            let rim = sstep(0.45, 0.72, d * sharp);
-            let shade = unit(lowbias((fi(floor(uu)) * PK1) ^ (fi(rw) * PK2))) * 0.25 + 0.88;
-            return vec2f(rim, shade);
-        }
-        case 17u: {
-            let uv = plane_uv(q, n) * 2.0;
-            let along_u = fract((floor(uv.x) + floor(uv.y)) * 0.5) < 0.25;
-            let across = select(fract(uv.x), fract(uv.y), along_u);
-            let along = select(fract(uv.y), fract(uv.x), along_u);
-            let thread = sin(across * PI);
-            let gap = max(1.0 - sstep(0.0, 0.35, thread * sharp), select(0.3, 0.0, along_u));
-            let shade = (thread * 0.4 + 0.6) * (sin(along * PI) * 0.2 + 0.8);
-            return vec2f(gap, shade);
+            return vec2f(over(mean.x, r.x, k), over(mean.y, r.y, k));
         }
         case 19u: {
             let a = abs(n);
             let top = a.y >= a.x && a.y >= a.z;
             let side = a.x >= a.z && !top;
+            if (top) {
+                return vec2f(0.0, 1.0);
+            }
             let uu = select(q.x, q.z, side);
             let vv = q.y * (1.0 / 1.4);
             let inner = n * -0.25 + q;
@@ -2341,16 +2609,33 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32) -> vec2f {
             let fv = vv - cv;
             let inside = min(min(0.36 - abs(fu - 0.5), fv - 0.2), 0.86 - fv);
             let mullion = sstep(0.0, 0.02, (abs(fu - 0.5) - 0.012) * sharp);
-            let win = select(sstep(0.0, 0.04, inside * sharp) * mullion, 0.0, top);
+            var win = sstep(0.0, 0.04, inside * sharp) * mullion;
+            var row = 0.0;
+            var end = 0.0;
+            if (far) {
+                let wu = select(wa.x, wa.z, side);
+                let wv = wa.y * (1.0 / 1.4);
+                // the glass of the cell's window, without the bar down its middle
+                let soft = 0.02 / sharp;
+                let glass = max(lines(uu - 0.5, max(0.36 - soft, 0.0), wu) - lines(uu - 0.5, 0.012 + soft * 0.5, wu), 0.0) * lines(vv - 0.53, max(0.33 - soft, 0.0), wv);
+                win = over(win, glass, ramp01(max(wu, wv), 0.01, 0.04));
+                // a wall seen along itself shows its floors long after the
+                // windows on each have run together
+                row = gone(wu * 1.3);
+                end = gone(wv * 1.3);
+            }
             let up = clamp((fv - 0.2) * (1.0 / 0.66), 0.0, 1.0) * 0.35 + 0.65;
             let iu = fi(cu) * PK1;
             let iv = fi(cv) * PK2;
             let iw = fi(floor(ww)) * PK3;
             let fl = unit(lowbias(iv ^ iw ^ 0x2545f491u));
             let h = lowbias(iu ^ iv ^ iw);
-            let lit = unit(h) < fl * 0.6 + 0.15;
+            let share = fl * 0.6 + 0.15;
+            let lit = unit(h) < share;
             let glow = unit(lowbias(h ^ 0x1b873593u)) * 0.45 + 0.55;
-            return vec2f(win * select(0.0, glow * up, lit), select(win * -0.7 + 1.0, 1.0, lit));
+            let light = over(select(0.0, glow, lit), share * 0.775, row) * up;
+            let dark = over(select(0.7, 0.0, lit), 0.7 - share * 0.7, row);
+            return vec2f(over(win * light, mean.x, end), over(1.0 - win * dark, mean.y, end));
         }
         default: {
             return vec2f(0.0, 1.0);
@@ -2358,22 +2643,46 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32) -> vec2f {
     }
 }
 
+/// How wide the slopes of thin lines are, at sharpness 1; 0 for the patterns
+/// whose slopes are as wide as they are (render/pattern.rs steep).
+fn steep(kind: u32) -> f32 {
+    switch kind {
+        case 1u, 9u: { return 0.02; }
+        case 2u, 19u: { return 0.03; }
+        case 8u, 12u, 13u: { return 0.045; }
+        default: { return 0.0; }
+    }
+}
+
 /// The pattern at `q` (xy) and, with `grad`, its gradient (zw.. in the
 /// returned array's slots 1..3): one call site for the whole pattern code.
-fn pattern_with_gradient(kind: u32, q: vec3f, n: vec3f, warp: f32, sharp: f32, grad: bool) -> array<vec3f, 2> {
+fn pattern_with_gradient(kind: u32, q: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean: vec2f, grad: bool) -> array<vec3f, 2> {
     let e = 0.01;
     var offs = array<vec3f, 7>(vec3f(0.0), vec3f(e, 0.0, 0.0), vec3f(-e, 0.0, 0.0), vec3f(0.0, e, 0.0), vec3f(0.0, -e, 0.0), vec3f(0.0, 0.0, e), vec3f(0.0, 0.0, -e));
     var vals: array<f32, 7>;
     var centre = vec2f(0.0, 1.0);
     let count = select(1, 7, grad);
+    // (a thin line's slopes stay those of its points, and go as the pixel
+    // outgrows them)
+    let thin = steep(kind);
     for (var k = 0; k < count; k++) {
-        let r = pattern(kind, q + offs[k], n, warp, sharp);
+        var f = ft;
+        if (k > 0 && thin > 0.0) {
+            f.s = 0.0;
+            f.long = 0.0;
+            f.round = 0.0;
+        }
+        let r = pattern(kind, q + offs[k], n, warp, sharp, f, mean);
         vals[k] = r.x;
         if (k == 0) {
             centre = r;
         }
     }
-    let g = vec3f(vals[1] - vals[2], vals[3] - vals[4], vals[5] - vals[6]) * (0.5 / e);
+    var g = vec3f(vals[1] - vals[2], vals[3] - vals[4], vals[5] - vals[6]) * (0.5 / e);
+    if (thin > 0.0) {
+        let wa = ft.s * sqrt(max(ft.g * ft.g + (vec3f(1.0) - ft.n * ft.n), vec3f(0.0)));
+        g *= clamp(vec3f(4.0 / 3.0) - wa * sharp * (1.0 / (1.5 * thin)), vec3f(0.0), vec3f(1.0));
+    }
     return array<vec3f, 2>(vec3f(centre, 0.0), select(vec3f(0.0), g, grad));
 }
 
@@ -2403,6 +2712,8 @@ struct Surf {
     /// object (render/shade.rs Surf.dp, Surf.fine)
     dp: vec3f,
     fine: bool,
+    /// how much it curves, where that is known (render/shade.rs Surf.curve)
+    curve: f32,
 }
 
 fn smoothk(x: f32, a: f32, k: f32) -> f32 {
@@ -2505,9 +2816,18 @@ fn water_foam(p: vec3f, steep: f32, foot: f32) -> f32 {
     let tt = F.wave_time;
     let seed = 0x27d4eb2fu;
     let n1 = noised(p.x * 1.1 + tt * 0.10, p.z * 1.1 - tt * 0.08, seed).x;
-    // (bubbles: their mean where they are too fine to see)
-    let n2 = (noised(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).x - 0.5) * clamp(1.5 - foot * 16.0, 0.0, 1.0);
-    let n3 = (noised(p.x * 17.0, p.z * 17.0, seed).x - 0.5) * clamp(1.5 - foot * 51.0, 0.0, 1.0);
+    // (bubbles: their mean where they are too fine to see, and no noise
+    // worked out for them there: most of a sea is far off)
+    let f2 = clamp(1.5 - foot * 16.0, 0.0, 1.0);
+    let f3 = clamp(1.5 - foot * 51.0, 0.0, 1.0);
+    var n2 = 0.0;
+    var n3 = 0.0;
+    if (f2 > 0.0) {
+        n2 = (noised(p.x * 5.3 - tt * 0.15, p.z * 5.3 + tt * 0.11, seed).x - 0.5) * f2;
+    }
+    if (f3 > 0.0) {
+        n3 = (noised(p.x * 17.0, p.z * 17.0, seed).x - 0.5) * f3;
+    }
     // the lines: closer together and fuller toward the shore
     let wave = 0.5 + 0.5 * sin(shore * 9.0 - tt * 0.9 + n1 * 5.0);
     let lace = n2 * 0.9 + n3 * 0.7;
@@ -2528,7 +2848,11 @@ fn terrain_material(k: u32, p: vec3f, rt: f32, n: vec3f, d: vec3f, cone: f32, al
     var fade = max(1.0 - rt * 0.01, 0.0) * 0.35;
     var nx = n.x - g1.y * fade;
     var nz = n.z - g1.z * fade;
-    let n2 = (noised(p.x * 2.9, p.z * 2.9, seed).x - 0.5) * clamp(1.5 - foot * 2.9 * 3.0, 0.0, 1.0) + 0.5;
+    let f2 = clamp(1.5 - foot * 2.9 * 3.0, 0.0, 1.0);
+    var n2 = 0.5;
+    if (f2 > 0.0) {
+        n2 = (noised(p.x * 2.9, p.z * 2.9, seed).x - 0.5) * f2 + 0.5;
+    }
     let g3 = noised(p.x * 0.06, p.z * 0.06, seed);
     let macro_n = g3.x - 0.5;
     fade = max(1.0 - rt * 0.04, 0.0) * 0.08;
@@ -2701,22 +3025,28 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
         let at = select(lp, p, world);
         let qn = select(ln, n, world);
         let same = bumped && bumpk == texk && bscale == tscale;
+        // the pixel, as wide as this sample speaks for, in the pattern's units
+        // (an object's frame is scaled)
+        let size = ((RUN + hit.t) * cone + WIDE * hit.t) * SHARE * select(length(row(b + 36u, 0u)), 1.0, world);
+        let ft = make_foot(size, qn, select(normalize(local_apply(i, r.d)), r.d, world));
+        let ts = abs(tscale);
+        let bs = abs(bscale);
         var gq = vec3f(0.0);
         if (colour) {
             var res = array<vec3f, 2>(vec3f(orbit_blend(trap, tscale, sharp), 1.0, 0.0), vec3f(0.0));
             if (texk != TX_ORBIT) {
-                res = pattern_with_gradient(texk, at * tscale, qn, warp, sharp, same);
+                res = pattern_with_gradient(texk, at * tscale, qn, warp, sharp, Foot(ft.s * ts, ft.long * ts, ft.round * ts, ft.n, ft.g), vec2f(S[mb + 30u], S[mb + 31u]), same);
             }
             let pt = res[0].xy;
             albedo = mix(albedo, albedo2, pt.x) * pt.y;
-            rough = mix(rough, S[mb + 7u], pt.x);
+            rough = finish(texk, rough, S[mb + 7u], pt.x, ft.long * ts * max(sharp, 1.0));
             metal = mix(metal, S[mb + 15u], pt.x);
             emission = mix(emission, v3(mb + 12u), pt.x);
             gq = res[1];
         }
         if (bumped) {
             if (!same) {
-                gq = pattern_with_gradient(bumpk, at * bscale, qn, warp, sharp, true)[1];
+                gq = pattern_with_gradient(bumpk, at * bscale, qn, warp, sharp, Foot(ft.s * bs, ft.long * bs, ft.round * bs, ft.n, ft.g), vec2f(0.5, 1.0), true)[1];
             }
             let gw = select(local_apply_t(i, gq), gq, world);
             let tangential = gw - n * dot(gw, n);
@@ -2768,6 +3098,10 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     sf.foot = foot;
     sf.dp = dp;
     sf.fine = fine;
+    sf.curve = 0.0;
+    if (kind == K_SPHERE) {
+        sf.curve = 1.0 / S[b + 19u];
+    }
     return sf;
 }
 
@@ -3025,13 +3359,10 @@ fn new_path(o: vec3f, d: vec3f) -> Path {
 /// surface's glow. False when the path ended.
 fn advance(path: ptr<function, Path>, hit: Hit, col: ptr<function, vec3f>, disk: bool) -> bool {
     if (hit.obj < 0) {
-        var s = sky((*path).ray.d, disk);
-        if (!disk) {
-            s = s * F.ambient;
-        }
         // in a medium (under water) out to nowhere: its own deep colour
-        if ((*path).medium) {
-            s = (*path).scatter;
+        var s = (*path).scatter;
+        if (!(*path).medium) {
+            s = sky((*path).ray.d, disk) * select(F.ambient, 1.0, disk);
         }
         *col += (*path).thr * s;
         (*path).alive = false;
@@ -3233,6 +3564,11 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
     var pend_od = vec3f(0.0);
     var pend_d = vec3f(0.0);
     var pend_w = vec3f(0.0);
+    // the pixel's width along the path and on the pending ray (RUN, WIDE)
+    var run = 0.0;
+    var wide = 0.0;
+    var pend_run = 0.0;
+    var pend_wide = 0.0;
     let pt = mode() == M_PATH;
     let dbg = mode() >= M_NORMALS;
     // what the path had gathered before this bounce, and whether it had
@@ -3262,6 +3598,8 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
         var sf: Surf;
         let need_surface = hit.obj >= 0 && !(dbg && (mode() == M_STEPS || mode() == M_DEPTH));
         if (need_surface) {
+            RUN = select(run, pend_run, simple_ray);
+            WIDE = select(wide, pend_wide, simple_ray);
             sf = surface(ray, hit, cone);
         }
         if (dbg) {
@@ -3391,6 +3729,13 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             path.alive = false;
             continue;
         }
+        // as wide as the pixel is here; a ball spreads what it sends on (by
+        // `turn` for what its normal turns), a rough surface scatters it
+        // (render/shade.rs widened)
+        let run_here = run + hit.t + wide * hit.t * (1.0 / max(cone, 1e-9));
+        let spread = run_here * cone * sf.curve;
+        let scatter = wide + sf.rough * sf.rough;
+        var turn = 2.0;
         let refl_d = reflect(path.ray.d, nf);
         let off = offset(sf, hit.t);
         let above = nf * off + sf.p;
@@ -3425,6 +3770,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                 let fr = schlick1(r0 * r0, cosi);
                 let mirror = rt.w > 0.5 || rnd() < fr;
                 if (!mirror) {
+                    turn = sf.ior - 1.0;
                     new_d = normalize(mix(rt.xyz, -cdir, r2));
                     new_o = below;
                     new_od = below_d;
@@ -3448,7 +3794,10 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                     pend_od = above_d;
                     pend_d = gdir;
                     pend_w = path.thr * fr;
+                    pend_run = run_here;
+                    pend_wide = scatter + spread * 2.0;
                 }
+                turn = sf.ior - 1.0;
                 new_d = normalize(mix(rt.xyz, -cdir, r2));
                 new_o = below;
                 new_od = below_d;
@@ -3478,6 +3827,8 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
         bounce += 1u;
         path.alive = keep;
         path.ray = make_ray(new_o, new_od, new_d, inside);
+        run = run_here;
+        wide = scatter + spread * turn;
     }
     if (pt) {
         col = clamp_indirect(col, before, before_diffused);
@@ -3553,6 +3904,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let phase = F.phase & 0xffffu;
     rng_init(pix, smp + phase);
     THR_K = thr_jitter(smp, pix);
+    SHARE = 1.0 / sqrt(f32(smp + 1u));
     let s = render_sample(o, d, select(F.cone, F.cone * (f32(F.phase >> 16u) / 65535.0), phase > 0u));
     // the CPU's NaN and firefly guard
     let c = select(s.col, vec3f(0.0), s.col != s.col);

@@ -33,6 +33,7 @@ mod previews;
 mod control;
 mod display;
 mod remote;
+mod shove;
 pub mod sound;
 mod render_thread;
 pub mod schema;
@@ -1053,6 +1054,7 @@ pub struct App {
     /// camera at (a camera moved otherwise, by a quick load or a remote,
     /// starts the walker there anew)
     game: Option<game::Game>,
+    shove: shove::Shove,
     game_eye: [f64; 3],
     /// game mode: Shift tapped while moving keeps it running until it stops;
     /// and whether Shift was down last frame (egui has no key event for it)
@@ -1365,6 +1367,7 @@ impl App {
             render_size: (0, 0),
             view_px: (0.0, 0.0),
             game: None,
+            shove: Default::default(),
             game_eye: [0.0; 3],
             run_on: false,
             shift_was: false,
@@ -2798,6 +2801,7 @@ impl App {
         if self.game.is_none() {
             self.gun = None;
             self.gun_armed = false;
+            self.forget_walker();
         }
         self.cam.set_exact(g.eye());
         // (as the camera holds it: compared with it next frame)
@@ -2873,6 +2877,7 @@ impl App {
         });
         let cam = self.view_cam();
         let look = (self.cam.yaw, self.cam.pitch);
+        self.before_walk(look.0, &input, dt);
         let gravity = self.scene.gravity as f64;
         // the water's surface under the walker: its waves and ripples as the
         // frame draws them, so it rides them. A walker smaller than a person
@@ -2901,7 +2906,10 @@ impl App {
             g.stir();
         }
         let was = g.frame;
-        crate::render::view_query(&self.scene, &cam, &self.settings, |c, regs| g.step(&mut game::Probe::new(c, regs), look, &input, dt as f64, gravity, water));
+        {
+            let loose = shove::loose(&self.scene, &self.world);
+            crate::render::view_query(&self.scene, &cam, &self.settings, |c, regs| g.step(&mut game::Probe::new(c, regs).among(&loose), look, &input, dt as f64, gravity, water));
+        }
         // (a new floor turning under it: the view looks where it did, level
         // in the turned frame)
         if g.frame != was {
@@ -2910,6 +2918,7 @@ impl App {
         self.cam.frame = g.frame.map(frame_mat);
         self.cam.set_exact(g.eye());
         self.game_eye = self.cam.exact();
+        self.after_walk(look.0, &input);
         self.game_hud(ui);
     }
 
@@ -3124,6 +3133,9 @@ impl App {
 
     fn physics_step(&mut self, dt: f32) {
         let now = self.now() as f32;
+        if self.game.is_none() && self.world.walker.is_some() {
+            self.forget_walker();
+        }
         self.world.time = now;
         self.world.ripples.retain(|r| r.alive(now));
         let moving = self.waves_moving();
@@ -4269,6 +4281,7 @@ impl App {
     /// they are), and a selection of what is no longer there.
     fn lost_bodies(&mut self) {
         self.world.bodies.clear();
+        self.forget_walker();
         let copies = self.emitters.bodies_again(&self.doc.v);
         self.world.bodies.extend(copies);
         if let Selection::Node { top, sub } = &self.sel
@@ -4881,6 +4894,7 @@ impl App {
             load: self.steady.as_ref().map_or(if live && (!self.self_moving() || self.motion_budget().is_some()) { 1.0 } else { self.config.still_share.clamp(0.25, 1.0) }, |s| s.load),
             live,
             gather: (live && self.settings.motion_gather && self.steady.is_none() && self.shots.is_empty()).then_some(self.render_size),
+            beat: self.motion_budget().map(|_| self.tick().as_secs_f32() * 1000.0 * if self.at_floor() { self.paced.k.max(1) as f32 } else { 1.0 }),
             whole: self.steady.is_some(),
         };
         if self.last_job.as_ref().is_none_or(|j| !j.same(&job)) {
@@ -5279,7 +5293,7 @@ impl eframe::App for App {
                     } else {
                         self.motion.frame(out.pass_ms, budget, most);
                         if self.self_moving() {
-                            self.paced.watch(self.motion.scale, most);
+                            self.paced.watch(self.motion.scale, most, out.image.size[0] > out.drawn[0]);
                         } else {
                             self.paced.moved(self.motion.scale, most);
                         }
@@ -5451,6 +5465,7 @@ impl eframe::App for App {
         if self.paused.is_none() {
             self.emit_step(dt);
             self.physics_step(dt);
+            self.ride_on();
         }
         self.sound_frame(ctx.input(|i| i.focused), dt, filmed == Some(true));
         self.lap(3);
