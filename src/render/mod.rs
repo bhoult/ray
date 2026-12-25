@@ -2262,7 +2262,9 @@ mod tests {
                 r.gpu = Some(Gpu::headless().ok()?);
             }
             r.stop = chunks.then(Default::default);
-            let s = Settings { device, spp, max_samples: 8, ..Settings::default() };
+            // (room for two passes of six: a picture to be filtered never gets
+            // all of its samples in one)
+            let s = Settings { device, spp, max_samples: 12, ..Settings::default() };
             for _ in 0..passes {
                 r.render(&sc, &cam, &s, w, h, 1, &View::default(), &still);
                 assert!(!r.stopped && r.stats.traced);
