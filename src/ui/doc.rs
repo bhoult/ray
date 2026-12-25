@@ -176,7 +176,20 @@ impl Doc {
             self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), name: None });
             self.may_join = !force && soon;
         }
-        self.edited();
+        self.edited(force);
+    }
+
+    /// `checkpoint(false)` for a key that repeats: it says what it does to
+    /// what is selected, and is one step with the last where that was the
+    /// same just now. (Found out by comparing the scenes, as a checkpoint's
+    /// edit is, that took 12 to 16 ms a repeat in the largest scene.)
+    pub fn again(&mut self, what: String) {
+        let soon = self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
+        let same = self.undo.last().is_some_and(|s| s.v.is_some() && s.name.as_ref() == Some(&what) && s.sel == self.sel);
+        if !(same && soon) {
+            self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), name: Some(what) });
+        }
+        self.edited(false);
     }
 
     /// `checkpoint(true)`, for a step with a name of its own.
@@ -195,7 +208,7 @@ impl Doc {
         if !(same && (self.in_hand || soon)) {
             self.push(Step { v: None, state: self.state, picture: Some(before), sel: self.sel.clone(), name: Some(what.to_string()) });
         }
-        self.edited();
+        self.edited(false);
     }
 
     fn push(&mut self, step: Step) {
@@ -204,11 +217,15 @@ impl Doc {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.named.take();
     }
 
-    fn edited(&mut self) {
-        self.in_hand = self.hand.is_some();
-        self.last_edit = Some(Instant::now());
+    /// An edit begins; `whole`: a step in itself, which nothing after it is
+    /// part of, not even what the user has hold of (it may be another's: an
+    /// assistant's, over the control socket, while a slider is held).
+    fn edited(&mut self, whole: bool) {
+        self.in_hand = !whole && self.hand.is_some();
+        self.last_edit = (!whole).then(Instant::now);
     }
 
     /// Marks the document changed (after an edit).
@@ -261,8 +278,14 @@ impl Doc {
                 Selection::Node { top, sub } => node_in(d, *top, sub).map(|n| (n.get("type").cloned(), n.get("name").cloned())),
                 Selection::None => None,
             };
-            let count = |d: &Value| d.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
-            if count(&old) != count(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
+            // (looks like the one selected, but is it? Not if one came or
+            // went in a list on the way down to it)
+            let lists = |d: &Value| {
+                let sub = if let Selection::Node { sub, .. } = &self.sel { &sub[..] } else { &[] };
+                let parts = |k: usize| if let Selection::Node { top, .. } = &self.sel { node_in(d, *top, &sub[..k]).map_or(0, |n| children(n).len()) } else { 0 };
+                (d.get("objects").and_then(Value::as_array).map_or(0, Vec::len), (0..sub.len()).map(parts).collect::<Vec<_>>())
+            };
+            if lists(&old) != lists(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
                 sel = Some(if of(&self.v, &step.sel).is_some() { step.sel } else { Selection::None });
             }
             other.v = Some(old);
@@ -272,6 +295,7 @@ impl Doc {
         }
         self.last_edit = None;
         self.in_hand = false;
+        self.named.take();
         (Back { what, picture: step.picture, scene, sel }, other)
     }
 
@@ -829,5 +853,99 @@ mod tests {
         set(&mut d, 0, "radius", json!(9));
         d.frame(None, &at(1));
         assert_eq!(d.undo(&s).unwrap().sel, None);
+    }
+
+    /// An edit from outside (an assistant's, over the control socket) while
+    /// the user has hold of a slider or a field is a step of its own: what
+    /// the user does next is not taken back with it.
+    #[test]
+    fn an_edit_from_outside_is_a_step_of_its_own() {
+        let s = Settings::default();
+        let none = Selection::None;
+        for theirs in ["size", "radius"] {
+            let mut d = ball_and_box();
+            // (a slider held, not moved yet)
+            d.frame(Some(1), &none);
+            d.checkpoint(true);
+            d.node_mut(0, &[]).unwrap()[theirs] = json!(7);
+            d.touch();
+            // (of another thing, and of the same)
+            set(&mut d, 0, "radius", json!(2));
+            set(&mut d, 0, "radius", json!(3));
+            d.undo(&s).unwrap();
+            assert_eq!(d.node(0, &[]).unwrap()[theirs], json!(7), "the edit from outside stays");
+            d.undo(&s).unwrap();
+            assert_eq!(d.v, ball_and_box().v);
+            assert!(!d.can_undo());
+        }
+    }
+
+    /// The menu names the step that is there now: a look's slider, undone,
+    /// and another one leave the scene and the number of steps as they were.
+    #[test]
+    fn the_steps_name_is_not_an_old_one() {
+        let s = Settings::default();
+        let mut d = ball_and_box();
+        d.picture("exposure", s);
+        assert_eq!(d.undo_name().as_deref(), Some("exposure"));
+        d.undo(&s).unwrap();
+        d.picture("warmth", s);
+        assert_eq!(d.undo_name().as_deref(), Some("warmth"));
+    }
+
+    /// Undo of a part's Duplicate selects the part again, also where the one
+    /// that then stands in the copy's place looks just like it.
+    #[test]
+    fn undo_of_a_parts_copy_selects_the_part() {
+        let at = |sub: usize| Selection::Node { top: 0, sub: vec![sub] };
+        let mut d = Doc::new(json!({ "objects": [{ "type": "union", "children": [{ "type": "box" }, { "type": "box", "size": [2, 2, 2] }] }] }));
+        d.frame(None, &at(0));
+        let copy = d.duplicate(&at(0), [0.0; 3]);
+        assert_eq!(copy, at(1));
+        d.frame(None, &copy);
+        assert_eq!(d.undo(&Settings::default()).unwrap().sel, Some(at(0)));
+    }
+
+    /// A nudge key that repeats is one step for each object it moves, though
+    /// two have the same name.
+    #[test]
+    fn a_run_of_nudges_is_a_step() {
+        let s = Settings::default();
+        let mut d = Doc::new(json!({ "objects": [{ "type": "box", "name": "crate" }, { "type": "box", "name": "crate" }] }));
+        let before = d.v.clone();
+        for top in [0, 0, 0, 1, 1] {
+            d.frame(None, &Selection::Node { top, sub: vec![] });
+            d.again("move crate".into());
+            let y = d.node(top, &[]).unwrap()["position"][1].as_f64().unwrap_or(0.0);
+            d.node_mut(top, &[]).unwrap()["position"] = json!([0.0, y + 1.0, 0.0]);
+            d.touch();
+        }
+        assert_eq!(d.undo(&s).unwrap().what, "move crate");
+        assert_eq!((&d.objects()[0]["position"], d.objects()[1].get("position")), (&json!([0.0, 3.0, 0.0]), None));
+        d.undo(&s).unwrap();
+        assert!(d.v == before && !d.can_undo() && !d.dirty);
+    }
+
+    /// What a press of a nudge key that repeats takes of the history, in the
+    /// largest scene there is: `cargo test --release how_long_a_nudge -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_nudge_takes() {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string("saves/bonsai.json").unwrap()).unwrap();
+        for top in [0, v["objects"].as_array().unwrap().len() - 1] {
+            let mut d = Doc::new(v.clone());
+            let mut ms: Vec<f64> = (0..60)
+                .map(|i| {
+                    let t = Instant::now();
+                    d.again("move it".into());
+                    d.node_mut(top, &[]).unwrap()["position"] = json!([0.0, i as f64 * 0.1, 0.0]);
+                    d.touch();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            assert_eq!(undone(&mut d).len(), 1);
+            ms.sort_by(f64::total_cmp);
+            eprintln!("object {top}: a repeat takes {:.2} ms (the median of 60; the most {:.2})", ms[30], ms[59]);
+        }
     }
 }

@@ -4347,7 +4347,7 @@ impl App {
         let axis = |v: Vec3| if v.x.abs() >= v.z.abs() { Vec3::new(v.x.signum(), 0.0, 0.0) } else { Vec3::new(0.0, 0.0, v.z.signum()) };
         let d = (axis(r) * right as f32 + axis(f) * away as f32 + Vec3::Y * up as f32) * step;
         let p = self.position_of(top) + d;
-        self.doc.checkpoint(false);
+        self.doc.again(format!("move {}", self.doc.node(top, &[]).map(history::name_of).unwrap_or_default()));
         let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) else { return };
         n.insert("position".into(), doc::vec3([p.x, p.y, p.z].map(|v| (v as f64 * 1000.0).round() / 1000.0)));
         self.doc.touch();
