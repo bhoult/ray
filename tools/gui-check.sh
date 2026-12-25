@@ -981,18 +981,26 @@ until_there "$tmp/ni-cfg/shots/*.png"
 echo "$other" > "$tmp/ni/untitled.json"
 judge "over the socket a scene without a file is saved over none, and says so" "$tmp/ni.sock" "$tmp/ni" <<'PY'
 import json, socket, sys
-def refused(cmd, **args):
+def ask(cmd, **args):
     s = socket.socket(socket.AF_UNIX)
     s.settimeout(20)
     s.connect(sys.argv[1])
     s.sendall((json.dumps({"cmd": cmd, "args": args}) + "\n").encode())
-    r = json.loads(s.makefile().readline())
+    return json.loads(s.makefile().readline())
+def refused(cmd, **args):
+    r = ask(cmd, **args)
     return not r["ok"] and "exists" in r["error"]
 at = sys.argv[2]
 # its own name, that name given, a free one, and then its own again
 got = [refused("save"), refused("save", path=at + "/untitled.json"), refused("save", path=at + "/free.json"), refused("save")]
+# a second new scene (over what still falls it is asked for twice), to go
+# over a file: only where that is said
+for _ in range(3):
+    if not ask("status")["result"]["file"].endswith("untitled 2.json"):
+        ask("command", name="new_scene")
+got += [refused("save", path=at + "/mine.json"), refused("save", path=at + "/mine.json", replace=True)]
 print("refused:", *got)
-sys.exit(got != [True, True, False, False])
+sys.exit(got != [True, True, False, False, True, False])
 PY
 wait
 as_it_was ni/untitled.json "the socket's save writes over no other scene"
