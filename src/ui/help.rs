@@ -17,6 +17,8 @@ pub enum Tab {
 /// actions::ACTIONS, with the menus' names).
 const CONTROLS: &[(&str, &str)] = &[
     ("left click", "Select the object (and the part of its shape tree) under the cursor."),
+    ("Shift or Ctrl + left click", "One more: select what is under the cursor too, or no longer if it is selected already. In the view that is whole objects, or the parts of one object while all of what is selected are its parts; in the object list it is any row, and Ctrl + Shift + click takes every row up to it. Moving, turning, resizing, Duplicate, Delete, Copy, Hide, Lock, Drop, a material and the rest then work on all of them, as one step for Undo."),
+    ("Ctrl + left drag", "Draw a box: the objects whose middle is in it, and that can be seen, are selected too."),
     ("left drag on an object", "Pick it up and carry it; let go to drop it. It falls, collides and settles with physics (mass, friction and bounce per object); whatever it hits is knocked about too."),
     ("while carrying: ↑ / ↓", "Move it farther away / nearer (also the wheel)."),
     ("while carrying: ← / →", "Tip it forward (away from you) / turn it clockwise as you see it. Hold Shift to turn the other way."),
@@ -28,8 +30,8 @@ const CONTROLS: &[(&str, &str)] = &[
     ("Ctrl+Shift+1 to 9, Ctrl+1 to 9", "Save the view as one of the scene's views; glide back to it. View > Views lists them and flies through them all."),
     ("mouse wheel", "Move toward or away from the point under the cursor: each notch takes 15% off the distance (or puts it back), so it gets finer the nearer you are and never goes through. The step is eased over a fifth of a second (Preferences > Mouse > smooth wheel)."),
     ("Shift + mouse wheel", "A plain step forward or back (0.3 x the fly speed a notch, [ and ] change it), through walls and all."),
-    ("drag a handle", "The selected object's handles. Move (arrows): slide it along x, y or z (Ctrl: on a 10 cm grid). Rotate (rings): turn it freely; Shift: only about that ring's axis; Ctrl: about it in steps of 15 degrees. Scale (cube ends, its own axes): resize it evenly; Shift: stretch it along that axis only. It then stays where it is put until dropped."),
-    ("Ctrl + arrows, Ctrl + Page Up / Down", "Nudge the selected object 10 cm: left / right and away / toward along the world's axis nearest that way in the view, Page Up / Down up and down. With Shift, a centimetre."),
+    ("drag a handle", "The handles of what is selected: an object, a part of one (along the axes of what it is in: a group or a union that is turned has its own; the tool bar says which part, and Backspace goes to what it is in), or several, which go together about their middle. Move (arrows): slide it along x, y or z (Ctrl: on a 10 cm grid, several by steps of 10 cm). Rotate (rings): turn it freely; Shift: only about that ring's axis; Ctrl: about it in steps of 15 degrees. Scale (cube ends, its own axes): resize it evenly; Shift: stretch it along that axis only (one object at a time). It then stays where it is put until dropped. In a repeat every copy goes with the one you drag, in a mirror its image does; inside a twist or a bend a part has no handles (its numbers in the inspector move it)."),
+    ("Ctrl + arrows, Ctrl + Page Up / Down", "Nudge what is selected 10 cm: left / right and away / toward along the world's axis nearest that way in the view (a part: along the axes of what it is in), Page Up / Down up and down. With Shift, a centimetre."),
     ("W A S D", "Fly forward, left, back, right. Flying slows down toward whatever is ahead and stops short of it (a fractal's crevices too)."),
     ("R / F (Space / C)", "Fly up / down."),
     ("Q / E, arrows", "Turn left / right; ↑ / ↓ look up / down. While carrying, the arrows move and tip what you carry instead."),

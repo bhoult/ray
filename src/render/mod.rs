@@ -332,10 +332,12 @@ impl Ripple {
 }
 
 /// How a frame is presented (none of this restarts accumulation).
-#[derive(Clone, Copy, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct View {
     /// outline these objects (first, one past the last)
     pub selected: Option<(u32, u32)>,
+    /// or, with several things selected, each of these by itself
+    pub each: Option<std::sync::Arc<[(u32, u32)]>>,
     /// show the cost heat map instead of the image
     pub heat: bool,
     /// measure each object's cost
@@ -1380,7 +1382,10 @@ impl Renderer {
             post::heat(frame, heat_max);
         }
         if let Some((a, b)) = view.selected {
-            post::outline(frame, a as i32, b as i32);
+            post::outline(frame, &[(a, b)]);
+        }
+        if let Some(each) = &view.each {
+            post::outline(frame, each);
         }
         let post_ms = t1.elapsed().as_secs_f32() * 1000.0;
         self.stats = FrameStats {
@@ -1782,6 +1787,27 @@ mod tests {
         s.max_samples = 3;
         let n = (0..6).filter(|_| traced(&mut r, &s, &plain)).count();
         assert_eq!(n, 3, "accumulating, until max_samples");
+    }
+
+    /// Several outlined by themselves: a border where two of them meet, none
+    /// between the objects of one, and one alone as it always was.
+    #[test]
+    fn outlines_of_several() {
+        let mut f = Frame::new(64, 8);
+        let (w, h) = (f.pw, f.ph);
+        // columns of eight pixels: sky, object 0, 1, 2, 3, then sky
+        let ids: Vec<i32> = (0..w * h).map(|i| [-1, 0, 1, 2, 3].get(i % w / 8).copied().unwrap_or(-1)).collect();
+        f.ids[..w * h].copy_from_slice(&ids);
+        let mut row = |ranges: &[(u32, u32)]| -> Vec<usize> {
+            f.out.fill(0);
+            post::outline(&mut f, ranges);
+            let y = h / 2;
+            (0..w).filter(|x| f.out[y * w + x] != 0).collect()
+        };
+        assert_eq!(row(&[(1, 3)]), [16, 31]);
+        assert_eq!(row(&[(0, 1), (1, 3)]), [8, 15, 16, 31]);
+        assert_eq!(row(&[(0, 1), (3, 4)]), [8, 15, 32, 39]);
+        assert!(row(&[]).is_empty() && row(&[(9, 12)]).is_empty());
     }
 
     fn small_scene() -> (Scene, Camera) {

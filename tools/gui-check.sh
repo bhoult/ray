@@ -334,6 +334,104 @@ prefs "$tmp/nudge-fine"
 run nudge-fine "$tmp/turn-box.json" 30 RAY_TEST_CONFIG="$tmp/nudge-fine" RAY_TEST_SELECT=1 RAY_TEST_NUDGE=-1,0,-2,1
 if grep -q "test: nudge: the object is at \[0.2, 0.5, -0.3\], unsaved edits true" "$tmp/nudge.log" && grep -q "test: nudge: the object is at \[-0.01, 0.38, 0.0\], unsaved edits true" "$tmp/nudge-fine.log"; then pass "Ctrl + arrows nudge the selection" "10 cm; with Shift 1 cm"; else fail "Ctrl + arrows nudge the selection" "$(grep 'test: nudge' "$tmp/nudge.log" "$tmp/nudge-fine.log" | cut -c1-140 | tr '\n' ' ')"; fi
 
+section several
+# several objects at once, and the parts of one. What is selected and a word
+# for the whole list of objects (its hash) are in the line the log has after
+# each step: undone, the list is the very one it was
+cat > "$tmp/several.json" <<'JSON'
+{ "camera": { "position": [0, 3, 10], "look_at": [0, 0.5, 0], "fov": 50 },
+  "objects": [
+    { "type": "plane", "name": "ground", "locked": true },
+    { "type": "box", "name": "left box", "size": [1, 1, 1], "position": [-3, 0.5, 0], "gravity": false },
+    { "type": "sphere", "name": "ball", "radius": 0.5, "position": [0, 0.5, 0], "gravity": false },
+    { "type": "box", "name": "right box", "size": [1, 1.6, 1], "position": [3, 2.3, 0], "gravity": false },
+    { "type": "group", "name": "turned", "rotation": [0, 90, 0], "position": [0, 0, -3], "gravity": false, "children": [
+      { "type": "box", "name": "arm", "size": [0.5, 0.5, 0.5], "position": [0, 0.5, 0] },
+      { "type": "sphere", "name": "hand", "radius": 0.3, "position": [0, 1.2, 0] } ] },
+    { "type": "twist", "name": "screw", "amount": 60, "child": { "type": "union", "children": [
+      { "type": "box", "size": [0.3, 1.4, 0.3], "position": [0, 0.7, -5] }, { "type": "sphere", "radius": 0.3, "position": [0, 1.6, -5] } ] } }
+  ] }
+JSON
+prefs "$tmp/several"
+# many NAME FRAMES STEPS [VARIABLE=...]: that scene with those steps
+many() { local name=$1 frames=$2 steps=$3; shift 3; run "in-$name" "$tmp/several.json" "$frames" RAY_TEST_CONFIG="$tmp/several" RAY_TEST_INPUT="$steps" "$@"; }
+# after NAME N: what is selected after the Nth step, and the document's word
+after() { grep "^test: after " "$tmp/in-$1.log" | sed -n "${2}p" | sed -E 's/.*selected ([^ ,]+), document ([0-9a-f]+).*/\1 \2/'; }
+# is NAME CHECK WHAT...: what is selected after each step in turn (- : any)
+is() {
+  local name=$1 check=$2 n=0 got=
+  shift 2
+  for want in "$@"; do
+    n=$((n + 1))
+    got="$got $(after "$name" $n | cut -d' ' -f1)"
+    [ "$want" = - ] || [ "$(after "$name" $n | cut -d' ' -f1)" = "$want" ] || { fail "$check" "after the steps:$got, not $*"; return; }
+  done
+  pass "$check" "$*"
+}
+# steps NAME: the steps undone and redone, by name
+steps() { grep -oE "^test: (undone|redone): .*" "$tmp/in-$1.log" | sed 's/^test: //' | tr '\n' ';'; }
+# same NAME A B...: the document after those steps is the same one
+same() { local name=$1 first= n; shift; first=$(after "$name" "$1" | cut -d' ' -f2); [ -n "$first" ] || return 1; for n in "$@"; do [ "$(after "$name" "$n" | cut -d' ' -f2)" = "$first" ] || return 1; done; }
+
+many click 150 "20:%0.5,0.5;40:Shift+@row left box;60:Shift+@row right box;80:Shift+%0.5,0.5;100:Ctrl+%0.5,0.5;120:%0.5,0.5"
+is click "Shift + click adds one in the view and in the list, and takes it away" 2 2+1 2+1+3 1+3 1+3+2 2
+many range 130 "20:@row left box;40:Ctrl+Shift+@row turned;60:Shift+%0.5,0.02;80:Escape;100:Ctrl+A"
+is range "Ctrl + Shift + click in the list takes all between, sky changes nothing, Ctrl + A takes all" 1 1+2+3+4 1+2+3+4 nothing 0+1+2+3+4+5
+many box 90 "20:Ctrl+%0.03,0.15>0.97,0.62;50:Ctrl+Z"
+is box "a box drawn with Ctrl selects what is in it, not the ground" 1+2+3+4+5
+
+# every command on three of them: undone it is the scene it was, to the
+# letter, with the three selected again
+for what in "Ctrl+D|duplicate" "Delete|delete" "Ctrl+G|group" "Ctrl+H|hide" "Ctrl+L|lock" "End|set down" "Ctrl+ArrowRight|move"; do
+  key=${what%|*} name=${what#*|}
+  many "all-${name// /-}" 100 "20:F4;35:$key;55:Ctrl+Z;75:Ctrl+Shift+Z;90:Ctrl+Z" RAY_TEST_SELECT=1+2+3
+done
+wrong=
+for name in duplicate delete group hide lock "set down" move; do
+  run=all-${name// /-}
+  how="undone: $name 3 objects;redone: $name 3 objects;undone: $name 3 objects;"
+  [ "$(steps "$run")" = "$how" ] || wrong="$wrong $name: '$(steps "$run")'"
+  same "$run" 1 3 5 && same "$run" 2 4 && ! same "$run" 1 2 || wrong="$wrong $name: not the scene it was;"
+  [ "$(after "$run" 3 | cut -d' ' -f1)" = 1+2+3 ] || wrong="$wrong $name: $(after "$run" 3) selected;"
+done
+if [ -z "$wrong" ]; then pass "each command on three objects is one step, undone to the letter"; else fail "each command on three objects is one step, undone to the letter" "$(echo "$wrong" | cut -c1-300)"; fi
+
+# grouped and taken apart they are where they were
+many apart 90 "20:F4;35:Ctrl+G;50:Ctrl+Shift+G;70:Ctrl+Z" RAY_TEST_SELECT=1+2
+is apart "a group is made of two and taken apart" 1+2 1 1+2 1
+# pasted, all of them are selected (6 objects: the copies are 6 and 7)
+run in-pasted "$tmp/several.json" 60 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=1+3 RAY_TEST_PASTE=selection RAY_TEST_INPUT="45:F4"
+is pasted "two copied and pasted are selected" 6+7
+
+# the handles of several: one step, each by the same way; of a part of a
+# turned group: along the group's own axis; of a part of what is twisted: none
+many drag 130 "80:F4;95:Ctrl+Z;110:F4" RAY_TEST_SELECT=1+2+3 RAY_TEST_DRAG=move,0,120,0
+if [ "$(steps drag)" = "undone: move 3 objects;" ] && python3 - "$tmp/in-drag.log" <<'PY'
+import json, re, sys
+at = [json.loads(m)["position"] for m in re.findall(r"^test: drag frame 55: node (\{.*?\}), compiled", open(sys.argv[1]).read(), re.M)]
+by = [[round(a - b, 3) for a, b in zip(p, q)] for p, q in zip(at, [[-3, .5, 0], [0, .5, 0], [3, 2.3, 0]])]
+sys.exit(0 if len(by) == 3 and by[0][0] > 0.3 and by[0] == by[1] == by[2] and by[0][1:] == [0, 0] else 1)
+PY
+then pass "several are moved by one handle, as one step"; else fail "several are moved by one handle, as one step" "$(steps drag) $(grep 'drag frame 55' "$tmp/in-drag.log" | cut -c1-160 | tr '\n' ' ')"; fi
+many part 130 "80:F4;95:Ctrl+Z;110:F4" RAY_TEST_SELECT=4/1 RAY_TEST_DRAG=move,1,0,-90
+if [ "$(steps part)" = "undone: move hand;" ] && python3 - "$tmp/in-part.log" <<'PY'
+import json, re, sys
+at = [json.loads(m)["position"] for m in re.findall(r"^test: drag frame 55: node (\{.*?\}), compiled", open(sys.argv[1]).read(), re.M)]
+sys.exit(0 if len(at) == 1 and at[0][1] > 1.4 and abs(at[0][0]) + abs(at[0][2]) < 1e-3 else 1)
+PY
+then pass "a part of a group has handles of its own"; else fail "a part of a group has handles of its own" "$(steps part) $(grep 'drag frame 55' "$tmp/in-part.log" | cut -c1-200)"; fi
+many twisted 100 "80:F4" RAY_TEST_SELECT=5/0/1 RAY_TEST_DRAG=move,1,0,-90
+if grep -q "drag frame 55: .*gesture false" "$tmp/in-twisted.log" && ! grep -q "test: undone" "$tmp/in-twisted.log"; then pass "a part inside a twist has none"; else fail "a part inside a twist has none" "$(grep 'drag frame 55' "$tmp/in-twisted.log" | cut -c1-200)"; fi
+
+# lined up from the palette, and a row made in the Repeat window
+many line 120 "20:F4;30:Ctrl+K;45:=line up undersides;60:Enter;85:Ctrl+Z" RAY_TEST_SELECT=1+2+3
+if [ "$(steps line)" = "undone: line up 3 objects;" ] && same line 1 5; then pass "undersides are lined up from the palette"; else fail "undersides are lined up from the palette" "$(steps line) $(grep '^test: after' "$tmp/in-line.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
+many row 130 "20:Ctrl+K;35:=repeat…;50:Enter;70:@make the row;100:Ctrl+Z" RAY_TEST_SELECT=1
+if [ "$(steps row)" = "undone: repeat left box 4 times;" ] && [ "$(grep '^test: after @make the row' "$tmp/in-row.log" | grep -o '[0-9]* objects')" = "10 objects" ]; then pass "Repeat makes a row of copies"; else fail "Repeat makes a row of copies" "$(steps row) $(grep '^test: after @make' "$tmp/in-row.log" | cut -c1-120)"; fi
+# the view keeps its size with several selected
+views=$(grep -ho "view [0-9]*x[0-9]*" "$tmp"/in-{click,range,box,all-hide,apart}.log | sort -u | wc -l)
+if [ "$views" = 1 ]; then pass "the view keeps its size with several selected"; else fail "the view keeps its size with several selected" "$views sizes"; fi
+
 section frame
 # Frame (Period) with nothing selected fits everything but the ground: from
 # 30 m off, two objects 4 m apart on a plane without end are framed from

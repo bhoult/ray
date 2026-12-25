@@ -8,13 +8,83 @@ use crate::settings::Settings;
 use serde_json::{Map, Value};
 use std::time::Instant;
 
-/// What the inspector shows.
+/// Where a node stands in the document as it is now: `objects[top]`, then
+/// child indices down its tree. (An edit that puts objects in or takes them
+/// out says where the others went: several.rs `Done::from`.)
+pub type Place = (usize, Vec<usize>);
+
+/// What the inspector shows, and what the edits work on.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub enum Selection {
     #[default]
     None,
     /// `objects[top]`, then child indices down its tree
     Node { top: usize, sub: Vec<usize> },
+    /// two or more (`of` sees to it), each once, in the order they were
+    /// picked; one may be inside another
+    Several(Vec<Place>),
+}
+
+impl Selection {
+    /// These places: none, the one, or several.
+    pub fn of(places: Vec<Place>) -> Selection {
+        let mut once: Vec<Place> = Vec::with_capacity(places.len());
+        let mut seen = std::collections::HashSet::new();
+        for p in places {
+            if seen.insert(p.clone()) {
+                once.push(p);
+            }
+        }
+        if once.len() > 1 {
+            return Selection::Several(once);
+        }
+        once.pop().map_or(Selection::None, |(top, sub)| Selection::Node { top, sub })
+    }
+
+    /// What is selected, in the order it was picked.
+    pub fn places(&self) -> Vec<Place> {
+        match self {
+            Selection::None => Vec::new(),
+            Selection::Node { top, sub } => vec![(*top, sub.clone())],
+            Selection::Several(places) => places.clone(),
+        }
+    }
+
+    pub fn has(&self, top: usize, sub: &[usize]) -> bool {
+        match self {
+            Selection::None => false,
+            Selection::Node { top: t, sub: s } => *t == top && s == sub,
+            Selection::Several(places) => places.iter().any(|p| p.0 == top && p.1 == sub),
+        }
+    }
+
+    /// With `place` too; without it, if it is there.
+    pub fn toggled(&self, place: Place) -> Selection {
+        let mut places = self.places();
+        match places.iter().position(|p| *p == place) {
+            Some(i) => _ = places.remove(i),
+            None => places.push(place),
+        }
+        Selection::of(places)
+    }
+
+    /// The one picked last.
+    pub fn last(&self) -> Option<Place> {
+        match self {
+            Selection::None => None,
+            Selection::Node { top, sub } => Some((*top, sub.clone())),
+            Selection::Several(places) => places.last().cloned(),
+        }
+    }
+
+    pub fn several(&self) -> bool {
+        matches!(self, Selection::Several(_))
+    }
+
+    /// Those of it that are in scene `d`.
+    pub fn there(&self, d: &Value) -> Selection {
+        Selection::of(self.places().into_iter().filter(|p| node_in(d, p.0, &p.1).is_some()).collect())
+    }
 }
 
 pub struct Doc {
@@ -57,6 +127,9 @@ struct Step {
     /// the picture's settings; none where the step left them alone
     picture: Option<Settings>,
     sel: Selection,
+    /// what was selected after it, where it is known (an edit of several):
+    /// undone, `sel` is selected again whatever is now, and done again, this
+    after: Option<Selection>,
     /// what it is called, where comparing the scenes would not say
     name: Option<String>,
 }
@@ -173,7 +246,7 @@ impl Doc {
         let same = self.in_hand && self.undo.last().is_some_and(|s| s.v.is_some());
         if force || !same {
             let soon = self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
-            self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), name: None });
+            self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), after: None, name: None });
             self.may_join = !force && soon;
         }
         self.edited();
@@ -187,13 +260,49 @@ impl Doc {
         }
     }
 
+    /// `step`, before an edit of what is selected (several) that leaves it
+    /// selected.
+    pub fn step_of(&mut self, name: impl Into<String>, sel: &Selection) {
+        self.step(name);
+        if let Some(s) = self.undo.last_mut() {
+            (s.sel, s.after) = (sel.clone(), Some(sel.clone()));
+        }
+    }
+
+    /// Takes `v`, worked out from the scene as it is, for the scene: one
+    /// step, which knows what was selected before it and is after. If
+    /// nothing is changed by it, there is no step.
+    pub fn put(&mut self, name: String, v: Value, before: &Selection, after: &Selection) {
+        if v == self.v {
+            return;
+        }
+        let old = std::mem::replace(&mut self.v, v);
+        self.push(Step { v: Some(old), state: self.state, picture: None, sel: before.clone(), after: Some(after.clone()), name: Some(name) });
+        self.may_join = false;
+        self.edited();
+        self.touch();
+    }
+
+    /// `put`, of what a key does each time it is pressed: one step with the
+    /// one before it, if that did the same to the same nodes just now.
+    pub fn put_more(&mut self, name: String, v: Value, sel: &Selection) {
+        let soon = self.in_hand || self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
+        if soon && self.undo.last().is_some_and(|s| s.v.is_some() && s.name.as_ref() == Some(&name) && s.after.as_ref() == Some(sel)) {
+            self.v = v;
+            self.edited();
+            self.touch();
+        } else {
+            self.put(name, v, sel, sel);
+        }
+    }
+
     /// The picture's settings (nothing of the scene) are changed from
     /// `before`: a step like any other, called `what`.
     pub fn picture(&mut self, what: &str, before: Settings) {
         let soon = self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
         let same = self.undo.last().is_some_and(|s| s.v.is_none() && s.name.as_deref() == Some(what));
         if !(same && (self.in_hand || soon)) {
-            self.push(Step { v: None, state: self.state, picture: Some(before), sel: self.sel.clone(), name: Some(what.to_string()) });
+            self.push(Step { v: None, state: self.state, picture: Some(before), sel: self.sel.clone(), after: None, name: Some(what.to_string()) });
         }
         self.edited();
     }
@@ -250,19 +359,22 @@ impl Doc {
     /// Goes to where `step` leads; that, and the step that leads back here.
     fn go(&mut self, step: Step, now: &Settings) -> (Back, Step) {
         let what = self.name_of_step(&step);
-        let mut other = Step { v: None, state: self.state, picture: step.picture.map(|_| *now), sel: self.sel.clone(), name: Some(what.clone()) };
+        let mut other = Step { v: None, state: self.state, picture: step.picture.map(|_| *now), sel: self.sel.clone(), after: None, name: Some(what.clone()) };
         let scene = step.v.is_some();
         let mut sel = None;
         if let Some(v) = step.v {
             let old = std::mem::replace(&mut self.v, v);
             // (a selection is a place in the list: with another object there
             // than the one selected, it goes back to what it was)
-            let of = |d: &Value, s: &Selection| match s {
-                Selection::Node { top, sub } => node_in(d, *top, sub).map(|n| (n.get("type").cloned(), n.get("name").cloned())),
-                Selection::None => None,
+            let of = |d: &Value, s: &Selection| -> Option<Vec<_>> {
+                let is = |p: &Place| node_in(d, p.0, &p.1).map(|n| (n.get("type").cloned(), n.get("name").cloned()));
+                if *s == Selection::None { None } else { s.places().iter().map(is).collect() }
             };
             let count = |d: &Value| d.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
-            if count(&old) != count(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
+            if let Some(after) = step.after {
+                sel = Some(step.sel.there(&self.v));
+                (other.sel, other.after) = (after, Some(step.sel));
+            } else if count(&old) != count(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
                 sel = Some(if of(&self.v, &step.sel).is_some() { step.sel } else { Selection::None });
             }
             other.v = Some(old);
@@ -513,6 +625,8 @@ impl Doc {
         let n = self.objects().len();
         match sel {
             _ if n == 0 => Selection::None,
+            // (from the one picked last)
+            Selection::Several(places) => self.along(&places.last().map_or(Selection::None, |(top, sub)| Selection::Node { top: *top, sub: sub.clone() }), by),
             Selection::None => Selection::Node { top: if by < 0 { n - 1 } else { 0 }, sub: vec![] },
             Selection::Node { top, sub } => match sub.split_last() {
                 None => Selection::Node { top: round(*top, n), sub: vec![] },
@@ -546,7 +660,7 @@ impl Doc {
 }
 
 /// The node of scene `d` at `sub` of its object `top`.
-fn node_in<'a>(d: &'a Value, top: usize, sub: &[usize]) -> Option<&'a Value> {
+pub fn node_in<'a>(d: &'a Value, top: usize, sub: &[usize]) -> Option<&'a Value> {
     let mut n = d.get("objects")?.as_array()?.get(top)?;
     for &k in sub {
         n = child(n, k)?;
@@ -586,7 +700,7 @@ pub fn child(n: &Value, k: usize) -> Option<&Value> {
     if k == 0 { n.get("child").or_else(|| n.get("emit")) } else { None }
 }
 
-fn child_mut(n: &mut Value, k: usize) -> Option<&mut Value> {
+pub fn child_mut(n: &mut Value, k: usize) -> Option<&mut Value> {
     if n.get("children").is_some_and(Value::is_array) {
         return n.get_mut("children")?.as_array_mut()?.get_mut(k);
     }
@@ -674,6 +788,59 @@ mod tests {
         assert_eq!(n["material"], json!("red"));
         // only a group's members come out
         assert!(d.out_of_group(0, &[]).is_none());
+    }
+
+    /// Several are a list of at least two places, each once, the last one
+    /// picked in hand; one alone is what it always was.
+    #[test]
+    fn a_selection_of_several() {
+        let node = |top| Selection::Node { top, sub: vec![] };
+        assert_eq!(Selection::of(vec![]), Selection::None);
+        assert_eq!(Selection::of(vec![(3, vec![])]), node(3));
+        assert_eq!(Selection::of(vec![(3, vec![]), (3, vec![])]), node(3));
+        let two = node(3).toggled((1, vec![0]));
+        assert_eq!(two, Selection::Several(vec![(3, vec![]), (1, vec![0])]));
+        assert_eq!((two.last(), two.several()), (Some((1, vec![0])), true));
+        assert!(two.has(1, &[0]) && two.has(3, &[]) && !two.has(1, &[]));
+        assert_eq!(two.toggled((1, vec![0])), node(3));
+        assert_eq!(node(3).toggled((3, vec![])), Selection::None);
+        assert_eq!(Selection::None.toggled((3, vec![])), node(3));
+        // of a scene that has changed elsewhere, those still there
+        let d = json!({ "objects": [{ "type": "sphere" }, { "type": "group", "children": [{ "type": "box" }] }] });
+        assert_eq!(two.there(&d), Selection::Node { top: 1, sub: vec![0] });
+        assert_eq!(node(7).there(&d), Selection::None);
+        assert_eq!(node(1).there(&d), node(1));
+    }
+
+    /// Presses of a key on several are one step; undone and redone, what was
+    /// selected before and after is again.
+    #[test]
+    fn a_step_of_several_brings_its_selection_back() {
+        let s = Settings::default();
+        let mut d = ball_and_box();
+        let first = d.v.clone();
+        let both = Selection::of(vec![(0, vec![]), (1, vec![])]);
+        for x in 1..4 {
+            let mut v = d.v.clone();
+            v["objects"][0]["position"] = json!([x, 0, 0]);
+            d.put_more("move 2 objects".into(), v, &both);
+        }
+        let moved = d.v.clone();
+        let mut v = d.v.clone();
+        v["objects"].as_array_mut().unwrap().pop();
+        let ball = Selection::Node { top: 0, sub: vec![] };
+        d.put("delete box".into(), v.clone(), &both, &ball);
+        // (what changes nothing is no step)
+        d.put("nothing".into(), v, &ball, &both);
+        for _ in 0..2 {
+            // (whatever is selected as it is asked for)
+            d.frame(None, &Selection::None);
+            assert_eq!((d.undo(&s).unwrap().sel, &d.v), (Some(both.clone()), &moved));
+            assert_eq!((d.undo(&s).unwrap().sel, &d.v), (Some(both.clone()), &first));
+            assert!(d.undo(&s).is_none());
+            assert_eq!((d.redo(&s).unwrap().sel, &d.v), (Some(both.clone()), &moved));
+            assert_eq!((d.redo(&s).unwrap().sel, d.v["objects"].as_array().unwrap().len()), (Some(ball.clone()), 1));
+        }
     }
 
     fn ball_and_box() -> Doc {

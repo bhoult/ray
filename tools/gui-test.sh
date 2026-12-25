@@ -3,15 +3,17 @@
 # settings in memory; nothing appears on the desktop) and saves a capture of
 # the whole window after N frames. Extra RAY_TEST_* variables pass through to
 # the viewer (each acts at a frame of the run; src/ui/mod.rs has them all):
-#   SELECT=n | n/a/b | env  select object n, or its part a's part b, or
-#                     the environment
+#   SELECT=n | n/a/b | n+m/a | env  select object n, or its part a's part b,
+#                     or several, or the environment
 #   HELP=1 | controls | materials, PREFS=1, OPEN=1, LIBRARY=1, MODIFIERS=1
 #                     open that window
 #   MENU=file | edit | view  that menu open
 #   PALETTE=text      the command palette open with that typed
 #   INPUT=frame:what;...  keys (Ctrl+K, ArrowDown), text (=words) and clicks
-#                     (@name, @@name twice) at those frames, and what they led
-#                     to in the log (src/ui/script.rs)
+#                     (@name, @@name twice; %x,y at those shares of the view,
+#                     %x,y>x,y a drag there; Shift+ or Ctrl+ before one) at
+#                     those frames, and what they led to in the log
+#                     (src/ui/script.rs)
 #   LOOK=n            look n of the Render panel put on (0: the scene's own)
 #   HEAT=1            the cost heat map;  DROP=n  object n falls (all: every
 #                     object that can move, as Drop all)

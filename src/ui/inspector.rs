@@ -613,6 +613,7 @@ impl App {
         ui.separator();
         match self.sel.clone() {
             Selection::Node { top, sub } => self.node_inspector(ui, top, sub),
+            Selection::Several(_) => self.several_inspector(ui),
             Selection::None => self.nothing_selected(ui),
         }
     }
@@ -721,7 +722,9 @@ impl App {
         let open_id = |top: usize, path: &[usize]| egui::Id::new(("outline", top, path.to_vec()));
         let revealed = egui::Id::new("outline revealed");
         let mut reveal = false;
-        if let Selection::Node { top, sub } = &self.sel
+        // (of several, the one picked last)
+        let last = self.sel.last();
+        if let Some((top, sub)) = &last
             && ctx.data(|d| d.get_temp::<Selection>(revealed)).as_ref() != Some(&self.sel)
         {
             for p in outline_ancestors(self.doc.objects(), *top, sub) {
@@ -753,7 +756,7 @@ impl App {
         ui.horizontal(|ui| {
             let count = if filtering { format!("Objects ({found} found)") } else { format!("Objects ({})", self.doc.objects().len()) };
             ui.label(egui::RichText::new(count).font(style::strong(13.0)).color(ui.visuals().strong_text_color()))
-                .on_hover_text("Top-level objects, and inside them (the arrow opens one) the members of groups, the parts of booleans and the modifiers of a shape, each modifier under what it modifies: click one to edit it, tick to show or hide it (a modifier goes with its shape).");
+                .on_hover_text("Top-level objects, and inside them (the arrow opens one) the members of groups, the parts of booleans and the modifiers of a shape, each modifier under what it modifies: click one to edit it, tick to show or hide it (a modifier goes with its shape). Shift + click (or Ctrl + click) adds one or takes it away, Ctrl + Shift + click adds all up to it.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(4.0);
                 style::note(ui, "CPU cost").on_hover_text("Each object's share of the last frame's CPU time (intersections, shadows, AO, normals); a group's members each have their own.");
@@ -781,7 +784,8 @@ impl App {
         // (and scrolled to it, a couple of rows down from the top)
         let mut list = egui::ScrollArea::vertical().id_salt("outliner").max_height(shown * row_h).auto_shrink([false, true]);
         if reveal
-            && let Some(k) = rows.iter().position(|r| self.sel == Selection::Node { top: r.top, sub: r.path.clone() })
+            && let Some((top, sub)) = &last
+            && let Some(k) = rows.iter().position(|r| r.top == *top && r.path == *sub)
         {
             list = list.vertical_scroll_offset((k as f32 - 2.0).max(0.0) * row_h);
         }
@@ -789,10 +793,11 @@ impl App {
             ui.spacing_mut().item_spacing.y = 0.0;
             list.show_rows(ui, row_h, rows.len(), |ui, range| {
                 for r in &rows[range] {
-                    let here = Selection::Node { top: r.top, sub: r.path.clone() };
-                    let selected = self.sel == here;
+                    // (of several, a shape with modifiers is one with them)
+                    let selected = self.sel.has(r.top, &r.path) || (self.sel.several() && r.whole.as_ref().is_some_and(|w| self.sel.has(r.top, w)));
                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width() - 4.0, row_h), egui::Sense::click());
                     let id = egui::Id::new(("outline row", r.top, &r.path));
+                    super::script::mark(&ctx, &format!("row {}", r.name), rect);
                     let cell = |x: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, row_h));
                     let eye = cell(rect.left(), eye_w);
                     let arrow = cell(eye.right() + indent * r.depth as f32, arrow_w);
@@ -863,7 +868,7 @@ impl App {
                         hover.push_str(&format!("\n\n≈{:.0}% of its object's distance-evaluation cost ({mine:.0} of {all:.0} cycles per 8 points, measured per operation)", mine / all * 100.0));
                     }
                     if resp.on_hover_text(hover.trim_start()).clicked() {
-                        click = Some(here);
+                        click = Some((r.top, r.path.clone()));
                     }
                 }
             });
@@ -883,8 +888,24 @@ impl App {
             }
             self.doc.touch();
         }
-        if let Some(s) = click {
-            self.sel = s;
+        if let Some(at) = click {
+            // Shift or Ctrl: one more, or one less; both: all from the one
+            // picked last to this one
+            let m = ctx.input(|i| i.modifiers);
+            self.sel = if m.shift && m.command {
+                let rows: Vec<doc::Place> = rows.iter().filter(|r| r.whole.is_some()).map(|r| (r.top, r.path.clone())).collect();
+                let more = super::arrange::between(&rows, last.as_ref(), &at);
+                Selection::of(self.sel.places().into_iter().filter(|p| *p != at).chain(more.into_iter().filter(|p| *p != at)).chain([at.clone()]).collect())
+            } else if m.shift || m.command {
+                self.sel.toggled(at)
+            } else {
+                Selection::Node { top: at.0, sub: at.1 }
+            };
+            if m.shift || m.command {
+                // (the rows stay where they are, for the next to be picked)
+                ctx.data_mut(|d| d.insert_temp(revealed, self.sel.clone()));
+                self.say_selected();
+            }
         }
     }
 
