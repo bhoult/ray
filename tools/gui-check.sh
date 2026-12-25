@@ -6,8 +6,8 @@
 #   so; a recording; the Open, Preferences and Help windows, the command
 #   palette, a look; the scene browser's pictures; the object list's
 #   tree opened on a part; game mode floating in deep water; the gravity gun
-#   sending a crate off; the scene held still gathering samples; the wheel's
-#   eased step; a saved view gone back to, and the views flown through; orbit;
+#   sending a crate off; the scene held still gathering samples; rain that
+#   hangs once the view stands still; the wheel's eased step; a saved view gone back to, and the views flown through; orbit;
 #   looking from an axis;
 #   once around; a path-traced view moving in direct light; copy and paste; the lens
 #   focused on a point; unsaved edits kept as the window closes and recovered;
@@ -135,11 +135,12 @@ size() { python3 -c "from PIL import Image; import sys; print('%dx%d' % Image.op
 
 section screenshots
 # screenshots: the view alone, then the whole window
-# (the view rendered whole first: a few samples, so it is quick)
+# (the view rendered whole first: a few samples, so it is quick; the passes
+# it takes are waited for)
 prefs "$tmp/view" ', "screenshot_samples": 8'
-run shot-view saves/cornell.json 90 RAY_TEST_CONFIG="$tmp/view" RAY_TEST_SCREENSHOT=20
+run shot-view saves/cornell.json 90 RAY_TEST_CONFIG="$tmp/view" RAY_TEST_SCREENSHOT=20 RAY_TEST_WAIT="19:passes=1;89:passes=12" RAY_TEST_TIMEOUT=120
 f=$(ls "$tmp"/view/shots/*.png 2>/dev/null | head -1)
-if [ -n "$f" ] && [ "$(size "$f" | cut -dx -f1)" -lt 1500 ]; then pass "a screenshot of the view" "$(size "$f")"; else fail "a screenshot of the view" "${f:-none}"; fi
+if [ -n "$f" ] && [ "$(size "$f" | cut -dx -f1)" -lt 1500 ]; then pass "a screenshot of the view" "$(size "$f")"; else amiss "a screenshot of the view" "${f:-none}" shot-view; fi
 prefs "$tmp/window" ', "screenshot_interface": true'
 # (long enough for the viewer to ask again: a headless compositor drops a
 # frame, and the request with it, now and then)
@@ -209,6 +210,40 @@ prefs "$tmp/going"
 run going saves/showcase.json 150 RAY_TEST_CONFIG="$tmp/going" RAY_TEST_TIMEOUT=120
 going=$(grep -o "samples [0-9]*" "$tmp/going.log" | tail -1 | grep -o "[0-9]*$")
 if [ "${held:-0}" -ge 10 ] && [ "${going:-99}" -le 2 ]; then pass "held still, the showcase gathers samples" "$held; $going with its fountain running"; else amiss "held still, the showcase gathers samples" "${held:-?} samples, ${going:-?} with the fountain running" still; fi
+
+section rain
+# rain falls while the view moves (D held); once it stands still the rain
+# hangs where it was and the picture gathers samples. With the water animated
+# it falls on and on, a sample a picture; and in a video of a still view
+rainy() { printf '{ "camera": { "position": [0, 1.7, 5], "look_at": [0, 1, 0] }, "environment": { "rain": 0.6 }, "render": { "animate_water": %s }, "objects": [{ "type": "plane" }, { "type": "box", "size": [1, 1, 1], "position": [0, 0.5, 0] }] }\n' "$1" > "$tmp/$2.json"; }
+rainy false rain
+rainy true pours
+prefs "$tmp/rain"
+run rain "$tmp/rain.json" 200 RAY_TEST_CONFIG="$tmp/rain" RAY_TEST_HOLD=d:40-90 RAY_TEST_WAIT="120:passes=1;199:passes=14" RAY_TEST_TIMEOUT=120
+prefs "$tmp/pours"
+run pours "$tmp/pours.json" 120 RAY_TEST_CONFIG="$tmp/pours" RAY_TEST_TIMEOUT=120
+prefs "$tmp/filmed"
+run filmed "$tmp/rain.json" 120 RAY_TEST_CONFIG="$tmp/filmed" RAY_TEST_RECORD=30,110 RAY_TEST_TIMEOUT=120
+judge "rain falls while the view moves, hangs once it stands still, and the picture settles" "$tmp/rain.log" "$tmp/pours.log" "$tmp/filmed.log" <<'PY'
+import re, sys
+from passes import end
+def told(path):
+    frames, at = [], 0
+    for l in open(path):
+        if m := re.match(r"test: frame (\d+) at .* samples (\d+)", l):
+            at = (int(m[1]), int(m[2]))
+        elif (m := re.match(r"test: the rain as at ([\d.]+) s", l)) and at:
+            frames.append((*at, float(m[1])))
+    return frames
+still, pours, filmed = (told(p) for p in sys.argv[1:])
+held = {t for f, _, t in still if 50 <= f <= 85}
+after = {t for f, _, t in still if f >= 130}
+on = {t for f, _, t in pours if f >= 60}
+video = {t for f, _, t in filmed if 60 <= f <= 105}
+samples, most = still[-1][1] if still else 0, max((s for f, s, _ in pours if f >= 60), default=99)
+print(f"{len(held)} moments while it moves, {len(after)} after, {samples} samples; {len(on)} moments with the water animated, {most} samples at most; {len(video)} in a video of a still view")
+end(len(held) >= 4 and len(after) == 1 and samples >= 10 and len(on) >= 4 and most <= 2 and len(video) >= 4, len(after) > 1 or 0 < len(held) < 3, *sys.argv[1:])
+PY
 
 section moves-by-itself
 # a scene that moves by itself (the showcase's fountain: an emitter's copies

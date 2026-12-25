@@ -206,6 +206,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
     // terrain lanes coloured by fraktal's terrain material
     let mut terrain_tex = M8::none_set();
     let mut tcol = V8::zero();
+    let mut slope = V8::zero();
     let live = active & hit.obj.gt(I8::splat(-1));
     let mut todo = live;
     while todo.any() {
@@ -282,6 +283,7 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
             Shape::Terrain(tr) => {
                 let (nn, a) = tr.normal8(p.x, p.z);
                 ao = F8::select(g, a, ao);
+                slope = V8::select(g, nn, slope);
                 terrain |= g;
                 foot = F8::select(g, F8::one(), foot);
                 mat = I8::select(g, om, mat);
@@ -299,6 +301,9 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
             regs.charge(idx as u32, ticks() - t0, 5);
         }
     }
+
+    // (the normal before any pattern's relief, or terrain's grit)
+    let plain = V8::select(terrain, slope, n);
 
     // material parameters: one splat when the octet shares a material
     let first = live.bits().trailing_zeros().min(7) as usize;
@@ -403,6 +408,13 @@ pub fn surface(ctx: &Ctx, regs: &mut Regs, ray: &Ray, hit: &Hit, active: M8, con
         spec = F8::select(sea, F8::one() - trans, spec);
     }
     albedo = V8::select(terrain_tex, tcol, albedo);
+    if ctx.env.wet > 0.0 {
+        let wets = live.and_not(water) & trans.lt(F8::splat(0.5));
+        if wets.any() {
+            let ground = super::weather::Ground { p, dp, up: plain, t: hit.t, d: ray.d, foot: (ray.run + hit.t) * cone, hollow: ao, terrain, metal };
+            super::weather::soak(ctx, regs, wets, &ground, &mut albedo, &mut rough, &mut n);
+        }
+    }
     let scatter = V8::select(water, albedo2 * ctx.env.daylight, V8::zero());
     let absorb = V8::select(water, V8::splat(WATER_ABSORB), absorb);
 
@@ -512,6 +524,11 @@ fn wave_normal(ctx: &Ctx, p: V8, t: F8, n: V8, dy: F8, cone: f32, live: M8, sea:
         let k = 0.12 * ctx.scene.wave_height.min(2.0);
         sx += fx * k;
         sz += fz * k;
+    }
+    if ctx.env.rain > 0.0 && (sea & live).any() {
+        let (rx, rz, _) = super::weather::rings(ctx.waves.rain, ctx.env.rain, p.x, p.z, foot, sea & live);
+        sx += rx.and(sea);
+        sz += rz.and(sea);
     }
     let fade = F8::one() / (t * 0.02 + 1.0);
     let (nx, nz) = (-(sx * fade), -(sz * fade));
@@ -870,6 +887,9 @@ struct Path {
     /// lanes whose path has bounced off a diffuse surface (path tracing):
     /// what they gather from then on is capped (see clamp_indirect)
     diffused: M8,
+    /// lanes whose path only went through things so far (glass, water): what
+    /// rain falls along it is seen
+    straight: M8,
 }
 
 impl Path {
@@ -883,6 +903,7 @@ impl Path {
             scatter: V8::zero(),
             medium: M8::none_set(),
             diffused: M8::none_set(),
+            straight: M8::all_true(),
         };
         // a camera under the water plane starts in the water
         if let Some((level, deep)) = ctx.scene.water
@@ -937,6 +958,21 @@ impl Path {
         let shown = self.active & (disk | !emitter);
         *col = V8::select(shown, self.thr.hadamard(sf.emission) + *col, *col);
         Some(sf)
+    }
+
+    /// The rain between the camera and what it sees, through glass too (in
+    /// what a mirror shows there is none): weather.rs falling.
+    fn through_rain(&mut self, ctx: &Ctx, regs: &mut Regs, hit: &Hit, col: &mut V8, cone: f32) {
+        if ctx.env.rain <= 0.0 {
+            return;
+        }
+        let lanes = (self.active & self.straight).and_not(self.medium);
+        if lanes.none() {
+            return;
+        }
+        let (light, through) = super::weather::falling(ctx, regs, &self.ray, hit.t, lanes, cone);
+        *col += self.thr.hadamard(light);
+        self.thr = self.thr * through;
     }
 
     /// The clouds between the ray's origin and what it hit: the light they
@@ -1077,6 +1113,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             out.obj = hit.obj;
             out.t = hit.t;
         }
+        path.through_rain(ctx, regs, &hit, &mut col, cone);
         let clear = path.through_clouds(ctx, &hit, &mut col, rng);
         if bounce == 0 {
             out.obj = clouded_sky(&hit, clear, out.obj);
@@ -1138,6 +1175,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
         let mut keep = M8::none_set();
         let mut inside = path.ray.inside;
         let mut turn = F8::splat(2.0);
+        let mut passed = M8::none_set();
         let tm = act & sf.trans.gt(F8::splat(0.5));
         if tm.any() {
             let eta = F8::select(entering, F8::one() / sf.ior, sf.ior);
@@ -1159,6 +1197,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             let wt = F8::select(tir, F8::one(), (F8::one() - fr) * sf.trans);
             w = V8::select(tm, V8::new(wt, wt, wt), w);
             keep |= tm;
+            passed = through;
             path.cross(through, entering, &sf, hit.obj, &mut inside);
         }
         let om = act.and_not(tm);
@@ -1169,6 +1208,7 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
             w = V8::select(rm, ww, w);
             keep |= rm;
         }
+        path.straight &= passed;
         path.thr = path.thr.hadamard(w);
         path.active = keep & path.thr.max_comp().gt(F8::splat(0.003));
         if path.active.none() {
@@ -1265,6 +1305,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
             out.obj = hit.obj;
             out.t = hit.t;
         }
+        path.through_rain(ctx, regs, &hit, &mut col, cone);
         let clear = path.through_clouds(ctx, &hit, &mut col, rng);
         if bounce == 0 {
             out.obj = clouded_sky(&hit, clear, out.obj);
@@ -1313,6 +1354,7 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
         let mut inside = path.ray.inside;
         let mut turn = F8::splat(2.0);
         let mut reflected = sm | mm;
+        let mut passed = M8::none_set();
         if tm.any() {
             let eta = F8::select(entering, F8::one() / sf.ior, sf.ior);
             let (rd, tir) = refract(path.ray.d, nf, eta);
@@ -1326,11 +1368,13 @@ pub fn path(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f32)
             turn = F8::select(through, sf.ior - 1.0, turn);
             new_od = V8::select(through, below_d, new_od);
             path.cross(through, entering, &sf, hit.obj, &mut inside);
+            passed = through;
             reflected |= mirror;
         }
         // reflections that end up under the surface are lost
         let lost = reflected & new_d.dot(nf).le(F8::zero());
         disk = tm | (reflected & sf.rough.lt(F8::splat(0.25)));
+        path.straight &= passed;
         path.thr = path.thr.hadamard(w);
         path.active = act.and_not(lost);
         if bounce >= 2 {

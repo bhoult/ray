@@ -63,7 +63,7 @@ headless options:
   --set JSON          render settings, e.g. '{\"ao\": false, \"max_steps\": 96}'
   --bench             print the time of every frame
   --device D          gpu+cpu sharing (both, the default), gpu or cpu
-  --time T            the water's clock (its waves as at T seconds) and the stars' twinkle (RAY_TEST_RIPPLES=
+  --time T            the water's clock (its waves and the rain as at T seconds) and the stars' twinkle (RAY_TEST_RIPPLES=
                       x,z,age,height;... adds ripples)
   --sound FILE.wav    with --drop: what the fall sounds like from the camera
   --drop N[,H]        drop object N from H metres (default 2) above where it is, let
@@ -508,7 +508,7 @@ fn run_args() -> Result<(), String> {
     if std::env::var_os("RAY_BENCH_SLICED").is_some() {
         r.stop = Some(Default::default());
     }
-    let mut waves = render::Waves { time: args.time, wave_time: args.time * scene.wave_speed, ripples: Vec::new() };
+    let mut waves = render::Waves { time: args.time, wave_time: args.time * scene.wave_speed, ripples: Vec::new(), rain: render::weather::Clock::at(args.time as f64) };
     if let Ok(v) = std::env::var("RAY_TEST_RIPPLES") {
         for r in v.split(';') {
             let c: Vec<f32> = r.split(',').filter_map(|c| c.trim().parse().ok()).collect();

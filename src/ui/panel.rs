@@ -174,7 +174,7 @@ impl App {
                 style::check(
                     ui,
                     "animate water",
-                    "Let the water's waves move, carrying floating objects with them. The picture then changes every frame, so it never settles into a smooth accumulated image. \
+                    "Let the water's waves move, carrying floating objects with them, and rain fall on and on (without this it falls while the view or anything in it moves, and hangs still as in a photograph while the picture settles). The picture then changes every frame, so it never settles into a smooth accumulated image. \
                      Ripples from things moving in the water show either way, and fade within a few seconds.",
                     &mut s.animate_water,
                 );
