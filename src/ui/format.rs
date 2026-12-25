@@ -18,13 +18,13 @@ One thing of several parts: a \"union\" with \"children\" in its own coordinates
 A wheel is a cylinder (or torus) with rotation [90,0,0]: its axle then lies along z; [0,0,90]: along x.
 
 PLACING (add_object, add_objects, update_object work the heights out)
-A top-level node may have \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below it), {\"under\": \"ceiling\"}, {\"against\": \"back wall\"}, {\"against\": \"table\", \"side\": \"left\", \"gap\": 0.1}, {\"on\": \"floor\", \"against\": \"back wall\"}. Its position then says where along the others (left out: the middle); a node may be placed on one before it in the same call. Answers say what an object touches, and what floats or has sunk in.
+A top-level node may have \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below it), {\"under\": \"ceiling\"}, {\"against\": \"back wall\"}, {\"against\": \"table\", \"side\": \"left\", \"gap\": 0.1}, {\"on\": \"floor\", \"against\": \"back wall\"}. Its position then says where along the others (left out: the middle); a node may be placed on one before it in the same call. The gap is to the wall where there is one. \"on\" a thing comes down onto its top; for a shelf name the board ({\"on\": \"bookcase/middle board\"}) or give a height just above it (position y). Answers say what an object touches, and what floats or has sunk in; of several with the same name \"apple #15\" (its index) is one.
+A new scene has a flat ground called \"floor\" at y 0, 2 km wide: build on it, or delete it first.
 ";
 
 /// (one call's nodes; `the_pages_example_is_sound` in check.rs builds them)
 pub const EXAMPLE: &str = r#"[
-{"type":"box","name":"floor","size":[4,0.1,3],"position":[0,-0.05,0],"material":"oak"},
-{"type":"union","name":"table","position":[0,0,-0.5],"material":"walnut","children":[
+{"type":"union","name":"table","place":{"on":true},"position":[0,0,-0.5],"material":"walnut","children":[
  {"type":"box","name":"top","size":[1.2,0.04,0.7],"position":[0,0.73,0],"rounding":0.005},
  {"type":"mirror","axes":"xz","child":{"type":"box","size":[0.05,0.71,0.05],"position":[0.55,0.355,0.3]}}]},
 {"type":"union","name":"lamp","place":{"on":"table"},"position":[0.4,0,-0.6],"children":[

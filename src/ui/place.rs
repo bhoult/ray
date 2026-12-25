@@ -2,7 +2,8 @@
 //! "against the back wall", "under the ceiling", in place of heights and
 //! half sizes it would have to work out (and gets wrong by the thickness of
 //! a board). An object goes as far as it can until its surface meets the
-//! other's (solid.rs): nothing falls, nothing else moves.
+//! other's (solid.rs): nothing falls, nothing else moves. "On" what is below
+//! means what Edit > Arrange > Set down means by it (`Solids::rest`).
 
 use super::doc;
 use super::solid::{DOWN, Other, Solids, UP, Way};
@@ -32,13 +33,13 @@ const SIDES: [(&str, usize, f32); 8] = [("left", 0, -1.0), ("-x", 0, -1.0), ("ri
 const KEYS: [&str; 5] = ["on", "under", "against", "side", "gap"];
 
 /// Reads a `place`; `find` knows the objects by name or index.
-pub fn read(v: &Value, find: &dyn Fn(&Value) -> Result<usize, String>) -> Result<Place, String> {
+pub fn read(v: &Value, find: &mut dyn FnMut(&Value) -> Result<usize, String>) -> Result<Place, String> {
     let how = "place is {\"on\": object or true (what is below)} or {\"under\": ...}, and/or {\"against\": object, \"side\": \"left\" / \"right\" / \"front\" / \"back\" of it}, with \"gap\" in metres";
     let Some(o) = v.as_object() else { return Err(how.into()) };
     if let Some(k) = o.keys().find(|k| !KEYS.contains(&k.as_str())) {
         return Err(format!("place has no '{k}': {how}"));
     }
-    let to = |k: &str| -> Result<Option<To>, String> {
+    let mut to = |k: &str| -> Result<Option<To>, String> {
         match o.get(k) {
             None | Some(Value::Null | Value::Bool(false)) => Ok(None),
             Some(Value::Bool(true)) => Ok(Some(To::Any)),
@@ -58,7 +59,11 @@ pub fn read(v: &Value, find: &dyn Fn(&Value) -> Result<usize, String>) -> Result
             Some(Way { axis: s.1, sign: s.2 })
         }
     };
-    let p = Place { on: to("on")?, under: to("under")?, against, side, gap: o.get("gap").and_then(Value::as_f64).unwrap_or(0.0) as f32 };
+    let gap = match o.get("gap") {
+        None | Some(Value::Null) => 0.0,
+        Some(g) => g.as_f64().ok_or_else(|| format!("place gap {g}: a number of metres"))? as f32,
+    };
+    let p = Place { on: to("on")?, under: to("under")?, against, side, gap };
     if p.on.is_some() && p.under.is_some() {
         return Err("place: on or under, not both".into());
     }
@@ -73,11 +78,13 @@ pub fn read(v: &Value, find: &dyn Fn(&Value) -> Result<usize, String>) -> Result
 
 /// Puts object `a` where `p` says, in `s` (its `moved` tells how far it
 /// went). `stood`: the object was given a position; else it is centred on
-/// what it is put to.
-pub fn put(s: &mut Solids, a: usize, p: &Place, stood: bool, name: &dyn Fn(usize) -> String) -> Result<(), String> {
+/// what it is put to, and comes from outside. Whether it was measured whole:
+/// false where the time was up first (`Solids::until`).
+pub fn put(s: &mut Solids, a: usize, p: &Place, stood: bool, name: &dyn Fn(usize) -> String) -> Result<bool, String> {
     let of = |s: &Solids, i: usize| s.bounds(i).filter(|b| b.is_finite());
     let Some(own) = of(s, a) else { return Err(format!("{}: it has no end, or nothing solid: it cannot be placed", name(a))) };
-    if [p.on, p.under].contains(&Some(To::One(a))) || p.against == Some(a) {
+    let itself = |t: Option<To>| matches!(t, Some(To::One(b)) if s.owner(b) == a);
+    if itself(p.on) || itself(p.under) || p.against.is_some_and(|b| s.owner(b) == a) {
         return Err(format!("{}: placed by itself", name(a)));
     }
     if !stood {
@@ -93,18 +100,21 @@ pub fn put(s: &mut Solids, a: usize, p: &Place, stood: bool, name: &dyn Fn(usize
             (_, Some(t)) => (t, UP),
             _ => return Ok(()),
         };
-        let but = [a];
-        let other = match to {
-            To::Any => Other::AllBut(&but),
-            To::One(b) => Other::One(b),
+        let w = match to {
+            To::Any => s.sweep(a, Other::AllBut(&[a]), way),
+            // (onto the top of it; one that is given a height in the midst of
+            // it, a shelf's say, comes down from there)
+            To::One(b) => s.sweep_from(a, Other::One(b), way, !stood || s.past(a, b, way)),
         };
-        let Some(w) = s.sweep(a, other, way) else {
+        let Some(w) = w else {
             return Err(match to {
                 To::Any => format!("{}: nothing {} it from where it stands", name(a), if way == DOWN { "below" } else { "above" }),
                 To::One(b) => format!("{}: not {} {} there{}", name(a), if way == DOWN { "above" } else { "below" }, name(b), beside(s, a, b, [0, 2])),
             });
         };
-        s.shift(a, way.dir() * (w.travel - p.gap));
+        // (beside a wall on the floor the gap is the wall's)
+        let gap = if p.against.is_some() { 0.0 } else { p.gap };
+        s.shift(a, way.dir() * (w.travel - gap));
         Ok(())
     };
     upright(s)?;
@@ -132,7 +142,7 @@ pub fn put(s: &mut Solids, a: usize, p: &Place, stood: bool, name: &dyn Fn(usize
         // (what it stands on there may be another height)
         upright(s)?;
     }
-    Ok(())
+    Ok(!s.late())
 }
 
 /// Why two objects do not meet: where each is along these axes.
@@ -162,12 +172,17 @@ mod tests {
 
     /// Places the last of `objects` and gives its position then.
     fn put_last(objects: Value, place: Value) -> Result<[f64; 3], String> {
+        let last = objects.as_array().unwrap().len() - 1;
+        put_nth(objects, last, place)
+    }
+
+    fn put_nth(objects: Value, a: usize, place: Value) -> Result<[f64; 3], String> {
         let list = objects.as_array().unwrap().clone();
-        let (n, a) = (list.len(), list.len() - 1);
+        let n = list.len();
         let s = Scene::from_value(&json!({ "objects": objects }), &mut TerrainCache::default()).unwrap();
         assert!(s.problems.is_empty(), "{:?}", s.problems);
-        let find = |v: &Value| list.iter().position(|o| o.get("name") == Some(v)).ok_or("no such object".to_string());
-        let p = read(&place, &find)?;
+        let mut find = |v: &Value| list.iter().position(|o| o.get("name") == Some(v)).ok_or("no such object".to_string());
+        let p = read(&place, &mut find)?;
         let mut solids = Solids::new(&s, n);
         put(&mut solids, a, &p, list[a].get("position").is_some(), &|i| list[i]["name"].as_str().unwrap_or("it").to_string())?;
         Ok(doc::as_vec3(&moved(&list[a], solids.moved(a))).unwrap())
@@ -176,6 +191,133 @@ mod tests {
     fn is(p: Result<[f64; 3], String>, q: [f64; 3]) {
         let p = p.unwrap();
         assert!((0..3).all(|k| (p[k] - q[k]).abs() < 1.5e-3), "{p:?}, not {q:?}");
+    }
+
+    /// A thing stands on what is below it: not on what stands on it or in it,
+    /// whatever the heights and however roomy its box.
+    #[test]
+    fn what_is_on_it_or_in_it_is_no_floor() {
+        let floor = json!({ "type": "box", "name": "floor", "size": [5, 0.1, 4], "position": [0, -0.05, 0] });
+        let first = |things: Value, at: [f64; 3]| {
+            let mut l = vec![floor.clone()];
+            l.extend(things.as_array().unwrap().clone());
+            for on in [json!({ "on": true }), json!({ "on": "floor" })] {
+                is(put_nth(json!(l), 1, on), at);
+            }
+        };
+        for k in 0..30 {
+            let d = k as f64 * 0.0007 - 0.001;
+            first(
+                json!([
+                    { "type": "union", "name": "table", "position": [0, 0.02, 0], "children": [{ "type": "box", "size": [1.2, 0.04, 0.7], "position": [0, 0.73, 0] }, { "type": "mirror", "axes": "xz", "child": { "type": "box", "size": [0.05, 0.71, 0.05], "position": [0.55, 0.355, 0.3] } }] },
+                    { "type": "cylinder", "name": "cup", "radius": 0.04, "height": 0.1, "position": [0.2, 0.82 + d, 0.1] }
+                ]),
+                [0.0, 0.0, 0.0],
+            );
+        }
+        first(
+            json!([
+                { "type": "difference", "name": "bowl", "position": [0, 0.32, 0], "children": [{ "type": "sphere", "radius": 0.3 }, { "type": "sphere", "radius": 0.27 }, { "type": "box", "size": [1, 0.6, 1], "position": [0, 0.35, 0] }] },
+                { "type": "sphere", "name": "apple", "radius": 0.04, "position": [0, 0.095, 0] }
+            ]),
+            [0.0, 0.3, 0.0],
+        );
+        first(
+            json!([
+                { "type": "union", "smooth": 0.05, "name": "stool", "position": [0, 0.02, 0], "children": [{ "type": "box", "size": [0.4, 0.04, 0.4], "position": [0, 0.43, 0] }, { "type": "cylinder", "radius": 0.1, "height": 0.42, "position": [0, 0.21, 0] }] },
+                { "type": "cylinder", "name": "cup", "radius": 0.04, "height": 0.1, "position": [0.1, 0.52, 0.1] }
+            ]),
+            [0.0, 0.0, 0.0],
+        );
+        first(
+            json!([
+                { "type": "difference", "name": "room", "position": [0, 1.55, 0], "children": [{ "type": "box", "size": [5, 3, 4] }, { "type": "box", "size": [4.8, 2.8, 3.8] }] },
+                { "type": "box", "name": "chest", "size": [0.6, 0.5, 0.4], "position": [0.3, 0.4, 0.2] }
+            ]),
+            [0.0, 1.5, 0.0],
+        );
+        // sunk into the floor it comes up; books side by side, a hair in one
+        // another, stay where they are; a chest in a carpet, or out of the
+        // floor into one let into that, comes up onto it
+        first(json!([{ "type": "box", "name": "chest", "size": [0.6, 0.5, 0.4], "position": [0, 0.21, 0] }]), [0.0, 0.25, 0.0]);
+        for i in 1..12 {
+            let row: Vec<Value> = (0..12).map(|i| json!({ "type": "box", "name": format!("book {i}"), "size": [0.0301, 0.2, 0.15], "position": [0.03 * i as f64, 0.1, 0] })).collect();
+            let all: Vec<Value> = [floor.clone()].into_iter().chain(row).collect();
+            is(put_nth(json!(all), i, json!({ "on": true })), [0.03 * (i - 1) as f64, 0.1, 0.0]);
+        }
+        for (y, thick) in [(0.26, 0.02), (0.21, 0.03)] {
+            let carpet = json!([floor, { "type": "box", "name": "chest", "size": [0.6, 0.5, 0.4], "position": [0, y, 0] }, { "type": "box", "name": "carpet", "size": [2, thick, 2], "position": [0, 0.02 - thick * 0.5, 0] }]);
+            is(put_nth(carpet, 1, json!({ "on": true })), [0.0, 0.27, 0.0]);
+        }
+    }
+
+    /// Onto the top of a thing with shelves, unless a height within it or the
+    /// board itself is named.
+    #[test]
+    fn on_a_bookcase_or_on_a_shelf_of_it() {
+        let case = |low: f64| json!({ "type": "union", "name": "bookcase", "children": [
+            { "type": "box", "name": "low", "size": [0.8, 0.02, 0.3], "position": [0, low, 0] }, { "type": "box", "name": "middle", "size": [0.8, 0.02, 0.3], "position": [0, 0.6, 0] }, { "type": "box", "name": "top", "size": [0.8, 0.02, 0.3], "position": [0, 1.19, 0] },
+            { "type": "box", "size": [0.02, 1.2, 0.3], "position": [0.39, 0.6, 0] }, { "type": "box", "size": [0.02, 1.2, 0.3], "position": [-0.39, 0.6, 0] } ] });
+        let vase = |p: Value| {
+            let mut v = json!({ "type": "cylinder", "name": "vase", "radius": 0.05, "height": 0.25 });
+            if !p.is_null() {
+                v["position"] = p;
+            }
+            v
+        };
+        for low in [0.01, 0.05, 0.1] {
+            is(put_last(json!([case(low), vase(Value::Null)]), json!({ "on": "bookcase" })), [0.0, 1.325, 0.0]);
+            is(put_last(json!([case(low), vase(json!([0.1, 0, 0]))]), json!({ "on": "bookcase" })), [0.1, 1.325, 0.0]);
+            is(put_last(json!([case(low), vase(json!([0.1, 0.8, 0]))]), json!({ "on": "bookcase" })), [0.1, 0.735, 0.0]);
+        }
+        // (by the board: it alone is compiled after the scene's objects)
+        let board = crate::ui::solid::parts_alone(&case(0.01), &[&[1]]);
+        let l = json!([case(0.01), vase(Value::Null), board]);
+        let s = Scene::from_value(&json!({ "objects": l }), &mut TerrainCache::default()).unwrap();
+        let mut solids = Solids::with_parts(&s, 2, vec![0]);
+        let p = read(&json!({ "on": "x" }), &mut |_| Ok(2)).unwrap();
+        assert!(put(&mut solids, 1, &p, false, &|i| i.to_string()).unwrap());
+        assert!((solids.moved(1).y - 0.735).abs() < 1e-3, "{:?}", solids.moved(1));
+        // and the board is in nobody's way
+        solids.shift(1, Vec3::new(0.0, 1.0, 0.0));
+        put(&mut solids, 1, &read(&json!({ "on": true }), &mut |_| Err("".into())).unwrap(), true, &|i| i.to_string()).unwrap();
+        assert!((solids.moved(1).y - 1.325).abs() < 1e-3, "{:?}", solids.moved(1));
+    }
+
+    /// The gap beside a wall is the wall's, not the floor's; and one that is
+    /// no number is refused.
+    #[test]
+    fn the_gap_is_to_the_wall() {
+        let chest = |p: Value| put_last(room(json!({ "type": "box", "name": "chest", "size": [0.9, 0.8, 0.4], "position": [0, 1, -1] })), p);
+        is(chest(json!({ "on": "floor", "against": "right wall", "gap": 0.05 })), [2.0, 0.4, -1.0]);
+        is(chest(json!({ "on": "floor", "gap": 0.05 })), [0.0, 0.45, -1.0]);
+        assert!(chest(json!({ "on": "floor", "gap": "0.05" })).unwrap_err().contains("a number of metres"));
+    }
+
+    /// The foot of a thin slanted leg, which rays a hand apart pass by.
+    #[test]
+    fn on_thin_slanted_legs() {
+        for (r, tilt) in [(0.01, 12.0f64), (0.005, 12.0), (0.015, 25.0), (0.01, 3.0)] {
+            let easel = json!({ "type": "union", "name": "easel", "position": [0, 2, 0], "children": [{ "type": "box", "size": [0.8, 0.03, 0.8], "position": [0, 1.2, 0] }, { "type": "union", "rotation": [0, 0, tilt], "children": [{ "type": "cylinder", "radius": r, "height": 1, "position": [0.2, 0.5, 0.0] }] }] });
+            is(put_last(json!([{ "type": "plane", "name": "ground" }, easel]), json!({ "on": true })), [0.0, -(0.2 - r) * tilt.to_radians().sin(), 0.0]);
+        }
+    }
+
+    /// Over many things it comes down on the highest, a thin one, whichever
+    /// of them that is; and when the time is up first, that is said.
+    #[test]
+    fn a_roof_over_many() {
+        let mut l: Vec<Value> = (0..400).map(|i| json!({ "type": "union", "position": [(i % 20) as f64 - 9.5, 0, (i / 20) as f64 - 9.5], "children": [{ "type": "box", "size": [0.3, 2, 0.3] }, { "type": "cylinder", "radius": 0.01, "height": 2, "position": [0.07, if i == 233 { 1.5 } else { 1.0 + (i % 7) as f64 * 0.05 }, 0.03] }] })).collect();
+        l.push(json!({ "type": "box", "name": "roof", "size": [22, 0.2, 22], "position": [0, 30, 0] }));
+        is(put_last(json!(l), json!({ "on": true })), [0.0, 2.6, 0.0]);
+        let s = Scene::from_value(&json!({ "objects": l }), &mut TerrainCache::default()).unwrap();
+        let mut solids = Solids::new(&s, l.len());
+        solids.until = Some(std::time::Instant::now());
+        let p = read(&json!({ "on": true }), &mut |_| Err("".into())).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!put(&mut solids, 400, &p, true, &|i| i.to_string()).unwrap(), "it was measured in no time");
+        assert!(t.elapsed().as_millis() < 200, "{:?}", t.elapsed());
+        assert!((20.0..=30.0).contains(&(30.0 + solids.moved(400).y)) || solids.moved(400).y < 0.0);
     }
 
     fn room(last: Value) -> Value {

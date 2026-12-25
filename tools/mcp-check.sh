@@ -302,6 +302,26 @@ reqs = [
     ("run_command", {"name": "new_scene"}),
     ("save_scene", {"path": f"{t}/build.json"}),
     ("save_scene", {"path": f"{t}/build.json", "replace": True}),
+    # the page's example as it is written, in a new scene as it is made; then
+    # a shelf by its name, a table under what stands on it, a part looked at,
+    # and a place that is none
+    ("add_objects", {"nodes": json.loads(open("src/ui/format.rs").read().split('EXAMPLE: &str = r#"')[1].split('"#')[0])}),
+    ("check_scene", {}),
+    ("add_objects", {"nodes": [
+        {"type": "union", "name": "bookcase", "position": [1.5, 0, -0.5], "children": [
+            {"type": "box", "name": "middle", "size": [0.8, 0.02, 0.3], "position": [0, 0.6, 0]}, {"type": "box", "name": "top", "size": [0.8, 0.02, 0.3], "position": [0, 1.19, 0]},
+            {"type": "box", "size": [0.02, 1.2, 0.3], "position": [0.39, 0.6, 0]}, {"type": "box", "size": [0.02, 1.2, 0.3], "position": [-0.39, 0.6, 0]}]},
+        {"type": "cylinder", "name": "vase", "radius": 0.05, "height": 0.25, "place": {"on": "bookcase"}},
+        {"type": "box", "name": "book", "size": [0.03, 0.2, 0.15], "place": {"on": "bookcase/middle"}},
+        {"type": "sphere", "name": "apple", "radius": 0.04, "position": [0.1, 0, -0.4], "place": {"on": "table"}}]}),
+    ("list_objects", {}),
+    ("update_object", {"object": "table", "place": {"on": True}}),
+    ("update_object", {"object": "table", "move": [0, 0.03, 0]}),
+    ("undo", {}),
+    ("update_object", {"object": "apple #7", "move": [0.05, 0, 0]}),
+    ("list_objects", {}),
+    ("update_object", {"object": "lamp", "move": [1e300, 0, 0]}),
+    ("screenshot", {"object": "lamp/foot", "views": ["front"], "width": 200, "samples": 1}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -740,6 +760,15 @@ check(187, "a field nothing reads is said to be passed over", not err(187) and "
 check(188, "what was refused changed nothing", not err(188) and len(at(188)) == 9 and "lamp" not in at(188), f"{len(at(188))} objects")
 check(189, "the scene format is a page, short enough to be shown whole", not err(189) and 3000 < len(text(189)) < 10000 and "EXAMPLE" in text(189), f"{len(text(189))} characters")
 check(190, "and more by name", not err(190) and "thickness" in ((data(190) or {}).get("torus") or {}).get("fields", {}) and "roughness" in ((data(190) or {}).get("materials") or {}), text(190)[:120])
+p198, p203 = at(198), at(203)
+check(195, "the page's example in a new scene: placed, and nothing wrong with it", not err(195) and (data(195) or {}).get("placed", {}).get("table") == [0, 0, -0.5] and "problems" not in (data(195) or {}) and "placed_about" not in (data(195) or {}), text(195)[:300])
+check(196, "nor does the check find a fault in it", not err(196) and not any(w in l for l in (data(196) or {}).get("problems", ["?"]) for w in (" floats ", " deep in ", " hidden ", "?")), text(196)[:300])
+check(197, "with no position on top of a bookcase, by the shelf's name on that", not err(197) and near(p198.get("vase"), [1.5, 1.325, -0.5], 2e-3) and near(p198.get("book"), [1.5, 0.71, -0.5], 2e-3), f"vase {p198.get('vase')}, book {p198.get('book')}")
+check(199, "a table is not lifted onto what stands on it", not err(199) and (data(199) or {}).get("position") == [0, 0, -0.5], text(199)[:300])
+check(200, "moved up with things on it, the answer says that all of it floats", "table (with " in text(200) and "floats 3.0 cm above floor: move [0, -0.03, 0]" in text(200), text(200)[:300])
+check(202, "one of two with the same name, by its index", not err(202) and (data(202) or {}).get("name") == "apple #7" and [o.get("position")[0] for o in (data(203) or []) if o["name"].startswith("apple")] == [-0.2, 0.15], text(202)[:300])
+check(204, "a move out of the world is refused", err(204) and "km away" in text(204), text(204)[:200])
+check(205, "a screenshot of a part frames the part, and says so", not err(205) and "Framed: lamp/foot" in text(205) and size(205) == (200, 125), text(205)[:300])
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if slows:

@@ -3,7 +3,7 @@
 //! changed scene first; one that does not compile is refused with the error,
 //! and the scene stays as it was. Edits are undoable like any other.
 
-use super::{App, Selection, Tool, actions, check, doc, format, look, physics, place, remote::Request, solid::Solids, why_not, words};
+use super::{App, Selection, Tool, actions, check, doc, format, look, physics, place, remote::Request, solid::{Solids, parts_alone}, why_not, words};
 use crate::math::{Mat3, Vec3};
 use crate::render::{Pick, pick_ray};
 use crate::settings::Settings;
@@ -691,19 +691,49 @@ impl App {
             }
         }
         if !places.is_empty() {
-            let s = self.compiler()(&v, &mut self.cache)?;
-            let objects = v.get_mut("objects").and_then(Value::as_array_mut).ok_or("objects is not a list")?;
-            let mut solids = Solids::new(&s, objects.len());
+            let objects = v.get("objects").and_then(Value::as_array).ok_or("objects is not a list")?;
+            let count = objects.len();
+            // what is placed on a part ("bookcase/middle shelf") is measured
+            // by the part alone, compiled after the scene's own objects
+            let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut orders = Vec::new();
             for (top, p) in places {
-                let list: &[Value] = objects;
-                let name = |i: usize| list[i].get("name").and_then(Value::as_str).map_or_else(|| format!("object {i}"), str::to_string);
-                let p = place::read(&p, &|r| find_part(list, Some(r)).map(|x| x.0)).map_err(|e| format!("{}: {e}", name(top)))?;
-                let stood = list[top].get("position").is_some();
-                place::put(&mut solids, top, &p, stood, &name).map_err(|e| format!("{e}\n(nothing was changed)"))?;
-                let to = place::moved(&objects[top], solids.moved(top));
-                if let Some(o) = objects[top].as_object_mut() {
-                    o.insert("position".into(), to);
+                let mut find = |r: &Value| {
+                    let (t, sub) = find_part(objects, Some(r))?;
+                    if sub.is_empty() {
+                        return Ok(t);
+                    }
+                    let k = parts.iter().position(|p| *p == (t, sub.clone()));
+                    Ok(count + k.unwrap_or_else(|| {
+                        parts.push((t, sub));
+                        parts.len() - 1
+                    }))
+                };
+                orders.push((top, place::read(&p, &mut find).map_err(|e| format!("{}: {e}", look::name_of(objects, top)))?));
+            }
+            let mut with = v.clone();
+            if let Some(o) = with.get_mut("objects").and_then(Value::as_array_mut) {
+                o.extend(parts.iter().map(|(t, sub)| parts_alone(&objects[*t], &[sub])));
+            }
+            let s = self.compiler()(&with, &mut self.cache)?;
+            let mut solids = Solids::with_parts(&s, count, parts.iter().map(|p| p.0).collect());
+            let name = |i: usize| i.checked_sub(count).map_or_else(|| look::name_of(objects, i), |k| look::part_name(&v, &parts[k]));
+            // (the window stands still for it: what a tree of a thousand
+            // surfaces stands on is found about, and that is said)
+            let end = Instant::now() + PLACE_ALL;
+            let mut about = Vec::new();
+            for (top, p) in &orders {
+                solids.until = Some(end.min(Instant::now() + PLACE_ONE));
+                if !place::put(&mut solids, *top, p, objects[*top].get("position").is_some(), &name).map_err(|e| format!("{e}\n(nothing was changed)"))? {
+                    about.push(name(*top));
                 }
+            }
+            if !about.is_empty() {
+                said.insert("placed_about".into(), json!(format!("{}: no time to measure it whole here, so it may float or have sunk in (check_scene says)", about.join(", "))));
+            }
+            let to: Vec<(usize, Value)> = orders.iter().map(|&(top, _)| (top, place::moved(&objects[top], solids.moved(top)))).collect();
+            for (top, to) in to {
+                v["objects"][top]["position"] = to;
             }
         }
         self.edit(|d| {
@@ -727,7 +757,7 @@ impl App {
         if drop && let Some(b) = physics::body_of(&self.doc.v, top) {
             self.world.bodies.push(b);
         }
-        let mut out = json!({"index": top, "name": doc::label(&self.doc.objects()[top])});
+        let mut out = json!({"index": top, "name": if told(a) { look::name_in(&self.doc.v, top) } else { doc::label(&self.doc.objects()[top]) }});
         if placed {
             out["position"] = self.doc.objects()[top]["position"].clone();
         }
@@ -817,22 +847,28 @@ impl App {
     /// The scene as it is, to be looked at aside: whole, whatever the view
     /// shows of it.
     fn now_whole(&self) -> look::Now {
-        look::Now { scene: self.scene.clone(), doc: self.doc.v.clone(), flames: self.cache.full_flames(), settings: self.settings }
+        let copies = self.emitters.particles.iter().map(|p| p.id).zip(self.emitters.nodes()).collect();
+        look::Now { scene: self.scene.clone(), doc: self.doc.v.clone(), flames: self.cache.full_flames(), copies, settings: self.settings }
     }
 
     /// A screenshot from elsewhere, or the check: asked of the thread that
     /// answers them (look.rs).
     fn answer_aside(&mut self, q: Request) {
         let a = &q.args;
-        let of = |k: &str| -> Result<Vec<usize>, String> {
+        let of = |k: &str| -> Result<Vec<look::Part>, String> {
             match a.get(k) {
                 None | Some(Value::Null) => Ok(Vec::new()),
-                Some(Value::Array(l)) => l.iter().map(|r| self.find_part(Some(r)).map(|x| x.0)).collect(),
-                r => Ok(vec![self.find_part(r)?.0]),
+                Some(Value::Array(l)) => l.iter().map(|r| self.find_part(Some(r))).collect(),
+                r => Ok(vec![self.find_part(r)?]),
             }
         };
+        // whole objects, and parts of some
+        let sort = |l: Vec<look::Part>| -> (Vec<usize>, Vec<look::Part>) {
+            let (whole, parts): (Vec<_>, Vec<_>) = l.into_iter().partition(|p| p.1.is_empty());
+            (whole.into_iter().map(|p| p.0).collect(), parts)
+        };
         let secs = |d: f64| Duration::from_secs_f64(a.get("timeout").and_then(Value::as_f64).unwrap_or(d).clamp(0.5, 110.0));
-        let of_all = || -> Result<Vec<usize>, String> {
+        let of_all = || -> Result<Vec<look::Part>, String> {
             let mut l = of("object")?;
             l.extend(of("objects")?);
             Ok(l)
@@ -840,6 +876,10 @@ impl App {
         if q.cmd == "check" {
             match of_all() {
                 Ok(of) => {
+                    // (a part stands as its object does)
+                    let mut of: Vec<usize> = of.into_iter().map(|p| p.0).collect();
+                    of.sort_unstable();
+                    of.dedup();
                     let ask = check::Ask { of, within: secs(8.0), cam: self.cam };
                     let now = self.now_whole();
                     self.look_aside.get_or_insert_with(look::Aside::new).check(now, ask, q.reply);
@@ -851,11 +891,11 @@ impl App {
             return;
         }
         let ask = (|| -> Result<look::Look, String> {
-            let (of, hide) = (of_all()?, of("hide")?);
+            let ((of, parts), (hide, hide_parts)) = (sort(of_all()?), sort(of("hide")?));
             let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
             let v3 = |k: &str| a.get(k).and_then(doc::as_vec3).map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
             let alone = flag("alone");
-            if alone && of.is_empty() {
+            if alone && of.is_empty() && parts.is_empty() {
                 return Err("alone: which object?".into());
             }
             let mut eyes = Vec::new();
@@ -886,6 +926,7 @@ impl App {
                 let at = v3("look_at").or_else(|| {
                     a.get("position")?;
                     let s = Solids::new(&self.scene, self.doc.objects().len());
+                    let of: Vec<usize> = of.iter().copied().chain(parts.iter().map(|p| p.0)).collect();
                     if of.is_empty() { look::everything(&s, self.doc.objects().len()).1.map(|b| b.center()) } else { of.iter().filter_map(|&i| s.bounds(i)).reduce(|a, b| a.union(b)).map(|b| b.center()) }
                 });
                 if let Some(at) = at {
@@ -898,7 +939,7 @@ impl App {
                 eyes.insert(0, look::Eye::From(c, "from there".into()));
             }
             if eyes.is_empty() {
-                let of = if of.is_empty() && !hide.is_empty() { vec!["camera"] } else { look::SHEET.to_vec() };
+                let of = if of.is_empty() && parts.is_empty() && !(hide.is_empty() && hide_parts.is_empty()) { vec!["camera"] } else { look::SHEET.to_vec() };
                 eyes = of.into_iter().map(|n| look::SIDES.iter().find(|s| s.name == n).map_or_else(|| look::Eye::From(self.cam, "the user's camera".into()), look::Eye::Side)).collect();
             }
             if eyes.len() > look::MOST_VIEWS {
@@ -906,7 +947,7 @@ impl App {
             }
             let width = a.get("width").and_then(Value::as_u64).unwrap_or(if eyes.len() > 1 { 960 } else { 640 }).clamp(64, 1920) as usize;
             let samples = a.get("samples").and_then(Value::as_u64).unwrap_or(4).clamp(1, 256) as u32;
-            Ok(look::Look { eyes, of, alone, hide, light: flag("light"), width, samples, within: secs(20.0) })
+            Ok(look::Look { eyes, of, parts, alone, hide, hide_parts, light: flag("light"), width, samples, within: secs(20.0) })
         })();
         match ask {
             Ok(l) => {
@@ -1165,6 +1206,11 @@ fn merge(v: &mut Value, set: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// How long the window may stand still to find where an object is to be
+/// put, and all those of one call.
+const PLACE_ONE: Duration = Duration::from_millis(500);
+const PLACE_ALL: Duration = Duration::from_millis(1500);
+
 /// What a screenshot is asked with when it is to be from elsewhere.
 const ASIDE: [&str; 9] = ["views", "object", "objects", "position", "look_at", "fov_degrees", "alone", "hide", "light"];
 
@@ -1228,13 +1274,22 @@ fn change_node(n: &mut Value, u: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// An object of a list by index, or by name (exact, then ignoring case).
+/// An object of a list by index, or by name (exact, then ignoring case);
+/// "apple #15", as answers call one of several with that name (`name_of`), or
+/// "box #3", one without; or its index as text.
 fn find(objs: &[Value], r: Option<&Value>) -> Result<usize, String> {
     match r {
         Some(Value::Number(n)) => n.as_u64().map(|i| i as usize).filter(|&i| i < objs.len()).ok_or(format!("no object {n} (there are {})", objs.len())),
         Some(Value::String(s)) => {
             let by = |f: &dyn Fn(&str) -> bool| objs.iter().position(|n| f(&doc::label(n)) || n.get("name").and_then(Value::as_str).is_some_and(f));
-            by(&|l: &str| l == s).or_else(|| by(&|l: &str| l.eq_ignore_ascii_case(s))).ok_or_else(|| {
+            let numbered = || {
+                let (name, i) = s.rsplit_once('#')?;
+                let (name, i) = (name.trim(), i.trim().parse::<usize>().ok()?);
+                let n = objs.get(i)?;
+                ["name", "type"].iter().any(|k| n.get(*k).and_then(Value::as_str).is_some_and(|t| t.trim().eq_ignore_ascii_case(name))).then_some(i)
+            };
+            let index = || s.trim().parse::<usize>().ok().filter(|&i| i < objs.len());
+            by(&|l: &str| l == s).or_else(|| by(&|l: &str| l.eq_ignore_ascii_case(s))).or_else(numbered).or_else(index).ok_or_else(|| {
                 let names = objs.iter().filter_map(|n| n.get("name").and_then(Value::as_str));
                 format!("no object named '{s}'{}", words::nearest(s, names).map_or(String::new(), |n| format!(" (did you mean '{n}'?)")))
             })
@@ -1248,7 +1303,7 @@ fn find(objs: &[Value], r: Option<&Value>) -> Result<usize, String> {
 fn find_part(objs: &[Value], r: Option<&Value>) -> Result<(usize, Vec<usize>), String> {
     let whole = find(objs, r);
     let Some((first, rest)) = r.and_then(Value::as_str).filter(|_| whole.is_err()).and_then(|s| s.split_once('/')) else { return whole.map(|t| (t, vec![])) };
-    let top = find(objs, Some(&first.trim().parse::<u64>().map_or_else(|_| first.into(), Value::from)))?;
+    let top = find(objs, Some(&first.into()))?;
     let mut n = &objs[top];
     let mut sub = Vec::new();
     let mut path = first.to_string();
@@ -1370,5 +1425,33 @@ mod tests {
         }
         assert!(change_node(&mut n, &json!({ "move": 3 })).is_err());
         assert!(change_node(&mut n, &json!({ "turn": "left" })).is_err());
+    }
+
+    /// Several of one name are told apart by their index, in the words the
+    /// answers use; a number is a name first, then an index, alone and before
+    /// a part.
+    #[test]
+    fn one_of_several_by_name_and_index() {
+        let v = json!([
+            { "type": "box", "name": "floor" },
+            { "type": "sphere", "name": "apple" },
+            { "type": "sphere", "name": "Apple" },
+            { "type": "box" },
+            { "type": "union", "name": "1", "children": [{ "type": "box", "name": "top" }] }
+        ]);
+        let o = v.as_array().unwrap();
+        let f = |r: &str| find_part(o, Some(&json!(r)));
+        assert_eq!((0..5).map(|i| look::name_of(o, i)).collect::<Vec<_>>(), ["floor", "apple #1", "Apple #2", "box #3", "1"]);
+        for i in 0..5 {
+            assert_eq!(f(&look::name_of(o, i)).unwrap(), (i, vec![]), "{}", look::name_of(o, i));
+        }
+        assert_eq!(f("apple").unwrap().0, 1);
+        assert_eq!(f("Apple").unwrap().0, 2);
+        assert_eq!(f("sphere #2").unwrap().0, 2);
+        assert_eq!(f("1/top").unwrap(), (4, vec![0]));
+        assert_eq!(f("4/top").unwrap(), (4, vec![0]));
+        assert_eq!(f("2").unwrap().0, 2);
+        // (the list has changed since: it is another object now)
+        assert!(f("apple #3").is_err() && f("apple #9").is_err() && f("9").is_err());
     }
 }

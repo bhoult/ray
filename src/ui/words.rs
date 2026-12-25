@@ -63,6 +63,9 @@ const MEANT: &[(&str, &str)] = &[
     ("cloth", "weave"),
 ];
 
+/// The furthest from the middle of the world a thing may be put, metres.
+const FURTHEST: f64 = 1e7;
+
 /// How many letters are to be changed, added or left out to make one word
 /// of the other.
 fn letters(a: &str, b: &str) -> usize {
@@ -155,6 +158,10 @@ impl<'a> Words<'a> {
         };
         if let Some(m) = o.get("material") {
             self.material(m, path);
+        }
+        // (it would be gone without a word: 1e300 is no place at all)
+        if o.get("position").and_then(super::doc::as_vec3).is_some_and(|p| p.iter().any(|x| x.abs() > FURTHEST)) {
+            self.errors.push(format!("{path}: position {}: more than {:.0} km away", brief(&o["position"]), FURTHEST / 1e3));
         }
         let head = head_of(o);
         match NodeDef::deserialize(&head) {
@@ -333,6 +340,14 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].contains("cart/3: cylinder has no field 'lenght'"), "{}", w[0]);
         assert_eq!(wanted, ["glass"]);
+    }
+
+    /// A place out of the world is refused: the object was gone without a word.
+    #[test]
+    fn too_far_away_to_be_meant() {
+        let (e, ..) = read(json!({ "type": "union", "children": [{ "type": "box", "name": "bed", "position": [1e300, 0, 0] }, { "type": "box", "position": [0, -9e6, 0] }] }));
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].starts_with("cart/bed: position [1e+300,0,0]: more than 10000 km away") || e[0].starts_with("cart/bed: position [1e300,0,0]"), "{}", e[0]);
     }
 
     #[test]

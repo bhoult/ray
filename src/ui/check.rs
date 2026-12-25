@@ -40,7 +40,8 @@ pub struct Found {
     pub notes: Vec<String>,
     /// per object asked about, what it touches
     pub touches: Vec<(usize, Vec<usize>)>,
-    /// objects there was no time to look at
+    /// objects there was no time to look at, or not at all of what is near
+    /// them: what is said of these may not be all there is to say
     pub skipped: usize,
 }
 
@@ -81,10 +82,11 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
     let boxes: Vec<Aabb> = (0..n).map(|i| if solids.solid(i) && !solids.water(i) { solids.bounds(i).unwrap_or(Aabb::EMPTY) } else { Aabb::EMPTY }).collect();
     let size = |i: usize| if ends(i) { boxes[i].size().length() } else { f32::INFINITY };
     let reach = |a: usize, b: usize| slack(size(a).min(size(b)));
+    let beside = |a: usize| there.iter().copied().filter(move |&b| b != a).filter(|&b| !boxes[a].grow(reach(a, b)).intersect(boxes[b]).is_empty()).collect::<Vec<usize>>();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     if some {
         for &a in &asked {
-            pairs.extend(there.iter().filter(|&&b| b != a && !(asked.contains(&b) && b < a) && !boxes[a].grow(reach(a, b)).intersect(boxes[b]).is_empty()).map(|&b| (a, b)));
+            pairs.extend(beside(a).into_iter().filter(|b| !(asked.contains(b) && *b < a)).map(|b| (a, b)));
         }
     } else {
         let mut by_x = there.clone();
@@ -100,33 +102,41 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
             }
         }
     }
-    // (what has an end is put to what has none)
-    for p in &mut pairs {
-        if !ends(p.0) || (!some && solids.ground(p.0)) {
-            *p = (p.1, p.0);
-        }
-    }
-    let mut wanted: Vec<bool> = vec![false; n];
-    for &(a, b) in &pairs {
-        (wanted[a], wanted[b]) = (true, true);
-    }
-    for &a in &asked {
-        wanted[a] = true;
-    }
     let late = || Instant::now() > until;
-    let sample = |i: usize| if wanted[i] && ends(i) && !late() { Some(solids.points(i)).filter(|p| !p.is_empty()) } else { None };
-    let points: Vec<Option<Vec<Vec3>>> = (0..n).into_par_iter().map(sample).collect();
-    // (without any there was no time, or it is too thin for a ray to meet)
-    found.skipped = if late() { asked.iter().filter(|&&i| ends(i) && points[i].is_none()).count() } else { 0 };
-    let none = Vec::new();
-    let of_ = |i: usize| points[i].as_ref().unwrap_or(&none);
-    let meet = |&(a, b): &(usize, usize)| -> Option<(usize, usize, Meeting)> {
-        if late() || points[a].is_none() {
-            return None;
+    let mut points: Vec<Option<Vec<Vec3>>> = vec![None; n];
+    // the objects some measurement of which the end of the time cut short
+    let mut cut = vec![false; n];
+    let measure = |pairs: &mut [(usize, usize)], more: &[usize], points: &mut Vec<Option<Vec<Vec3>>>, cut: &mut [bool]| -> Vec<(usize, usize, Meeting)> {
+        let mut wanted: Vec<bool> = vec![false; n];
+        for &a in more {
+            wanted[a] = true;
         }
-        Some((a, b, solids.meeting(a, of_(a), b, of_(b), reach(a, b))?))
+        for p in pairs.iter_mut() {
+            // (what has an end is put to what has none)
+            if !ends(p.0) || (!some && solids.ground(p.0)) {
+                *p = (p.1, p.0);
+            }
+            (wanted[p.0], wanted[p.1]) = (true, true);
+        }
+        let new: Vec<(usize, Vec<Vec3>)> = (0..n).into_par_iter().filter(|&i| wanted[i] && ends(i) && points[i].is_none()).map(|i| (i, solids.points(i))).collect();
+        for (i, p) in new {
+            // (none in time; or it is too thin for a ray to meet)
+            if p.is_empty() && late() { cut[i] = true } else { points[i] = Some(p) }
+        }
+        let of = |i: usize| points[i].as_deref().unwrap_or(&[]);
+        let all: Vec<(usize, usize, Option<Meeting>, bool)> = pairs.par_iter().map(|&(a, b)| (a, b, if late() { None } else { solids.meeting(a, of(a), b, of(b), reach(a, b)) }, late())).collect();
+        let mut met = Vec::new();
+        for (a, b, m, short) in all {
+            if short {
+                (cut[a], cut[b]) = (true, true);
+            } else if let Some(m) = m {
+                met.push((a, b, m));
+            }
+        }
+        met
     };
-    let met: Vec<(usize, usize, Meeting)> = pairs.par_iter().filter_map(meet).collect();
+    let met = measure(&mut pairs, &asked, &mut points, &mut cut);
+    let none = Vec::new();
     let name = |i: usize| name_in(doc, i);
     let mut touches: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (a, b, _) in &met {
@@ -151,8 +161,13 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
         if !ends(a) {
             continue;
         }
-        let fitted = Solids::fitted(of_(a)).unwrap_or(boxes[a]);
-        let Some((way, far)) = solids.way_out(a, b) else { continue };
+        let fitted = Solids::fitted(points[a].as_ref().unwrap_or(&none)).unwrap_or(boxes[a]);
+        let out = solids.way_out(a, b);
+        if late() {
+            (cut[a], cut[b]) = (true, true);
+            continue;
+        }
+        let Some((way, far)) = out else { continue };
         if far <= reach(a, b) {
             continue;
         }
@@ -181,39 +196,68 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
     }
     let lowest_of_all = there.iter().map(|&i| boxes[i].min.y).fold(f32::INFINITY, f32::min);
     let mut seen = vec![false; n];
+    // (of an edit's objects only what they touch themselves is measured so
+    // far: what that touches in turn as it is come to)
+    let mut known = vec![!some; n];
+    for &i in &asked {
+        known[i] = true;
+    }
     let mut aloft = Vec::new();
     for &i in &asked {
-        if held[i] || seen[i] || points[i].is_none() || (some && !touches[i].is_empty()) {
+        if held[i] || seen[i] || points[i].as_ref().is_none_or(Vec::is_empty) {
             continue;
         }
-        // (it and all that hangs together with it)
-        let mut together = vec![i];
+        // (it and all that hangs together with it, the lowest first, which
+        // most likely stands on something)
+        let (mut together, mut open, mut stands) = (vec![i], vec![i], false);
         seen[i] = true;
-        let mut k = 0;
-        while k < together.len() && !some {
-            for &j in &touches[together[k]] {
-                if !std::mem::replace(&mut seen[j], true) {
-                    together.push(j);
+        while let Some(k) = (0..open.len()).min_by(|&x, &y| boxes[open[x]].min.y.total_cmp(&boxes[open[y]].min.y)).filter(|_| !stands) {
+            let j = open.swap_remove(k);
+            if !std::mem::replace(&mut known[j], true) {
+                let mut pairs: Vec<(usize, usize)> = beside(j).into_iter().filter(|&b| !known[b]).map(|b| (j, b)).collect();
+                for (a, b, _) in measure(&mut pairs, &[], &mut points, &mut cut) {
+                    touches[a].push(b);
+                    touches[b].push(a);
                 }
             }
-            k += 1;
+            for &m in &touches[j] {
+                stands |= held[m];
+                if !held[m] && !std::mem::replace(&mut seen[m], true) {
+                    together.push(m);
+                    open.push(m);
+                }
+            }
+        }
+        if stands {
+            for &j in &together {
+                held[j] = true;
+            }
+            continue;
         }
         // in water it floats
         let wet = solids.scene.water.is_some_and(|(level, _)| together.iter().any(|&j| boxes[j].min.y < level));
-        if wet || late() {
+        if wet {
             continue;
         }
         let under = together.iter().filter_map(|&j| solids.sweep(j, Other::AllBut(&together), DOWN).map(|s| (j, s))).min_by(|a, b| a.1.travel.total_cmp(&b.1.travel));
+        // (by what was cut short nothing is said to float)
+        if late() || together.iter().any(|&j| cut[j]) {
+            for &j in &together {
+                cut[j] = true;
+            }
+            continue;
+        }
         let tall = together.iter().map(|&j| boxes[j].size().y).fold(0.0, f32::max);
         let lowest = under.map_or(i, |u| u.0);
         let low = together.iter().map(|&j| boxes[j].min.y).fold(f32::INFINITY, f32::min);
         let with = if together.len() > 1 { format!(" (with {})", some_names(doc, &together.iter().copied().filter(|&j| j != lowest).collect::<Vec<_>>())) } else { String::new() };
         match under {
+            // (it stands there, or in it, by the sweep's finer look)
+            Some((j, s)) if s.travel <= slack(size(j)) => {}
             Some((j, s)) if s.travel < (tall * 0.35).clamp(0.05, 0.5) => {
-                let on = solids.at(s.at, j).map_or("what is below".into(), name);
-                found.problems.push((2.0, format!("{}{with} floats {} above {on}: {} sets it down", name(j), metres(s.travel), by(Vec3::new(0.0, -s.travel, 0.0)))));
+                found.problems.push((2.0, format!("{}{with} floats {} above {}: {} sets it down", name(j), metres(s.travel), name(s.on), by(Vec3::new(0.0, -s.travel, 0.0)))));
             }
-            Some((j, s)) => aloft.push((j, format!("{}{with} {} above {}", name(j), metres(s.travel), solids.at(s.at, j).map_or("the rest".into(), name)))),
+            Some((j, s)) => aloft.push((j, format!("{}{with} {} above {}", name(j), metres(s.travel), name(s.on)))),
             // (a floor with a room on it, and nothing in the scene lower: it
             // is the ground there)
             None if together.len() > 1 && low <= lowest_of_all => {}
@@ -228,6 +272,7 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
         }
         found.notes.push(format!("in the air, touching nothing: {}", list.join("; ")));
     }
+    found.skipped = asked.iter().filter(|&&i| cut[i]).count();
     found.touches = asked.iter().map(|&i| (i, std::mem::take(&mut touches[i]))).collect();
     found.problems.sort_by(|a, b| b.0.total_cmp(&a.0));
     found
@@ -342,16 +387,16 @@ pub fn answer(now: &Now, ask: &Ask) -> Value {
         out["notes"] = json!(found.notes);
     }
     if found.skipped > 0 {
-        out["skipped"] = json!(format!("{} objects: no time (ask for some by name)", found.skipped));
+        out["skipped"] = json!(format!("{} objects not looked at in full: no time (ask for some by name, or give a longer timeout)", found.skipped));
     }
     out
 }
 
 /// What an edit's answer says of the objects it changed: what each touches
 /// (one alone: and its box), and what is wrong with where they are.
-pub fn standing(now: &Now, tops: &[usize]) -> Value {
+pub fn standing(now: &Now, tops: &[usize], within: Duration) -> Value {
     let n = now.doc.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
-    let until = Instant::now() + Duration::from_secs(3);
+    let until = Instant::now() + within;
     let mut solids = Solids::new(&now.scene, n);
     solids.until = Some(until);
     let found = geometry(&solids, &now.doc, n, tops, until);
@@ -375,7 +420,7 @@ pub fn standing(now: &Now, tops: &[usize]) -> Value {
     if !found.notes.is_empty() {
         out["notes"] = json!(found.notes);
     }
-    if found.skipped > 0 || Instant::now() > until {
+    if found.skipped > 0 {
         out["not_all_checked"] = json!("no time here: check_scene");
     }
     out
@@ -390,7 +435,7 @@ mod tests {
 
     fn of(doc: Value) -> Now {
         let scene = Arc::new(Scene::from_value(&doc, &mut TerrainCache::default()).unwrap());
-        Now { scene, doc, flames: Vec::new(), settings: Settings::default() }
+        Now { scene, doc, flames: Vec::new(), copies: Vec::new(), settings: Settings::default() }
     }
 
     fn stands(objects: Value) -> (Vec<String>, Vec<String>) {
@@ -419,7 +464,9 @@ mod tests {
     #[test]
     fn the_pages_example_is_sound() {
         let library: Value = serde_json::from_str(include_str!("../../library/materials.json")).unwrap();
-        let mut list: Vec<Value> = serde_json::from_str(format::EXAMPLE).unwrap();
+        // (after what a new scene has: its floor)
+        let mut list: Vec<Value> = vec![super::super::floor([0.0, 0.0])];
+        list.extend(serde_json::from_str::<Vec<Value>>(format::EXAMPLE).unwrap());
         let names: Vec<String> = library.as_object().unwrap().keys().cloned().collect();
         let mut w = words::Words::new(&names, &[]);
         let mut places = Vec::new();
@@ -428,17 +475,18 @@ mod tests {
             w.node(n, "it");
         }
         assert!(w.errors.is_empty() && w.warnings.is_empty(), "{:?} {:?}", w.errors, w.warnings);
-        assert_eq!(places.len(), 2);
+        assert_eq!(places.len(), 3);
         let now = of(json!({ "objects": list, "materials": library }));
         assert!(now.scene.problems.is_empty(), "{:?}", now.scene.problems);
         let mut solids = Solids::new(&now.scene, list.len());
         for (i, p) in &places {
-            let p = place::read(p, &|v| list.iter().position(|o| o.get("name") == Some(v)).ok_or("no such object".into())).unwrap();
+            let p = place::read(p, &mut |v| list.iter().position(|o| o.get("name") == Some(v)).ok_or("no such object".into())).unwrap();
             place::put(&mut solids, *i, &p, true, &|i| list[i]["name"].to_string()).unwrap();
         }
         for (i, n) in list.iter_mut().enumerate() {
             n["position"] = place::moved(n, solids.moved(i));
         }
+        assert_eq!(list[1]["position"], json!([0.0, 0.0, -0.5]), "the table on the floor");
         assert!((list[2]["position"][1].as_f64().unwrap() - 0.75).abs() < 1e-3, "the lamp stands on the table: {}", list[2]["position"]);
         let now = of(json!({ "objects": list, "materials": library }));
         let f = geometry(&Solids::new(&now.scene, list.len()), &now.doc, list.len(), &[], Instant::now() + Duration::from_secs(20));
@@ -484,9 +532,9 @@ mod tests {
         ]);
         let (p, _) = stands(pile.clone());
         assert_eq!(p, ["table (with book) floats 2.0 cm above ground: move [0, -0.02, 0] sets it down"]);
-        let v = standing(&of(json!({ "objects": pile })), &[2]);
+        let v = standing(&of(json!({ "objects": pile })), &[2], Duration::from_secs(20));
         assert_eq!(v["touches"], json!("table"));
-        assert!(v.get("problems").is_none(), "{v}");
+        assert_eq!(v["problems"], json!(p), "the book is on the table, but that floats");
         assert!((v["bounds"]["max"][1].as_f64().unwrap() - 0.76).abs() < 1e-4);
         // without any ground a floor is it, for what stands on it; what lies
         // beyond its edge has nothing under it
@@ -515,6 +563,10 @@ mod tests {
         assert!(n.contains("not seen from the camera: behind"), "{v}");
     }
 
+    fn ends_somewhere(s: &Solids, i: usize) -> bool {
+        s.bounds(i).is_some_and(|b| b.is_finite()) && !s.ground(i) && !s.water(i)
+    }
+
     /// How many lines the check has for the scenes that come with ray, and
     /// how long it takes: to set what counts as wrong by.
     /// RAY_CHECK=folder or files: others.
@@ -541,6 +593,24 @@ mod tests {
             for l in &f.notes {
                 println!("   note: {l}");
             }
+            // (and each object put on what is below it, as an edit is allowed
+            // to: what moves that stood right, and how long the window waits)
+            let on = place::read(&json!({ "on": true }), &mut |_| Err(String::new())).unwrap();
+            let (mut slow, mut about, mut moved) = ((0.0f32, 0), 0, Vec::new());
+            for i in (0..n).filter(|&i| ends_somewhere(&solids, i)) {
+                let mut s = Solids::new(&now.scene, n);
+                let t = Instant::now();
+                s.until = Some(t + Duration::from_millis(500));
+                let whole = place::put(&mut s, i, &on, true, &|i| i.to_string());
+                slow = if t.elapsed().as_secs_f32() > slow.0 { (t.elapsed().as_secs_f32(), i) } else { slow };
+                about += (whole == Ok(false)) as usize;
+                if whole == Ok(false) {
+                    println!("   {} about: {:.3}, box from {:.3}", name_in(&now.doc, i), s.moved(i).y, solids.bounds(i).map_or(0.0, |b| b.min.y));
+                } else if s.moved(i).y > 0.05 {
+                    moved.push(format!("{} up {:.3}", name_in(&now.doc, i), s.moved(i).y));
+                }
+            }
+            println!("   placed: {:.2} s at most ({}), {about} only about; {} went up over 5 cm: {}", slow.0, name_in(&now.doc, slow.1), moved.len(), moved.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
             // (and its picture, from its own camera and views)
             let ask = Ask { of: vec![], within: Duration::from_secs(20), cam: crate::start_camera(&now.scene) };
             let t = Instant::now();
@@ -550,5 +620,85 @@ mod tests {
                 println!("   picture: {l}");
             }
         }
+    }
+
+    /// What is in a thing is not what it floats above; and no distance is
+    /// ever less than nothing.
+    #[test]
+    fn a_bookcase_is_not_above_its_books() {
+        let case = json!({ "type": "union", "name": "bookcase", "position": [0, 0.03, 0], "children": [
+            { "type": "box", "size": [0.8, 0.02, 0.3], "position": [0, 0.01, 0] }, { "type": "box", "size": [0.8, 0.02, 0.3], "position": [0, 0.6, 0] }, { "type": "box", "size": [0.8, 0.02, 0.3], "position": [0, 1.19, 0] },
+            { "type": "box", "size": [0.02, 1.2, 0.3], "position": [0.39, 0.6, 0] }, { "type": "box", "size": [0.02, 1.2, 0.3], "position": [-0.39, 0.6, 0] } ] });
+        for y in [0.7, 0.74, 0.755, 0.8, 0.9] {
+            let (p, n) = stands(json!([
+                { "type": "box", "name": "floor", "size": [5, 0.1, 4], "position": [0, -0.05, 0] },
+                case,
+                { "type": "box", "name": "book", "size": [0.1, 0.2, 0.15], "position": [0.1, y, 0] }
+            ]));
+            let all = [p, n].concat().join("\n");
+            assert!(!all.contains("floats -") && !all.contains(" above book:") && !all.contains(" above book;"), "book at {y}: {all}");
+            assert!(all.contains("bookcase") && all.contains("floats 3.0 cm above floor: move [0, -0.03, 0]"), "book at {y}: {all}");
+        }
+    }
+
+    /// Of two with one name the advice says which, in words the tools take.
+    #[test]
+    fn advice_names_one_of_several() {
+        let (p, _) = stands(json!([
+            { "type": "box", "name": "floor", "size": [5, 0.1, 4], "position": [0, -0.05, 0] },
+            { "type": "box", "name": "chair", "size": [0.4, 0.9, 0.4], "position": [-1, 0.45, 0] },
+            { "type": "box", "name": "chair", "size": [0.4, 0.9, 0.4], "position": [1, 0.48, 0] }
+        ]));
+        assert_eq!(p, ["chair #2 floats 3.0 cm above floor: move [0, -0.03, 0] sets it down"]);
+    }
+
+    /// An edit's answer follows what touches what it changed, down to what
+    /// all of it stands on: a table with its cup floats, whichever of them
+    /// was changed, and one that stands has nothing said of it.
+    #[test]
+    fn an_edits_answer_follows_the_pile() {
+        let of_ = |up: f64, tops: &[usize]| {
+            standing(
+                &of(json!({ "objects": [
+                    { "type": "box", "name": "floor", "size": [5, 0.1, 4], "position": [0, -0.05, 0] },
+                    { "type": "box", "name": "table", "size": [1.2, 0.7, 0.7], "position": [0, 0.35 + up, 0] },
+                    { "type": "box", "name": "tray", "size": [0.4, 0.02, 0.3], "position": [0.2, 0.71 + up, 0.1] },
+                    { "type": "cylinder", "name": "cup", "radius": 0.04, "height": 0.1, "position": [0.2, 0.77 + up, 0.1] }
+                ] })),
+                tops,
+                Duration::from_secs(20),
+            )
+        };
+        for tops in [&[1, 2, 3][..], &[1], &[3], &[2, 3]] {
+            let v = of_(0.03, tops);
+            assert!(v["problems"].to_string().contains("table (with ") && v["problems"].to_string().contains("floats 3.0 cm above floor: move [0, -0.03, 0]"), "{tops:?}: {v}");
+            assert_eq!(v["problems"].as_array().map(Vec::len), Some(1), "{v}");
+            assert!(of_(0.0, tops).get("problems").is_none(), "{tops:?}: {}", of_(0.0, tops));
+        }
+    }
+
+    /// A check cut short says of how many objects it does not know all.
+    #[test]
+    fn what_was_cut_short_is_said() {
+        let mut l = vec![json!({ "type": "plane", "name": "ground" })];
+        // (stools two and two, in one another and a little above the ground)
+        l.extend((0..400).map(|i| json!({ "type": "union", "smooth": 0.02, "position": [(i % 20) as f64 + (i / 20 % 2) as f64 * 0.3, 0.02, (i / 40) as f64], "children": [{ "type": "box", "size": [0.4, 0.04, 0.4], "position": [0, 0.43, 0] }, { "type": "cylinder", "radius": 0.1, "height": 0.42, "position": [0, 0.21, 0] }] })));
+        let now = of(json!({ "objects": l }));
+        let within = |t: Duration| {
+            let mut s = Solids::new(&now.scene, l.len());
+            let until = Instant::now() + t;
+            s.until = Some(until);
+            let f = geometry(&s, &now.doc, l.len(), &[], until);
+            (f.problems.len(), f.skipped)
+        };
+        let whole = within(Duration::from_secs(60));
+        assert!(whole.0 >= 200 && whole.1 == 0, "{whole:?}");
+        let mut short = 0;
+        for ms in [1, 3, 6, 12, 25, 50, 100, 200, 400] {
+            let f = within(Duration::from_millis(ms));
+            assert!(f.1 > 0 || f == whole, "in {ms} ms {f:?}, of {whole:?}");
+            short += (f.1 > 0) as usize;
+        }
+        assert!(short > 0);
     }
 }

@@ -51,7 +51,7 @@ fn commands_text() -> &'static str {
 fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
     let object = json!({"description": "The object: its index in the scene's object list, or its name.", "oneOf": [{"type": "integer"}, {"type": "string"}]});
     let part = json!({"description": "An object's index or name; or a part of it by its path: \"cart/left wheel\", \"cart/3\".", "oneOf": [{"type": "integer"}, {"type": "string"}]});
-    let place = json!({"type": "object", "description": "{\"on\": object or true (what is below)} or {\"under\": ...}, and/or {\"against\": object, \"side\": left / right / front / back of it (default: the nearest), \"gap\": metres}."});
+    let place = json!({"type": "object", "description": "{\"on\": object or true (what is below)} or {\"under\": ...}, and/or {\"against\": object, \"side\": left / right / front / back of it (default: the nearest), \"gap\": metres}. A shelf by its part's name: {\"on\": \"bookcase/middle shelf\"}."});
     let vec3 = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
     let set = |what: &str| json!({"type": "object", "description": format!("Fields to set on {what}; an object merges into an object, null removes a field.")});
     vec![
