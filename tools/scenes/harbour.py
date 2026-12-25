@@ -659,7 +659,7 @@ objects.append({"name": "cat", "type": "union", "smooth": 0.05, "position": r([-
 objects += [
     table("desk", -8.35, -2.3, 0.6, 1.1, 0.75, 30, F1), stool(-9.0, -2.3, F1), candle(-8.2, F1 + 0.75, -2.72),
     {"name": "chart", "type": "box", "size": [0.4, 0.004, 0.6], "position": r([-8.4, F1 + 0.753, -2.2], 3), "rotation": [0, 8, 0], "mass": 0.2, "material": "parchment"},
-    cylinders("spyglass", [(0.018, 0.018, 0.1, -0.15, "brass"), (0.023, 0.023, 0.1, -0.05, "tarred leather"), (0.028, 0.028, 0.12, 0.05, "brass")], [-8.32, F1 + 0.75 + 0.004 + 0.028, -2.05], 0.6, [90, 30, 0]),
+    cylinders("spyglass", [(0.018, 0.018, 0.1, -0.15, "brass"), (0.023, 0.023, 0.099, -0.05, "tarred leather"), (0.028, 0.028, 0.12, 0.05, "brass")], [-8.32, F1 + 0.75 + 0.004 + 0.028, -2.05], 0.6, [90, 30, 0]),
 ]
 objects.append(group("on the bed of the harbour", [
     {"type": "union", "position": [6.2, -3.38, -13.2], "rotation": [6, 38, -9], "children": [box([-0.45, -0.25, -0.28], [0.45, 0.16, 0.28], "sunken oak"), box([-0.47, -0.26, -0.3], [-0.38, 0.18, 0.3], "rusty iron"), box([0.38, -0.26, -0.3], [0.47, 0.18, 0.3], "rusty iron"),
@@ -862,7 +862,32 @@ def parted(o):
     return {**o, "type": "group", "children": list(once.values())}
 
 
-objects = [parted(o) for o in objects]
+def scaled(o, k):
+    """`o` k times as large, in its numbers."""
+    o = {key: r([v], 4)[0] * k if key in ("radius", "top_radius", "height", "thickness") else [x * k for x in v] if key in ("position", "size", "radii", "a", "b") else v for key, v in o.items()}
+    if "children" in o:
+        o["children"] = [scaled(c, k) for c in o["children"]]
+    return o
+
+
+def alike(o, turned=False):
+    """`o` with its shapes placed in one way: a scale in their numbers, and
+    round ones that stand upright, in nothing that is turned, a turn that
+    does not show. (One that is not turned or not scaled is another function
+    in the shader than one that is.)"""
+    if o["type"] == "group":
+        k = o.get("scale", 1)
+        if k != 1:
+            o = {**{key: v for key, v in o.items() if key != "scale"}, "children": [scaled(c, k) for c in o["children"]]}
+        return {**o, "children": [alike(c, turned or any(o.get("rotation", []))) for c in o["children"]]}
+    if not turned and not any(o.get("rotation", [])) and (o["type"] in ("cylinder", "cone", "torus") or o["type"] == "union" and not o.get("smooth") or o["type"] == "mirror"):
+        return {**o, "rotation": [0, 7, 0]}
+    if not turned and not any(o.get("rotation", [])) and o["type"] in ("capsule", "ellipsoid"):
+        return {**o, "rotation": [0, 0.01, 0]}
+    return o
+
+
+objects = [alike(parted(o)) for o in objects]
 
 write('harbour', {
     "description": "A small old harbour at sundown, made to be walked in (Tab): down the stair to the quay, into the tavern, along the mole and up the lighthouse.",
