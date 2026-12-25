@@ -33,8 +33,12 @@ use rayon::prelude::*;
 /// writes the planes the picture is read from.)
 const STEPS: [usize; 5] = [1, 2, 4, 8, 16];
 /// How different two pixels may look and still be averaged, in deviations of
-/// their noise: more is calmer and softer.
-const REACH: f32 = 1.0;
+/// their noise: more is calmer and softer. A little less of it with every
+/// sample over 16: there is less noise to take away then, and what is left
+/// on fine detail (a gold fractal's sparkle) is mostly the detail's own.
+fn reach(samples: u32) -> f32 {
+    (16.0 / samples.max(16) as f32).powf(1.0 / 6.0)
+}
 /// The weight of a pixel beside, and one across the corner has it twice over.
 const SIDE: f32 = 0.67;
 /// How fast a brighter pixel counts for less: one of five times a white
@@ -134,6 +138,12 @@ const PAD: usize = 32;
 /// The eight pixels around.
 const TAPS: [(isize, isize); 8] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
 
+/// The eight values of a row from `x` on.
+#[inline(always)]
+fn eight(row: &[f32], x: usize) -> F8 {
+    F8::load(&row[x..])
+}
+
 /// Position `i` of `n` in a row, one out of it mirrored back in.
 fn mirrored(i: isize, n: usize) -> usize {
     let last = n as isize - 1;
@@ -196,7 +206,7 @@ fn round(from: &From, to: &mut Planes, traced: &Noisy, step: usize, last: bool, 
     let (w, h) = (traced.w, traced.h);
     let [c0, c1, c2] = &mut to.c;
     let out = [Shared::new(c0), Shared::new(c1), Shared::new(c2), Shared::new(&mut to.v)];
-    let strength = strength(traced.samples);
+    let (strength, reach) = (strength(traced.samples), reach(traced.samples));
     (0..h.div_ceil(BAND)).into_par_iter().try_for_each(|k| {
         if stop() {
             return None;
@@ -204,14 +214,14 @@ fn round(from: &From, to: &mut Planes, traced: &Noisy, step: usize, last: bool, 
         let rows = k * BAND..((k + 1) * BAND).min(h);
         // SAFETY: each job writes only its own rows of the planes
         let out: [&mut [f32]; 4] = std::array::from_fn(|c| unsafe { out[c].slice(rows.start * w, rows.len() * w) });
-        SCRATCH.with_borrow_mut(|sc| band(from, sc, (w, h), rows, step, out, last.then_some((traced, strength))));
+        SCRATCH.with_borrow_mut(|sc| band(from, sc, (w, h), rows, (step, reach), out, last.then_some((traced, strength))));
         Some(())
     }).is_some()
 }
 
 /// The rows `rows` of a round. `mix`: the last one, and how much of the
 /// picture as traced stays in it.
-fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::Range<usize>, step: usize, mut out: [&mut [f32]; 4], mix: Option<(&Noisy, f32)>) {
+fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::Range<usize>, (step, reach): (usize, f32), mut out: [&mut [f32]; 4], mix: Option<(&Noisy, f32)>) {
     let wide = w.next_multiple_of(8) + 2 * PAD;
     let ends = PAD + w.next_multiple_of(8);
     // the rows read: a tap's, more for the pixels around it, and one more
@@ -271,10 +281,10 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
         let [qr, qg, qb, _, qv, ..] = held.map(|p| &p[q * wide..][..wide]);
         for x in (PAD - 8..ends + 8).step_by(8) {
             let y = (x as isize + tap.0 * step as isize) as usize;
-            let (dr, dg, db) = (F8::load(&pr[x..]) - F8::load(&qr[y..]), F8::load(&pg[x..]) - F8::load(&qg[y..]), F8::load(&pb[x..]) - F8::load(&qb[y..]));
-            let (a, b) = (F8::load(&pv[x..]), F8::load(&qv[y..]));
+            let (dr, dg, db) = (eight(pr, x) - eight(qr, y), eight(pg, x) - eight(qg, y), eight(pb, x) - eight(qb, y));
+            let (a, b) = (eight(pv, x), eight(qv, y));
             let e = dr.mul_add(dr, dg.mul_add(dg, db * db)) * (1.0 / 3.0);
-            let room = (a + b).mul_add(F8::splat(REACH * REACH), F8::splat(1.0e-12));
+            let room = (a + b).mul_add(F8::splat(reach * reach), F8::splat(1.0e-12));
             ((e - a - a.min(b)) / room).store(&mut to[x..]);
         }
     };
@@ -292,15 +302,15 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
         sum[4][PAD..ends].fill(1.0);
         let [unsure, glare] = &mut *own;
         for x in (PAD..ends).step_by(8) {
-            (F8::one() / F8::load(&held[5][k * wide + x..])).store(&mut unsure[x..]);
-            (F8::one() / F8::load(&held[6][k * wide + x..])).store(&mut glare[x..]);
+            (F8::one() / eight(held[5], k * wide + x)).store(&mut unsure[x..]);
+            (F8::one() / eight(held[6], k * wide + x)).store(&mut glare[x..]);
         }
         for (t, &tap) in TAPS.iter().enumerate() {
             differ(k + PATCH, tap, &mut apart[at(t, k + PATCH)..][..wide]);
             let lines = &apart[t * ROWS * wide..][..ROWS * wide];
             let line: [&[f32]; ROWS] = std::array::from_fn(|i| &lines[i * wide..][..wide]);
             for x in (PAD - 8..ends + 8).step_by(8) {
-                line.iter().fold(F8::zero(), |s, l| s + F8::load(&l[x..])).store(&mut down[x..]);
+                line.iter().fold(F8::zero(), |s, l| s + eight(l, x)).store(&mut down[x..]);
             }
             let q = (k as isize + tap.1 * step as isize) as usize * wide;
             let [qr, qg, qb, qv, _, qs, qd] = held.map(|p| &p[q..][..wide]);
@@ -308,23 +318,30 @@ fn band(from: &From, sc: &mut Scratch, (w, h): (usize, usize), rows: std::ops::R
             let [sr, sg, sb, sv, sw] = &mut *sum;
             for x in (PAD..ends).step_by(8) {
                 let z = (x as isize + tap.0 * step as isize) as usize;
-                let d = (x - PATCH..=x + PATCH).fold(F8::zero(), |s, i| s + F8::load(&down[i..]));
-                let trust = (F8::load(&unsure[x..]) * F8::load(&qs[z..])).min(F8::one()) * (F8::load(&glare[x..]) * F8::load(&qd[z..])).min(F8::one());
-                let weight = (d.max(F8::zero()) * (-std::f32::consts::LOG2_E / (ROWS * ROWS) as f32)).exp2() * side * trust;
-                let add = |s: &mut [f32], v: F8, w: F8| v.mul_add(w, F8::load(&s[x..])).store(&mut s[x..]);
-                add(sr, F8::load(&qr[z..]), weight);
-                add(sg, F8::load(&qg[z..]), weight);
-                add(sb, F8::load(&qb[z..]), weight);
-                add(sv, F8::load(&qv[z..]), weight * weight);
+                let d = (x - PATCH..=x + PATCH).fold(F8::zero(), |s, i| s + eight(down, i));
+                let trust = (eight(unsure, x) * eight(qs, z)).min(F8::one()) * (eight(glare, x) * eight(qd, z)).min(F8::one());
+                // (1 - d / 8) to the eighth: near e to the -d, a third of its
+                // work, and nothing at all from 8 on. (Where a picture has
+                // no noise d is without end, and weights of 1e-38 are
+                // numbers the processor is a hundred times slower with)
+                let near = (F8::one() - d.max(F8::zero()) * (0.125 / (ROWS * ROWS) as f32)).max(F8::zero());
+                let near = near * near;
+                let near = near * near;
+                let weight = near * near * side * trust;
+                let add = |s: &mut [f32], v: F8, w: F8| v.mul_add(w, eight(s, x)).store(&mut s[x..]);
+                add(sr, eight(qr, z), weight);
+                add(sg, eight(qg, z), weight);
+                add(sb, eight(qb, z), weight);
+                add(sv, eight(qv, z), weight * weight);
                 add(sw, weight, F8::one());
             }
         }
         for x in (PAD..ends).step_by(8) {
-            let one = F8::one() / F8::load(&sum[4][x..]);
+            let one = F8::one() / eight(&sum[4], x);
             for c in 0..3 {
                 (F8::load(&sum[c][x..]) * one).store(&mut sum[c][x..]);
             }
-            (F8::load(&sum[3][x..]) * one * one).store(&mut sum[3][x..]);
+            (eight(&sum[3], x) * one * one).store(&mut sum[3][x..]);
         }
         for (o, s) in out.iter_mut().zip(&*sum) {
             o[y * w..][..w].copy_from_slice(&s[PAD..PAD + w]);
@@ -497,6 +514,30 @@ mod tests {
             assert!(out.iter().all(|v| v.is_finite()), "{bad}: a pixel is no number");
             for (i, v) in out.iter().enumerate().filter(|(i, _)| !at.contains(i)) {
                 assert!((v - 0.5).abs() < 0.2, "{bad}: pixel {} {} is {v}", i % w, i / w);
+            }
+        }
+    }
+
+    /// How long the filter takes, for a picture that is all noise and one
+    /// that has none: cargo test --release denoise_speed -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn denoise_speed() {
+        let (w, h) = (1920, 1088);
+        for (what, noise) in [("noise", 0.2), ("no noise", 0.0)] {
+            let s = Shot::new(w, h, 4, noise, |x, y| ((x / 7 + y / 5) % 3) as f32 * 0.4);
+            for threads in [1, 2] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let mut d = Denoiser::default();
+                let mut ms: Vec<f32> = (0..9)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        pool.install(|| d.run(&s.noisy(), &|| false));
+                        t.elapsed().as_secs_f32() * 1000.0
+                    })
+                    .collect();
+                ms.sort_by(f32::total_cmp);
+                println!("{what}, {w} x {h}, {threads} threads: {:.0} ms (from {:.0} to {:.0})", ms[4], ms[0], ms[8]);
             }
         }
     }
