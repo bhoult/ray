@@ -40,6 +40,7 @@ cp saves/showcase.json "$tmp/showcase.json"
 cp saves/flames.json "$tmp/flames.json"
 printf '{ "objects": [{ "type": "plane", "name": "ground" }, { "type": "box", "name": "crate", "size": [0.5, 0.5, 0.5], "position": [1, 2, 0] }, { "type": "sphere", "name": "ball", "radius": 0.3, "position": [-1, 0.3, 0] }] }\n' > "$tmp/iso.json"
 printf '{ "environment": { "rain": 0.6 }, "objects": [{ "type": "plane" }, { "type": "box", "size": [1, 1, 1], "position": [0, 0.5, -3], "locked": true }] }\n' > "$tmp/rain.json"
+printf '{ "objects": [{ "type": "box", "name": "floor", "size": [6, 0.1, 5], "position": [0, -0.05, 0], "locked": true }, { "type": "box", "name": "back wall", "size": [6, 2.7, 0.1], "position": [0, 1.35, -2.55], "locked": true }, { "type": "box", "name": "ceiling", "size": [6, 0.1, 5], "position": [0, 2.75, 0], "locked": true }, { "type": "union", "name": "bridge", "position": [1.6, 0, 1], "children": [{ "type": "box", "name": "deck", "size": [2, 0.4, 1], "position": [0, 0.2, 0] }, { "type": "box", "name": "near rail", "size": [2, 0.8, 0.1], "position": [0, 0.4, 0.5] }, { "type": "box", "name": "far rail", "size": [2, 0.8, 0.1], "position": [0, 0.4, -0.5] }] }] }\n' > "$tmp/build.json"
 printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 # (its viewers play nothing aloud)
@@ -258,6 +259,83 @@ reqs = [
     ("get_scene", {}),
     ("save_scene", {"path": f"{t}/iso-saved.json"}),
     ("run_command", {"name": "isolate_selection"}),
+    # (building: looked at from elsewhere, and checked, nothing of the
+    # user's changes, not even what the view has gathered; what is placed
+    # stands on the surface, not on a box round it; several changes are one
+    # step to undo)
+    ("open_scene", {"path": f"{t}/build.json"}),
+    ("set_camera", {"position": [1.1, 1.7, 2.3], "look_at": [0, 1, 0], "fov_degrees": 61}),
+    ("select_object", {"object": "bridge"}),
+    ("screenshot", {"width": 64, "samples": 4, "timeout": 30}),
+    ("wait", {"seconds": 1}),
+    ("get_scene", {}),
+    ("screenshot", {"views": ["front", "right", "top", "corner"], "width": 400, "samples": 1}),
+    ("screenshot", {"position": [0, 1.5, 2], "look_at": [0, 0.5, 0], "width": 200, "samples": 1, "light": True}),
+    ("screenshot", {"object": "bridge", "views": ["top"], "alone": True, "width": 200, "samples": 1}),
+    ("check_scene", {}),
+    ("get_scene", {}),
+    ("run_command", {"name": "undo"}),
+    ("add_objects", {"nodes": [
+        {"type": "box", "name": "table", "size": [1.2, 0.7, 0.8], "position": [-1, 0, 0], "place": {"on": "floor"}, "material": "oak"},
+        {"type": "cylinder", "name": "cup", "radius": 0.04, "height": 0.1, "place": {"on": "table"}},
+        {"type": "box", "name": "cart", "size": [0.8, 0.3, 0.6], "position": [1.6, 3, 1], "place": {"on": "bridge"}},
+        {"type": "box", "name": "chest", "size": [0.9, 0.8, 0.4], "position": [-1, 0, -1], "place": {"on": "floor", "against": "back wall"}}]}),
+    ("list_objects", {}),
+    ("undo", {}),
+    ("list_objects", {}),
+    ("undo", {"redo": True}),
+    ("update_object", {"updates": [{"object": "table", "move": [0.2, 0, 0]}, {"object": "cup", "place": {"on": "table"}}, {"object": "bridge/near rail", "set": {"size": [2, 0.9, 0.1]}}]}),
+    ("get_scene", {"object": "bridge/near rail"}),
+    ("undo", {}),
+    ("list_objects", {}),
+    ("update_object", {"object": "cart", "move": [0, 0.03, 0]}),
+    ("update_object", {"object": "chest", "move": [0, -0.02, 0]}),
+    ("check_scene", {}),
+    ("list_objects", {}),
+    ("add_object", {"node": {"type": "union", "name": "lamp", "children": [{"type": "cube", "name": "foot"}]}}),
+    ("set_material", {"name": "planks", "definition": {"color": [0.5, 0.3, 0.2], "texture": "planks"}}),
+    ("add_object", {"node": {"type": "cylinder", "name": "post", "lenght": 2, "position": [-2.5, 0.5, 2]}}),
+    ("list_objects", {}),
+    ("describe_scene_format", {}),
+    ("describe_scene_format", {"about": ["torus", "materials"]}),
+    # (what the tools' texts say of a new scene: over unsaved edits it asks
+    # first, and it goes over no file that is there unless told to)
+    ("run_command", {"name": "new_scene"}),
+    ("run_command", {"name": "new_scene"}),
+    ("save_scene", {"path": f"{t}/build.json"}),
+    ("save_scene", {"path": f"{t}/build.json", "replace": True}),
+    # the page's example as it is written, in a new scene as it is made; then
+    # a shelf by its name, a table under what stands on it, a part looked at,
+    # and a place that is none
+    ("add_objects", {"nodes": json.loads(open("src/ui/format.rs").read().split('EXAMPLE: &str = r#"')[1].split('"#')[0])}),
+    ("check_scene", {}),
+    ("add_objects", {"nodes": [
+        {"type": "union", "name": "bookcase", "position": [1.5, 0, -0.5], "children": [
+            {"type": "box", "name": "middle", "size": [0.8, 0.02, 0.3], "position": [0, 0.6, 0]}, {"type": "box", "name": "top", "size": [0.8, 0.02, 0.3], "position": [0, 1.19, 0]},
+            {"type": "box", "size": [0.02, 1.2, 0.3], "position": [0.39, 0.6, 0]}, {"type": "box", "size": [0.02, 1.2, 0.3], "position": [-0.39, 0.6, 0]}]},
+        {"type": "cylinder", "name": "vase", "radius": 0.05, "height": 0.25, "place": {"on": "bookcase"}},
+        {"type": "box", "name": "book", "size": [0.03, 0.2, 0.15], "place": {"on": "bookcase/middle"}},
+        {"type": "sphere", "name": "apple", "radius": 0.04, "position": [0.1, 0, -0.4], "place": {"on": "table"}}]}),
+    ("list_objects", {}),
+    ("update_object", {"object": "table", "place": {"on": True}}),
+    ("update_object", {"object": "table", "move": [0, 0.03, 0]}),
+    ("undo", {}),
+    ("update_object", {"object": "apple #7", "move": [0.05, 0, 0]}),
+    ("list_objects", {}),
+    ("update_object", {"object": "lamp", "move": [1e300, 0, 0]}),
+    ("screenshot", {"object": "lamp/foot", "views": ["front"], "width": 200, "samples": 1}),
+    # what a session that built a lake stumbled over: nothing to deselect, a
+    # picture of a shape, one field of what a mirror mirrors
+    ("run_command", {"name": "deselect"}),
+    ("run_command", {"name": "deselect"}),
+    ("screenshot", {"width": 256, "height": 144, "samples": 1}),
+    ("update_object", {"object": "table/1", "set": {"child": {"size": [0.06, 0.71, 0.06]}}}),
+    ("get_scene", {"object": "table/1"}),
+    # heights at many places in one call: of what is highest there, and of the
+    # floor under it
+    ("raycast", {"points": [[0, -0.5], [5, 5], [1.7, -0.5]]}),
+    ("raycast", {"points": [[0, -0.5], [5, 5], [1.7, -0.5]], "object": "floor"}),
+    ("raycast", {"points": [[0, -0.5], [5]]}),
     # (rain, which in game mode never stops: it hangs while a screenshot
     # gathers the samples asked for, and falls on after)
     ("open_scene", {"path": f"{t}/rain.json"}),
@@ -664,7 +742,7 @@ check(146, "the outline switched on again", not err(146) and sel(146) == ("flame
 check(147, "game mode shows no outline", not err(147) and sel(147) == ("flame", False) and (data(147) or {}).get("game") is not None, f"{sel(147)}")
 check(148, "back from game mode the outline shows again", not err(148) and sel(148) == ("flame", True) and (data(148) or {}).get("game") is None, f"{sel(148)}")
 check(149, "deselect: nothing selected", not err(149) and sel(149)[0] is None, f"{sel(149)}")
-check(150, "and with nothing selected it has nothing to do", err(150) and "selected" in text(150).lower())
+check(150, "and with nothing selected it has nothing to do", not err(150) and sel(150)[0] is None, f"{text(150)[:120]}")
 s153 = data(153) or {}
 check(153, "an object shown alone: no edit, the objects all there", not err(151) and not err(152) and not err(153) and (s153.get("isolated") or "").startswith("ball") and s153.get("unsaved_edits") is False and s153.get("objects") == 3, f"{s153.get('isolated')}; {s153.get('objects')} objects")
 check(154, "no undo step for showing an object alone", err(154) and "undo" in text(154).lower())
@@ -677,10 +755,67 @@ except Exception:
     saved = []
 check(158, "with an object shown alone the file saved has the whole scene, none switched off", not err(158) and len(saved) == 3 and not any(o.get("disabled") for o in saved), f"{len(saved)} objects")
 check(159, "everything shows again", not err(159) and (data(159) or {}).get("isolated") is None)
-m163, s165 = re.search(r"(\d+) samples", text(163)), data(165) or {}
-got = int(m163[1]) if m163 else 0
-check(163, "a screenshot in game mode in the rain has the samples asked for", not err(163) and got >= 6, text(163), got >= 2)
-check(165, "and the rain falls on after it", not err(165) and s165.get("scene_moving") is True and s165.get("samples") == 1, f"{s165.get('samples')} samples")
+check(191, "a new scene asked for over unsaved edits says so, and to ask again", not err(191) and "again" in ((data(191) or {}).get("said") or "") and (data(191) or {}).get("file", "").endswith("build.json"), f"{(data(191) or {}).get('said')}")
+check(192, "asked again it is there", not err(192) and not (data(192) or {}).get("file", "").endswith("build.json"), f"{(data(192) or {}).get('file')}")
+check(193, "it is saved over no file that exists, and the answer says how to all the same", err(193) and "replace: true" in text(193), text(193))
+check(194, "which then does", not err(194) and (data(194) or {}).get("saved", "").endswith("build.json"), text(194)[:120])
+# building. The scene, the camera, the selection, the undo steps and the
+# samples the view has gathered, before and after four looks from elsewhere
+g165, g170 = data(165) or {}, data(170) or {}
+s165, s170 = g165.get("status") or {}, g170.get("status") or {}
+same = [k for k in ("unsaved_edits", "selected", "isolated", "jobs", "shader_builds", "objects", "render_size", "falling_objects") if s165.get(k) != s170.get(k)]
+def size(i):
+    """The width and height of an answer's picture (a PNG's header has them)."""
+    c = ans.get(i, {}).get("result", {}).get("content", [])
+    d = base64.b64decode(next((x.get("data", "") for x in c if x.get("type") == "image"), ""))
+    return (int.from_bytes(d[16:20], "big"), int.from_bytes(d[20:24], "big"))
+pictures = [size(i) for i in (166, 167, 168)]
+check(166, "a sheet of four sides, one from a place given, one object alone: pictures of the sizes asked for", [err(i) for i in (166, 167, 168)] == [False] * 3 and pictures == [(400, 250), (200, 125), (200, 125)], f"{pictures}")
+check(166, "each side's directions and scale are said, and what is left out of its way", all(w in text(166) for w in ("front (from +z: +x right, +y up; 1 m = ", "top (from above", "without ceiling")), text(166)[:400])
+check(170, "looking and checking change nothing: scene, camera, selection, settings, jobs", not err(170) and g165.get("document") == g170.get("document") and g165.get("camera") == g170.get("camera") and g165.get("settings") == g170.get("settings") and not same and s165.get("unsaved_edits") is False and (s170.get("samples") or 0) >= (s165.get("samples") or 1), f"differ: {same}; samples {s165.get('samples')} then {s170.get('samples')}")
+check(171, "nor is there a step to undo for it", err(171) and "undo" in text(171).lower())
+at = lambda i: {o["name"].split("  ")[0]: o.get("position") for o in (data(i) or [])}
+p173, p175, p180 = at(173), at(175), at(180)
+stands = {"table": [-1, 0.35, 0], "cup": [-1, 0.75, 0], "cart": [1.6, 0.55, 1], "chest": [-1, 0.4, -2.3]}
+check(173, "placed: on the floor, on the table before it in the call, on the bridge's deck between its rails, against the wall", not err(172) and all(near(p173.get(k), v, 2e-3) for k, v in stands.items()), f"{ {k: p173.get(k) for k in stands} }")
+check(172, "a library material named by a node comes into the scene, and nothing is wrong with what was placed", (data(172) or {}).get("from_library") == ["oak"] and "problems" not in (data(172) or {}), text(172)[:300])
+check(175, "all of them are one step to undo", not err(174) and len(p175) == 4 and (data(174) or {}).get("step") == "add 4 objects", f"{(data(174) or {}).get('step')}: {len(p175)} objects left")
+check(178, "three changes in one call, one of a part by its path", not err(177) and ((data(178) or {}).get("object") or {}).get("size") == [2, 0.9, 0.1] and len((data(177) or {}).get("updated") or []) == 3, text(177)[:300])
+check(180, "which are one step too", not err(179) and p180 == p173, f"{(data(179) or {}).get('step')}")
+gap, sunk = "\n".join((data(181) or {}).get("problems") or []), "\n".join((data(182) or {}).get("problems") or [])
+check(181, "an edit's answer says what floats, and the move that sets it down", "cart floats 3.0 cm above bridge: move [0, -0.03, 0]" in gap, gap)
+check(182, "and what has sunk in, and how far out it is to go", "chest is 2.0 cm deep in floor: move [0, 0.02, 0]" in sunk, sunk)
+found = "\n".join((data(183) or {}).get("problems") or [])
+check(183, "the check finds both, and no fault with the rest", "cart floats" in found and "chest is" in found and len([l for l in (data(183) or {}).get("problems") or [] if " floats " in l or " deep in " in l]) == 2, found)
+check(185, "a shape that does not exist is refused with where it is and the nearest that does", err(185) and "lamp/foot: no shape 'cube' (did you mean 'box'?)" in text(185), text(185))
+check(186, "a pattern that does not exist is refused where the material is made", err(186) and "did you mean 'wood'" in text(186), text(186))
+check(187, "a field nothing reads is said to be passed over", not err(187) and "cylinder has no field 'lenght'" in text(187), text(187)[:300])
+check(188, "what was refused changed nothing", not err(188) and len(at(188)) == 9 and "lamp" not in at(188), f"{len(at(188))} objects")
+check(189, "the scene format is a page, short enough to be shown whole", not err(189) and 3000 < len(text(189)) < 10000 and "EXAMPLE" in text(189), f"{len(text(189))} characters")
+check(190, "and more by name", not err(190) and "thickness" in ((data(190) or {}).get("torus") or {}).get("fields", {}) and "roughness" in ((data(190) or {}).get("materials") or {}), text(190)[:120])
+p198, p203 = at(198), at(203)
+check(195, "the page's example in a new scene: placed, and nothing wrong with it", not err(195) and (data(195) or {}).get("placed", {}).get("table") == [0, 0, -0.5] and "problems" not in (data(195) or {}) and "placed_about" not in (data(195) or {}), text(195)[:300])
+check(196, "nor does the check find a fault in it", not err(196) and not any(w in l for l in (data(196) or {}).get("problems", ["?"]) for w in (" floats ", " deep in ", " hidden ", "?")), text(196)[:300])
+check(197, "with no position on top of a bookcase, by the shelf's name on that", not err(197) and near(p198.get("vase"), [1.5, 1.325, -0.5], 2e-3) and near(p198.get("book"), [1.5, 0.71, -0.5], 2e-3), f"vase {p198.get('vase')}, book {p198.get('book')}")
+check(199, "a table is not lifted onto what stands on it", not err(199) and (data(199) or {}).get("position") == [0, 0, -0.5], text(199)[:300])
+check(200, "moved up with things on it, the answer says that all of it floats", "table (with " in text(200) and "floats 3.0 cm above floor: move [0, -0.03, 0]" in text(200), text(200)[:300])
+check(202, "one of two with the same name, by its index", not err(202) and (data(202) or {}).get("name") == "apple #7" and [o.get("position")[0] for o in (data(203) or []) if o["name"].startswith("apple")] == [-0.2, 0.15], text(202)[:300])
+check(204, "a move out of the world is refused", err(204) and "km away" in text(204), text(204)[:200])
+check(205, "a screenshot of a part frames the part, and says so", not err(205) and "Framed: lamp/foot" in text(205) and size(205) == (200, 125), text(205)[:300])
+check(206, "what each of several added objects touches", ((data(172) or {}).get("touches") or {}).get("cup") == "table", text(172)[:300])
+check(207, "with nothing selected a deselect does nothing, and is no fault", not err(206) and not err(207) and (data(207) or {"selected": "?"}).get("selected") is None, text(207)[:200])
+check(207, "a scene without a file says so, one that is saved does not", (data(192) or {}).get("unnamed") is True and "unnamed" not in (data(207) or {"unnamed": 1}))
+check(208, "a screenshot of a height given has that shape, from the user's camera", not err(208) and size(208) == (256, 144) and "the user's camera" in text(208), f"{size(208)} {text(208)[:200]}")
+child = (((data(210) or {}).get("object") or data(210) or {}).get("child")) or {}
+check(210, "one field of what a mirror mirrors is changed, the rest of it stays", not err(209) and child.get("size") == [0.06, 0.71, 0.06] and child.get("type") == "box" and child.get("position") == [0.55, 0.355, 0.3], f"{text(209)[:150]} {text(210)[:200]}")
+h211, h212 = data(211) or {}, data(212) or {}
+check(211, "a raycast at many places gives the height and the name of each", not err(211) and near(h211.get("heights"), [0.75, 0, 1.2], 1e-3) and h211.get("objects") == ["table", "floor", "bookcase"], text(211)[:200])
+check(212, "or of one object, whatever stands over it", not err(212) and near(h212.get("heights"), [0, 0, 0], 1e-3) and h212.get("object") == "floor", text(212)[:200])
+check(213, "a place that is none is refused", err(213) and "[x, z]" in text(213), text(213)[:200])
+m217, s219 = re.search(r"(\d+) samples", text(217)), data(219) or {}
+got = int(m217[1]) if m217 else 0
+check(217, "a screenshot in game mode in the rain has the samples asked for", not err(217) and got >= 6, text(217), got >= 2)
+check(219, "and the rain falls on after it", not err(219) and s219.get("scene_moving") is True and s219.get("samples") == 1, f"{s219.get('samples')} samples")
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if slows:

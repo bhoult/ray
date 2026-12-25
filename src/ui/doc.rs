@@ -688,7 +688,7 @@ pub fn child(n: &Value, k: usize) -> Option<&Value> {
     if k == 0 { n.get("child").or_else(|| n.get("emit")) } else { None }
 }
 
-fn child_mut(n: &mut Value, k: usize) -> Option<&mut Value> {
+pub(super) fn child_mut(n: &mut Value, k: usize) -> Option<&mut Value> {
     if n.get("children").is_some_and(Value::is_array) {
         return n.get_mut("children")?.as_array_mut()?.get_mut(k);
     }

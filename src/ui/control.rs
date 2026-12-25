@@ -3,8 +3,8 @@
 //! changed scene first; one that does not compile is refused with the error,
 //! and the scene stays as it was. Edits are undoable like any other.
 
-use super::{App, Selection, Tool, actions, doc, physics, remote::Request, schema, why_not};
-use crate::math::Vec3;
+use super::{App, Selection, Tool, actions, check, doc, format, look, physics, place, remote::Request, solid::{Solids, parts_alone}, why_not, words};
+use crate::math::{Mat3, Vec3};
 use crate::render::{Pick, pick_ray};
 use crate::settings::Settings;
 use serde_json::{Map, Value, json};
@@ -46,6 +46,12 @@ impl App {
         let Some(r) = &self.remote else { return };
         let requests: Vec<Request> = r.rx.try_iter().collect();
         for q in requests {
+            // (a picture from elsewhere, and the check: made aside, the
+            // view left as it is, and answered from there)
+            if q.cmd == "check" || (q.cmd == "screenshot" && ASIDE.iter().any(|k| q.args.get(k).is_some_and(|v| !v.is_null()))) {
+                self.answer_aside(q);
+                continue;
+            }
             if q.cmd == "screenshot" {
                 let a = &q.args;
                 let width = a.get("width").and_then(Value::as_u64).unwrap_or(800).clamp(64, 4096) as usize;
@@ -72,7 +78,22 @@ impl App {
                 continue;
             }
             let rendering = self.still.is_some();
-            let r = self.command(&q.cmd, &q.args);
+            let r = self.command(&q.cmd, &q.args).map_err(|e| words::shorter(&e));
+            // ("tell": and how what the edit changed now stands, found
+            // aside: the window waits for no answer's words)
+            let r = match r {
+                Ok(mut v) if v.get("tops").is_some() => {
+                    let tops: Vec<usize> = v["tops"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|i| i as usize).collect();
+                    v.as_object_mut().map(|o| o.remove("tops"));
+                    if q.args.get("tell").and_then(Value::as_bool) == Some(true) && !tops.is_empty() {
+                        let now = self.now_whole();
+                        self.look_aside.get_or_insert_with(look::Aside::new).tell(now, tops, v, q.reply);
+                        continue;
+                    }
+                    Ok(v)
+                }
+                r => r,
+            };
             // (run_command screenshot: answered once the picture, rendered
             // whole first, is written)
             if r.is_ok() && !rendering && self.still.is_some() {
@@ -178,6 +199,10 @@ impl App {
     fn command(&mut self, cmd: &str, a: &Value) -> Result<Value, String> {
         match cmd {
             "status" => Ok(self.status()),
+            "scene" if a.get("object").is_some_and(|o| !o.is_null()) => {
+                let (top, sub) = self.find_part(a.get("object"))?;
+                Ok(json!({ "index": top, "object": self.doc.node(top, &sub) }))
+            }
             "scene" => Ok(json!({
                 "status": self.status(),
                 "document": self.doc.v,
@@ -185,7 +210,18 @@ impl App {
                 "settings": serde_json::to_value(self.settings).map_err(|e| e.to_string())?,
             })),
             "objects" => Ok(self.objects_json()),
-            "describe" => Ok(describe()),
+            "describe" => {
+                let about: Vec<&str> = match a.get("about") {
+                    Some(Value::String(s)) => s.split(',').map(str::trim).collect(),
+                    Some(Value::Array(l)) => l.iter().filter_map(Value::as_str).collect(),
+                    _ => Vec::new(),
+                };
+                if !about.is_empty() {
+                    return format::about(&about);
+                }
+                let (own, library) = self.material_names(&self.doc.v);
+                Ok(if told(a) { format::page(&library, &own).into() } else { format::all() })
+            }
             "materials" => Ok(self.materials_json()),
             "add" => self.cmd_add(a),
             "add_many" => {
@@ -195,12 +231,15 @@ impl App {
                 }
                 let first = self.doc.objects().len();
                 let count = nodes.len();
-                self.edit(|v| {
-                    let objs = v.as_object_mut().ok_or("the scene is not an object")?.entry("objects").or_insert_with(|| json!([]));
-                    objs.as_array_mut().ok_or("objects is not a list")?.extend(nodes);
-                    Ok(())
-                })?;
-                Ok(json!({"added": count, "first_index": first, "objects": self.doc.objects().len()}))
+                let tops: Vec<usize> = (first..first + count).collect();
+                let placed: Vec<usize> = nodes.iter().enumerate().filter(|(_, n)| n.get("place").is_some()).map(|(i, _)| first + i).collect();
+                let more = self.edit_objects(&tops, |v| add_to(v, nodes))?;
+                let mut out = json!({"added": count, "first_index": first, "objects": self.doc.objects().len(), "tops": tops});
+                if !placed.is_empty() {
+                    out["placed"] = placed.iter().map(|&i| (look::name_in(&self.doc.v, i), self.doc.objects()[i]["position"].clone())).collect::<Map<_, _>>().into();
+                }
+                merge(&mut out, &more)?;
+                Ok(out)
             }
             "update" => self.cmd_update(a),
             "delete" => {
@@ -226,7 +265,8 @@ impl App {
                 let mut v = serde_json::to_value(self.settings).map_err(|e| e.to_string())?;
                 merge(&mut v, a.get("set").unwrap_or(&Value::Null))?;
                 self.settings = Settings::from_json(&v)?;
-                serde_json::to_value(self.settings).map_err(|e| e.to_string())
+                let all = serde_json::to_value(self.settings).map_err(|e| e.to_string())?;
+                Ok(what_was_set(a, all))
             }
             // the preferences (config.rs): saved as they change, as in their
             // window; an unknown field is refused
@@ -234,11 +274,13 @@ impl App {
                 let mut v = serde_json::to_value(&self.config).map_err(|e| e.to_string())?;
                 let set = a.get("set").unwrap_or(&Value::Null);
                 if let Some(k) = set.as_object().and_then(|o| o.keys().find(|k| v.get(k.as_str()).is_none())) {
-                    return Err(format!("no preference '{k}'"));
+                    let near = words::nearest(k, v.as_object().into_iter().flatten().map(|(k, _)| k.as_str()));
+                    return Err(format!("no preference '{k}'{}", near.map_or(String::new(), |n| format!(" (did you mean '{n}'?)"))));
                 }
                 merge(&mut v, set)?;
                 self.config = serde_json::from_value(v).map_err(|e| e.to_string())?;
-                serde_json::to_value(&self.config).map_err(|e| e.to_string())
+                let all = serde_json::to_value(&self.config).map_err(|e| e.to_string())?;
+                Ok(what_was_set(a, all))
             }
             "environment" => {
                 let set = a.get("set").cloned().unwrap_or(Value::Null);
@@ -249,14 +291,30 @@ impl App {
                 Ok(self.doc.v.get("environment").cloned().unwrap_or(Value::Null))
             }
             "material" => {
-                let name = a.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or("set_material needs a name")?.to_string();
-                let def = a.get("definition").cloned().ok_or("set_material needs a definition (a material object)")?;
+                // one, or several at once
+                let mut defs: Map<String, Value> = a.get("materials").and_then(Value::as_object).cloned().unwrap_or_default();
+                if defs.is_empty() || a.get("name").is_some() || a.get("definition").is_some() {
+                    let name = a.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).ok_or("set_material needs a name")?.to_string();
+                    let def = a.get("definition").cloned().ok_or("set_material needs a definition (a material object)")?;
+                    defs.insert(name, def);
+                }
+                // (read now: a pattern that does not exist was found four
+                // calls later, by the object that used it)
+                let mut read = words::Words::new(&[], &[]);
+                for (name, def) in &defs {
+                    match def.as_object() {
+                        Some(d) => read.definition(d, &format!("material '{name}'")),
+                        None => read.errors.push(format!("material '{name}': its definition is a JSON object")),
+                    }
+                }
+                read.refusal()?;
+                let names: Vec<String> = defs.keys().cloned().collect();
                 self.edit(|v| {
                     let mats = v.as_object_mut().ok_or("the scene is not an object")?.entry("materials").or_insert_with(|| json!({}));
-                    mats.as_object_mut().ok_or("materials is not an object")?.insert(name.clone(), def);
+                    mats.as_object_mut().ok_or("materials is not an object")?.extend(defs);
                     Ok(())
                 })?;
-                Ok(json!({"material": name}))
+                Ok(if let [name] = &names[..] { json!({"material": name}) } else { json!({"materials": names}) })
             }
             "camera" => self.cmd_camera(a),
             "glide" => self.cmd_glide(a),
@@ -275,24 +333,39 @@ impl App {
                 self.drop_all();
                 Ok(json!({"falling": self.world.bodies.len()}))
             }
-            "undo" => Ok(json!({"undone": self.doc.can_undo() && {
+            "undo" => {
+                let what = self.doc.undo_name();
+                let undone = self.doc.can_undo();
                 self.undo();
-                true
-            }})),
-            "redo" => Ok(json!({"redone": self.doc.can_redo() && {
+                Ok(json!({"undone": undone, "step": what}))
+            }
+            "redo" => {
+                let what = self.doc.redo_name();
+                let redone = self.doc.can_redo();
                 self.redo();
-                true
-            }})),
+                Ok(json!({"redone": redone, "step": what}))
+            }
             "save" => {
                 match a.get("path").and_then(Value::as_str) {
-                    Some(p) => self.save_as(p.into(), a.get("replace").and_then(Value::as_bool).unwrap_or(false))?,
+                    Some(p) => {
+                        let taken = self.untitled() && std::path::Path::new(p).exists();
+                        self.save_as(p.into(), a.get("replace").and_then(Value::as_bool).unwrap_or(false)).map_err(|e| if taken { format!("{e}, or, if that one is to go, with replace: true") } else { e })?
+                    }
                     None => self.save()?,
                 }
                 Ok(json!({"saved": self.path.display().to_string(), "dirty": self.doc.dirty}))
             }
             "command" => {
                 let name = a.get("name").and_then(Value::as_str).ok_or("run_command needs a name")?;
-                let act = actions::by_command(name).ok_or_else(|| format!("no command '{name}' (see run_command's description for the list)"))?;
+                let act = actions::by_command(name).ok_or_else(|| {
+                    let all: Vec<String> = actions::ACTIONS.iter().map(actions::command_name).collect();
+                    let near = words::nearest(name, all.iter().map(String::as_str)).map_or(String::new(), |n| format!("did you mean '{n}'? "));
+                    format!("no command '{name}' ({near}see run_command's description for the list)")
+                })?;
+                // (nothing selected is what a deselect is for)
+                if act.act == actions::Act::Deselect && !self.can(act.act) {
+                    return Ok(self.status());
+                }
                 if !self.can(act.act) {
                     let why = why_not(act.act);
                     return Err(format!("{} cannot run now{}", actions::command_name(act), if why.is_empty() { String::new() } else { format!(": {why}") }));
@@ -416,6 +489,11 @@ impl App {
         // bodies in motion the simulation runs slow; not in a video
         // rendered a frame at a time)
         status["physics_behind"] = json!((self.physics_behind as f64 * 1000.0).round() / 1000.0);
+        // a new scene: `file` is the name it would have, and is not there
+        // until it is saved
+        if self.untitled() {
+            status["unnamed"] = json!(true);
+        }
         // what is selected (null: nothing), and whether its outline shows
         // in the view (not in game mode, nor with View > Selection outline
         // off)
@@ -566,15 +644,114 @@ impl App {
 
     /// An object by index, or by name (exact, then ignoring case).
     fn find_object(&self, r: Option<&Value>) -> Result<usize, String> {
-        let objs = self.doc.objects();
-        match r {
-            Some(Value::Number(n)) => n.as_u64().map(|i| i as usize).filter(|&i| i < objs.len()).ok_or(format!("no object {n} (there are {})", objs.len())),
-            Some(Value::String(s)) => {
-                let by = |f: &dyn Fn(&str) -> bool| objs.iter().position(|n| f(&doc::label(n)) || n.get("name").and_then(Value::as_str).is_some_and(f));
-                by(&|l: &str| l == s).or_else(|| by(&|l: &str| l.eq_ignore_ascii_case(s))).ok_or(format!("no object named '{s}'"))
+        find(self.doc.objects(), r)
+    }
+
+    /// An object, or a part of one: "cart/left wheel", "cart/3".
+    fn find_part(&self, r: Option<&Value>) -> Result<(usize, Vec<usize>), String> {
+        find_part(self.doc.objects(), r)
+    }
+
+    /// The names of a document's own materials, and of the library's.
+    fn material_names(&self, v: &Value) -> (Vec<String>, Vec<String>) {
+        let own = v.get("materials").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+        (own, self.library.items.iter().map(|i| i.0.clone()).collect())
+    }
+
+    /// An edit of the objects `tops` (by their indices once `f` has made
+    /// it): read first (words.rs), then put where the "place" of each says,
+    /// in turn, so that one can stand on one before it; the library's
+    /// materials they name are taken into the scene. One step to undo, or
+    /// nothing changed. What there is to say of it comes back.
+    fn edit_objects(&mut self, tops: &[usize], f: impl FnOnce(&mut Value) -> Result<(), String>) -> Result<Value, String> {
+        let mut v = self.doc.v.clone();
+        f(&mut v)?;
+        // ("place" is an order, not a field of the scene's)
+        let mut places = Vec::new();
+        let mut said = Map::new();
+        {
+            let (own, library) = self.material_names(&v);
+            let mut read = words::Words::new(&own, &library);
+            let mut was = words::Words::new(&own, &library);
+            for &top in tops {
+                let n = v.get_mut("objects").and_then(|o| o.get_mut(top)).ok_or("the object went away")?;
+                if let Some(p) = n.as_object_mut().and_then(|o| o.remove("place")).filter(|p| !p.is_null()) {
+                    places.push((top, p));
+                }
+                let n = &v["objects"][top];
+                let name = n.get("name").and_then(Value::as_str).map_or_else(|| format!("object {top}"), str::to_string);
+                read.node(n, &name);
+                if let Some(n) = self.doc.objects().get(top) {
+                    was.node(n, &name);
+                }
             }
-            _ => Err("give \"object\" as an index or a name".into()),
+            // (what was wrong before is not this edit's fault)
+            read.errors.retain(|e| !was.errors.contains(e));
+            read.warnings.retain(|e| !was.warnings.contains(e));
+            read.refusal()?;
+            if !read.warnings.is_empty() {
+                said.insert("passed_over".into(), json!(read.warnings));
+            }
+            if !read.wanted.is_empty() {
+                let mats = v.as_object_mut().ok_or("the scene is not an object")?.entry("materials").or_insert_with(|| json!({}));
+                let mats = mats.as_object_mut().ok_or("materials is not an object")?;
+                for name in &read.wanted {
+                    mats.insert(name.clone(), self.library.get(name).cloned().unwrap_or_default());
+                }
+                said.insert("from_library".into(), json!(read.wanted));
+            }
         }
+        if !places.is_empty() {
+            let objects = v.get("objects").and_then(Value::as_array).ok_or("objects is not a list")?;
+            let count = objects.len();
+            // what is placed on a part ("bookcase/middle shelf") is measured
+            // by the part alone, compiled after the scene's own objects
+            let mut parts: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut orders = Vec::new();
+            for (top, p) in places {
+                let mut find = |r: &Value| {
+                    let (t, sub) = find_part(objects, Some(r))?;
+                    if sub.is_empty() {
+                        return Ok(t);
+                    }
+                    let k = parts.iter().position(|p| *p == (t, sub.clone()));
+                    Ok(count + k.unwrap_or_else(|| {
+                        parts.push((t, sub));
+                        parts.len() - 1
+                    }))
+                };
+                orders.push((top, place::read(&p, &mut find).map_err(|e| format!("{}: {e}", look::name_of(objects, top)))?));
+            }
+            let mut with = v.clone();
+            if let Some(o) = with.get_mut("objects").and_then(Value::as_array_mut) {
+                o.extend(parts.iter().map(|(t, sub)| parts_alone(&objects[*t], &[sub])));
+            }
+            let s = self.compiler()(&with, &mut self.cache)?;
+            let mut solids = Solids::with_parts(&s, count, parts.iter().map(|p| p.0).collect());
+            let name = |i: usize| i.checked_sub(count).map_or_else(|| look::name_of(objects, i), |k| look::part_name(&v, &parts[k]));
+            // (the window stands still for it: what a tree of a thousand
+            // surfaces stands on is found about, and that is said)
+            let end = Instant::now() + PLACE_ALL;
+            let mut about = Vec::new();
+            for (top, p) in &orders {
+                solids.until = Some(end.min(Instant::now() + PLACE_ONE));
+                if !place::put(&mut solids, *top, p, objects[*top].get("position").is_some(), &name).map_err(|e| format!("{e}\n(nothing was changed)"))? {
+                    about.push(name(*top));
+                }
+            }
+            if !about.is_empty() {
+                said.insert("placed_about".into(), json!(format!("{}: no time to measure it whole here, so it may float or have sunk in (check_scene says)", about.join(", "))));
+            }
+            let to: Vec<(usize, Value)> = orders.iter().map(|&(top, _)| (top, place::moved(&objects[top], solids.moved(top)))).collect();
+            for (top, to) in to {
+                v["objects"][top]["position"] = to;
+            }
+        }
+        self.edit(|d| {
+            *d = v;
+            Ok(())
+        })?;
+        Ok(said.into())
     }
 
     fn cmd_add(&mut self, a: &Value) -> Result<Value, String> {
@@ -582,47 +759,217 @@ impl App {
         if !node.is_object() {
             return Err("the node must be a JSON object".into());
         }
-        self.edit(|v| {
-            let objs = v.as_object_mut().ok_or("the scene is not an object")?.entry("objects").or_insert_with(|| json!([]));
-            objs.as_array_mut().ok_or("objects is not a list")?.push(node);
-            Ok(())
-        })?;
-        let top = self.doc.objects().len() - 1;
+        let top = self.doc.objects().len();
+        let placed = node.get("place").is_some();
+        let more = self.edit_objects(&[top], |v| add_to(v, vec![node]))?;
         self.sel = Selection::Node { top, sub: vec![] };
         // "drop": let it fall and settle with the physics
-        if a.get("drop").and_then(Value::as_bool) == Some(true)
-            && let Some(b) = physics::body_of(&self.doc.v, top)
-        {
+        let drop = a.get("drop").and_then(Value::as_bool) == Some(true);
+        if drop && let Some(b) = physics::body_of(&self.doc.v, top) {
             self.world.bodies.push(b);
         }
-        Ok(json!({"index": top, "name": doc::label(&self.doc.objects()[top])}))
+        let mut out = json!({"index": top, "name": if told(a) { look::name_in(&self.doc.v, top) } else { doc::label(&self.doc.objects()[top]) }});
+        if placed {
+            out["position"] = self.doc.objects()[top]["position"].clone();
+        }
+        // (one that falls is told of when it has landed)
+        if !drop {
+            out["tops"] = json!([top]);
+        }
+        merge(&mut out, &more)?;
+        Ok(out)
     }
 
+    /// Changes an object, a part of one, or ("updates") several at once.
     fn cmd_update(&mut self, a: &Value) -> Result<Value, String> {
-        let top = self.find_object(a.get("object"))?;
-        let set = a.get("set").cloned().unwrap_or(Value::Null);
-        let remove: Vec<String> = a.get("remove").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-        self.edit(|v| {
-            let n = v.get_mut("objects").and_then(|o| o.get_mut(top)).ok_or("the object went away")?;
-            merge(n, &set)?;
-            let n = n.as_object_mut().ok_or("the object is not a JSON object")?;
-            for k in &remove {
-                n.remove(k);
+        let many = a.get("updates").and_then(Value::as_array);
+        let list: Vec<&Value> = many.map_or_else(|| vec![a], |l| l.iter().collect());
+        if list.is_empty() {
+            return Err("updates: a list of {\"object\", \"set\", \"move\", \"turn\", \"place\", \"remove\"}".into());
+        }
+        let mut whole = Vec::new();
+        for u in &list {
+            const KNOWN: [&str; 9] = ["object", "set", "remove", "move", "turn", "place", "drop", "tell", "updates"];
+            // ("position" given beside "object" did nothing, and said nothing)
+            let other = u.as_object().ok_or("an update is a JSON object")?.keys().find(|k| !KNOWN.contains(&k.as_str()));
+            if let Some(k) = other.filter(|_| told(a) || many.is_some()) {
+                let hint = if doc_field(k) { format!("\"set\": {{\"{k}\": ...}}") } else { "it takes object, set, remove, move, turn, place and drop".into() };
+                return Err(format!("update_object has no '{k}': {hint}"));
+            }
+            let (top, sub) = self.find_part(u.get("object"))?;
+            if !sub.is_empty() && u.get("place").is_some_and(|p| !p.is_null()) {
+                return Err("place is for whole objects, not for a part of one (move takes a part along)".into());
+            }
+            whole.push((top, sub, *u));
+        }
+        let mut tops: Vec<usize> = Vec::new();
+        for (top, ..) in &whole {
+            if !tops.contains(top) {
+                tops.push(*top);
+            }
+        }
+        let more = self.edit_objects(&tops, |v| {
+            let objects = v.get_mut("objects").and_then(Value::as_array_mut).ok_or("objects is not a list")?;
+            for (top, sub, u) in &whole {
+                let n = sub.iter().try_fold(objects.get_mut(*top).ok_or("the object went away")?, |n, &k| doc::child_mut(n, k)).ok_or("the part went away")?;
+                change_node(n, u)?;
             }
             Ok(())
         })?;
         // it is where it was put: no longer falling, and the waves leave it be
-        if let Some(i) = self.world.find(top) {
-            self.world.bodies.swap_remove(i);
+        for &top in &tops {
+            if let Some(i) = self.world.find(top) {
+                self.world.bodies.swap_remove(i);
+            }
+            self.placed.0.insert(top);
         }
-        self.placed.0.insert(top);
-        if a.get("drop").and_then(Value::as_bool) == Some(true) {
-            self.placed.0.remove(&top);
-            if let Some(b) = physics::body_of(&self.doc.v, top) {
-                self.world.bodies.push(b);
+        let mut falls = Vec::new();
+        for (top, _, u) in &whole {
+            if u.get("drop").and_then(Value::as_bool) == Some(true) {
+                self.placed.0.remove(top);
+                falls.push(*top);
+                if let Some(b) = physics::body_of(&self.doc.v, *top) {
+                    self.world.bodies.push(b);
+                }
             }
         }
-        Ok(self.doc.objects()[top].clone())
+        if !told(a) && many.is_none() {
+            return Ok(self.doc.objects()[tops[0]].clone());
+        }
+        // (short: where it is now, not all it is made of)
+        let short = |top: usize| {
+            let n = &self.doc.objects()[top];
+            let mut o = Map::new();
+            o.insert("index".into(), top.into());
+            o.insert("name".into(), look::name_in(&self.doc.v, top).into());
+            for k in ["position", "rotation"] {
+                if let Some(x) = n.get(k) {
+                    o.insert(k.into(), x.clone());
+                }
+            }
+            Value::Object(o)
+        };
+        let mut out = if many.is_some() { json!({ "updated": tops.iter().map(|&t| short(t)).collect::<Vec<_>>() }) } else { short(tops[0]) };
+        out["tops"] = json!(tops.iter().filter(|t| !falls.contains(t)).collect::<Vec<_>>());
+        merge(&mut out, &more)?;
+        Ok(out)
+    }
+
+    /// The scene as it is, to be looked at aside: whole, whatever the view
+    /// shows of it.
+    fn now_whole(&self) -> look::Now {
+        let copies = self.emitters.particles.iter().map(|p| p.id).zip(self.emitters.nodes()).collect();
+        look::Now { scene: self.scene.clone(), doc: self.doc.v.clone(), flames: self.cache.full_flames(), copies, settings: self.settings }
+    }
+
+    /// A screenshot from elsewhere, or the check: asked of the thread that
+    /// answers them (look.rs).
+    fn answer_aside(&mut self, q: Request) {
+        let a = &q.args;
+        let of = |k: &str| -> Result<Vec<look::Part>, String> {
+            match a.get(k) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::Array(l)) => l.iter().map(|r| self.find_part(Some(r))).collect(),
+                r => Ok(vec![self.find_part(r)?]),
+            }
+        };
+        // whole objects, and parts of some
+        let sort = |l: Vec<look::Part>| -> (Vec<usize>, Vec<look::Part>) {
+            let (whole, parts): (Vec<_>, Vec<_>) = l.into_iter().partition(|p| p.1.is_empty());
+            (whole.into_iter().map(|p| p.0).collect(), parts)
+        };
+        let secs = |d: f64| Duration::from_secs_f64(a.get("timeout").and_then(Value::as_f64).unwrap_or(d).clamp(0.5, 110.0));
+        let of_all = || -> Result<Vec<look::Part>, String> {
+            let mut l = of("object")?;
+            l.extend(of("objects")?);
+            Ok(l)
+        };
+        if q.cmd == "check" {
+            match of_all() {
+                Ok(of) => {
+                    // (a part stands as its object does)
+                    let mut of: Vec<usize> = of.into_iter().map(|p| p.0).collect();
+                    of.sort_unstable();
+                    of.dedup();
+                    let ask = check::Ask { of, within: secs(8.0), cam: self.cam };
+                    let now = self.now_whole();
+                    self.look_aside.get_or_insert_with(look::Aside::new).check(now, ask, q.reply);
+                }
+                Err(e) => {
+                    let _ = q.reply.send(Err(e));
+                }
+            }
+            return;
+        }
+        let ask = (|| -> Result<look::Look, String> {
+            let ((of, parts), (hide, hide_parts)) = (sort(of_all()?), sort(of("hide")?));
+            let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
+            let v3 = |k: &str| a.get(k).and_then(doc::as_vec3).map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
+            let alone = flag("alone");
+            if alone && of.is_empty() && parts.is_empty() {
+                return Err("alone: which object?".into());
+            }
+            let mut eyes = Vec::new();
+            for v in match a.get("views") {
+                Some(Value::Array(l)) => l.clone(),
+                Some(v @ (Value::String(_) | Value::Number(_))) => vec![v.clone()],
+                Some(Value::Bool(true)) => look::SHEET.map(Value::from).to_vec(),
+                _ => Vec::new(),
+            } {
+                let name = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                eyes.push(if name.eq_ignore_ascii_case("camera") {
+                    look::Eye::From(self.cam, "the user's camera".into())
+                } else if let Some(s) = look::SIDES.iter().find(|s| s.name == name.to_lowercase()) {
+                    look::Eye::Side(s)
+                } else if let Some(v) = self.scene.view(&name) {
+                    look::Eye::From(v.camera(), format!("saved view {}", v.name))
+                } else {
+                    let known = look::SIDES.iter().map(|s| s.name).chain(["camera"]).chain(self.scene.views.iter().map(|v| v.name.as_str()));
+                    return Err(format!("no view '{name}': {}", known.collect::<Vec<_>>().join(", ")));
+                });
+            }
+            let fov = a.get("fov_degrees").and_then(Value::as_f64).map(|f| (f as f32).clamp(5.0, 150.0));
+            if a.get("position").is_some() || a.get("look_at").is_some() || (fov.is_some() && eyes.is_empty()) {
+                let mut c = self.cam;
+                if let Some(p) = a.get("position").and_then(doc::as_vec3) {
+                    c.set_exact(p);
+                }
+                let at = v3("look_at").or_else(|| {
+                    a.get("position")?;
+                    let s = Solids::new(&self.scene, self.doc.objects().len());
+                    let of: Vec<usize> = of.iter().copied().chain(parts.iter().map(|p| p.0)).collect();
+                    if of.is_empty() { look::everything(&s, self.doc.objects().len()).1.map(|b| b.center()) } else { of.iter().filter_map(|&i| s.bounds(i)).reduce(|a, b| a.union(b)).map(|b| b.center()) }
+                });
+                if let Some(at) = at {
+                    let d = (at - c.pos).normalize();
+                    if d.is_finite() {
+                        (c.pitch, c.yaw) = (d.y.clamp(-1.0, 1.0).asin(), (-d.x).atan2(-d.z));
+                    }
+                }
+                c.fov = fov.unwrap_or(50.0);
+                eyes.insert(0, look::Eye::From(c, "from there".into()));
+            }
+            if eyes.is_empty() {
+                let of = if of.is_empty() && parts.is_empty() && (!(hide.is_empty() && hide_parts.is_empty()) || a.get("height").is_some()) { vec!["camera"] } else { look::SHEET.to_vec() };
+                eyes = of.into_iter().map(|n| look::SIDES.iter().find(|s| s.name == n).map_or_else(|| look::Eye::From(self.cam, "the user's camera".into()), look::Eye::Side)).collect();
+            }
+            if eyes.len() > look::MOST_VIEWS {
+                return Err(format!("{} views: {} at most", eyes.len(), look::MOST_VIEWS));
+            }
+            let width = a.get("width").and_then(Value::as_u64).unwrap_or(if eyes.len() > 1 { 960 } else { 640 }).clamp(64, 1920) as usize;
+            let height = a.get("height").and_then(Value::as_u64).map(|h| h.clamp(64, 1920) as usize);
+            let samples = a.get("samples").and_then(Value::as_u64).unwrap_or(4).clamp(1, 256) as u32;
+            Ok(look::Look { eyes, of, parts, alone, hide, hide_parts, light: flag("light"), width, height, samples, within: secs(20.0) })
+        })();
+        match ask {
+            Ok(l) => {
+                let now = self.now_whole();
+                self.look_aside.get_or_insert_with(look::Aside::new).look(now, l, q.reply);
+            }
+            Err(e) => {
+                let _ = q.reply.send(Err(e));
+            }
+        }
     }
 
     fn cmd_camera(&mut self, a: &Value) -> Result<Value, String> {
@@ -813,17 +1160,77 @@ impl App {
     fn cmd_raycast(&mut self, a: &Value) -> Result<Value, String> {
         let v3 = |k: &str| a.get(k).and_then(doc::as_vec3).map(|p| Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32));
         let num = |k: &str| a.get(k).and_then(Value::as_f64).map(|v| v as f32);
+        let many = a.get("points").filter(|p| !p.is_null());
+        let only = a.get("object").filter(|o| !o.is_null());
+        if many.is_some() || only.is_some() {
+            return self.heights(many, only, num("x").zip(num("z")));
+        }
         // straight down onto (x, z), or along a ray
         let (o, d) = match (num("x"), num("z"), v3("origin"), v3("direction")) {
             (Some(x), Some(z), _, _) => (Vec3::new(x, 900.0, z), Vec3::new(0.0, -1.0, 0.0)),
             (_, _, Some(o), Some(d)) => (o, d.normalize()),
-            _ => return Err("give x and z (the ground below), or origin and direction".into()),
+            _ => return Err("give x and z (the ground below), points, or origin and direction".into()),
         };
+        let Some(p) = self.cast(o, d) else { return Ok(json!({"hit": false})) };
+        let ob = self.scene.objects.get(p.object as usize);
+        Ok(json!({
+            "hit": true,
+            "point": p.point.to_array(),
+            "normal": p.normal.to_array(),
+            "distance": p.t,
+            "object": ob.map(|o| o.doc_index),
+            "object_name": ob.and_then(|o| self.doc.objects().get(o.doc_index)).map(doc::label),
+        }))
+    }
+
+    /// The heights at many places in one answer: of whatever is highest there,
+    /// and what that is; or of one object, whatever is over it.
+    fn heights(&self, many: Option<&Value>, only: Option<&Value>, one: Option<(f32, f32)>) -> Result<Value, String> {
+        const MOST: usize = 200;
+        let at: Vec<[f32; 2]> = match many {
+            Some(p) => {
+                let two = |p: &Value| p.as_array().filter(|p| p.len() == 2).and_then(|p| Some([p[0].as_f64()? as f32, p[1].as_f64()? as f32]));
+                p.as_array().and_then(|l| l.iter().map(two).collect()).ok_or("points: a list of [x, z]")?
+            }
+            None => vec![one.map(|(x, z)| [x, z]).ok_or("object: at which x and z, or points?")?],
+        };
+        if at.is_empty() || at.len() > MOST {
+            return Err(format!("{} points: 1 to {MOST}", at.len()));
+        }
+        let y = |h: Option<f32>| h.map(|h| (h as f64 * 1e4).round() / 1e4 + 0.0);
+        let end = Instant::now() + RAYS_ALL;
+        let short = |got: usize| if got < at.len() { Err(format!("no time here for more than {got} of the {} points: ask for so many at once", at.len())) } else { Ok(()) };
+        let objs = self.doc.objects();
+        if only.is_some() {
+            let i = find(objs, only)?;
+            let mut s = Solids::new(&self.scene, objs.len());
+            s.until = Some(end);
+            if !s.solid(i) {
+                return Err(format!("{}: nothing solid of it", look::name_of(objs, i)));
+            }
+            let heights: Vec<Option<f64>> = s.heights(i, &at).into_iter().map(y).collect();
+            short(heights.len())?;
+            return Ok(json!({ "object": look::name_of(objs, i), "heights": heights }));
+        }
+        let hits: Vec<Option<Pick>> = at.iter().enumerate().take_while(|(i, _)| *i == 0 || Instant::now() < end).map(|(_, p)| self.cast(Vec3::new(p[0], 900.0, p[1]), Vec3::new(0.0, -1.0, 0.0))).collect();
+        short(hits.len())?;
+        let names: Vec<Option<String>> = hits.iter().map(|p| self.scene.objects.get(p.as_ref()?.object as usize).map(|o| look::name_of(objs, o.doc_index))).collect();
+        let mut out = json!({ "heights": hits.iter().map(|p| y(p.as_ref().map(|p| p.point.y))).collect::<Vec<_>>() });
+        // (all on one, as a rule the ground: its name once)
+        match &names[0] {
+            Some(n) if names.iter().all(|m| m.as_ref() == Some(n)) => out["object"] = json!(n),
+            _ => out["objects"] = json!(names),
+        }
+        Ok(out)
+    }
+
+    /// What a ray hits first, however far off.
+    fn cast(&self, o: Vec3, d: Vec3) -> Option<Pick> {
         // (as the still view sees it: its fractal detail is the whole
         // frame's. The moving view's coarser one made the answer depend on
         // whether an edit had just been made: a tenth of a millimetre here)
         let c = self.still_cam();
-        let Some(mut p) = pick_ray(&self.scene, &c, &self.settings, o, d) else { return Ok(json!({"hit": false})) };
+        let mut p = pick_ray(&self.scene, &c, &self.settings, o, d)?;
         // (a march stops within a pixel's footprint of a surface, as seen from
         // where the ray began: from 900 m up, 8 cm off on a fractal. Begun
         // again a little short of the hit, twice, it lands within a micrometre;
@@ -838,20 +1245,13 @@ impl App {
             (from, leg) = (s, q.t);
             p = Pick { t: s + q.t, ..q };
         }
-        let ob = self.scene.objects.get(p.object as usize);
-        Ok(json!({
-            "hit": true,
-            "point": p.point.to_array(),
-            "normal": p.normal.to_array(),
-            "distance": p.t,
-            "object": ob.map(|o| o.doc_index),
-            "object_name": ob.and_then(|o| self.doc.objects().get(o.doc_index)).map(doc::label),
-        }))
+        Some(p)
     }
 }
 
 /// Merges `set` into `v`: its keys replace v's (an object merges into an
-/// object), and a null removes the key.
+/// object, but a material, and a "child" given with its type, replace the one
+/// there), and a null removes the key.
 fn merge(v: &mut Value, set: &Value) -> Result<(), String> {
     let Some(set) = set.as_object() else {
         return if set.is_null() { Ok(()) } else { Err("\"set\" must be a JSON object".into()) };
@@ -862,7 +1262,7 @@ fn merge(v: &mut Value, set: &Value) -> Result<(), String> {
             (_, Value::Null) => {
                 v.remove(k);
             }
-            (Some(old @ Value::Object(_)), Value::Object(_)) if k != "material" && k != "child" => merge(old, x)?,
+            (Some(old @ Value::Object(_)), Value::Object(_)) if k != "material" && (k != "child" || x.get("type").is_none()) => merge(old, x)?,
             _ => {
                 v.insert(k.clone(), x.clone());
             }
@@ -871,32 +1271,127 @@ fn merge(v: &mut Value, set: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// The scene format, for building objects: every shape type with its fields
-/// and an example, the fields every object has, and the material fields.
-fn describe() -> Value {
-    let shapes: Vec<Value> = schema::shapes()
-        .iter()
-        .map(|s| {
-            json!({
-                "type": s.ty,
-                "category": s.category,
-                "description": s.desc,
-                "example": serde_json::from_str::<Value>(s.new).unwrap_or(Value::Null),
-                "fields": s.fields.iter().map(|(k, d)| (k.to_string(), Value::from(*d))).collect::<Map<_, _>>(),
+/// How long the window may stand still to find where an object is to be
+/// put, and all those of one call (as Set down may).
+const PLACE_ONE: Duration = Duration::from_millis(250);
+const PLACE_ALL: Duration = Duration::from_secs(2);
+/// And for the heights at many points.
+const RAYS_ALL: Duration = Duration::from_secs(1);
+
+/// What a screenshot is asked with when it is to be from elsewhere.
+/// (Or of a height: the window has a shape of its own.)
+const ASIDE: [&str; 10] = ["views", "object", "objects", "position", "look_at", "fov_degrees", "alone", "hide", "light", "height"];
+
+/// Whether the one who asks reads the answer (`ray mcp`): it is then short,
+/// and says how what was changed stands. A program on the socket, which
+/// may ask many times a second, has the answers it always had.
+fn told(a: &Value) -> bool {
+    a.get("tell").and_then(Value::as_bool) == Some(true)
+}
+
+/// The answer to a change of settings: all of them, or to a reader those it
+/// set (all where it set none), each where it is in the whole answer.
+fn what_was_set(a: &Value, all: Value) -> Value {
+    match a.get("set").and_then(Value::as_object) {
+        Some(set) if told(a) && !set.is_empty() => Value::Object(set.keys().filter_map(|k| Some((k.clone(), all.get(k)?.clone()))).collect()),
+        _ => all,
+    }
+}
+
+/// Whether a node may have such a field.
+fn doc_field(k: &str) -> bool {
+    super::schema::shapes().iter().any(|s| s.fields.iter().any(|f| f.0 == k)) || super::schema::COMMON.iter().any(|f| f.0 == k)
+}
+
+/// Adds nodes to a document.
+fn add_to(v: &mut Value, nodes: Vec<Value>) -> Result<(), String> {
+    let objs = v.as_object_mut().ok_or("the scene is not an object")?.entry("objects").or_insert_with(|| json!([]));
+    objs.as_array_mut().ok_or("objects is not a list")?.extend(nodes);
+    Ok(())
+}
+
+/// One update of a node: its fields set and removed; then moved, turned
+/// about the upright axis, and its "place" noted (`edit_objects` takes it).
+fn change_node(n: &mut Value, u: &Value) -> Result<(), String> {
+    merge(n, u.get("set").unwrap_or(&Value::Null))?;
+    let o = n.as_object_mut().ok_or("the object is not a JSON object")?;
+    for k in u.get("remove").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        o.remove(k);
+    }
+    let v3 = |o: &Map<String, Value>, k: &str| o.get(k).and_then(doc::as_vec3).unwrap_or([0.0; 3]);
+    if let Some(m) = u.get("move").filter(|m| !m.is_null()) {
+        let m = doc::as_vec3(m).ok_or("move: [x, y, z] in metres")?;
+        let p = v3(o, "position");
+        o.insert("position".into(), doc::vec3([p[0] + m[0], p[1] + m[1], p[2] + m[2]]));
+    }
+    if let Some(t) = u.get("turn").filter(|t| !t.is_null()) {
+        let t = t.as_f64().ok_or("turn: degrees about the y axis")?;
+        let was = v3(o, "rotation");
+        // (upright, or tipped about one axis: the angles as they were
+        // written, one of them changed)
+        let r = if was[2] == 0.0 {
+            [was[0], (was[1] + t + 180.0).rem_euclid(360.0) - 180.0, 0.0]
+        } else {
+            Mat3::euler_deg([0.0, t as f32, 0.0]).mul(Mat3::euler_deg(was.map(|v| v as f32))).to_euler_deg().map(|v| (v as f64 * 100.0).round() / 100.0)
+        };
+        o.insert("rotation".into(), doc::vec3(r));
+    }
+    if let Some(p) = u.get("place") {
+        o.insert("place".into(), p.clone());
+    }
+    Ok(())
+}
+
+/// An object of a list by index, or by name (exact, then ignoring case);
+/// "apple #15", as answers call one of several with that name (`name_of`), or
+/// "box #3", one without; or its index as text.
+fn find(objs: &[Value], r: Option<&Value>) -> Result<usize, String> {
+    match r {
+        Some(Value::Number(n)) => n.as_u64().map(|i| i as usize).filter(|&i| i < objs.len()).ok_or(format!("no object {n} (there are {})", objs.len())),
+        Some(Value::String(s)) => {
+            let by = |f: &dyn Fn(&str) -> bool| objs.iter().position(|n| f(&doc::label(n)) || n.get("name").and_then(Value::as_str).is_some_and(f));
+            let numbered = || {
+                let (name, i) = s.rsplit_once('#')?;
+                let (name, i) = (name.trim(), i.trim().parse::<usize>().ok()?);
+                let n = objs.get(i)?;
+                ["name", "type"].iter().any(|k| n.get(*k).and_then(Value::as_str).is_some_and(|t| t.trim().eq_ignore_ascii_case(name))).then_some(i)
+            };
+            let index = || s.trim().parse::<usize>().ok().filter(|&i| i < objs.len());
+            by(&|l: &str| l == s).or_else(|| by(&|l: &str| l.eq_ignore_ascii_case(s))).or_else(numbered).or_else(index).ok_or_else(|| {
+                let names = objs.iter().filter_map(|n| n.get("name").and_then(Value::as_str));
+                format!("no object named '{s}'{}", words::nearest(s, names).map_or(String::new(), |n| format!(" (did you mean '{n}'?)")))
             })
-        })
-        .collect();
-    json!({
-        "conventions": "Units are metres; y is up. A scene object is a JSON node with a \"type\". Its \"position\" [x,y,z] places its origin (shapes are centred on it; a cylinder or box spans height/2 above and below). \"rotation\" is [x,y,z] in degrees, applied x first, then y, then z. \"scale\" is uniform. Build compound objects (a vehicle, a house) as one \"union\" node with \"children\": each child has its own position/rotation relative to the union, and the whole moves as one body. \"smooth\" on a union blends children; leave it 0 for hard joins. \"difference\" carves later children out of the first. NURBS surfaces (\"nurbs\", \"revolve\") are exact and smooth but top-level only: they cannot be children of a union. Materials: \"material\" is a scene material's name or a full material object.",
-        "shapes": shapes,
-        "object_fields": schema::COMMON.iter().map(|(k, d)| (k.to_string(), Value::from(*d))).collect::<Map<_, _>>(),
-        "material_fields": schema::MATERIAL.iter().map(|(k, d)| (k.to_string(), Value::from(*d))).collect::<Map<_, _>>(),
-        "environment_fields": schema::ENVIRONMENT.iter().map(|(k, d)| (k.to_string(), Value::from(*d))).collect::<Map<_, _>>(),
-    })
+        }
+        _ => Err("give \"object\" as an index or a name".into()),
+    }
+}
+
+/// An object, or a part of one by its path: "cart/left wheel", "cart/3" (an
+/// object that has such a name itself comes first).
+fn find_part(objs: &[Value], r: Option<&Value>) -> Result<(usize, Vec<usize>), String> {
+    let whole = find(objs, r);
+    let Some((first, rest)) = r.and_then(Value::as_str).filter(|_| whole.is_err()).and_then(|s| s.split_once('/')) else { return whole.map(|t| (t, vec![])) };
+    let top = find(objs, Some(&first.into()))?;
+    let mut n = &objs[top];
+    let mut sub = Vec::new();
+    let mut path = first.to_string();
+    for part in rest.split('/') {
+        let kids = doc::children(n);
+        let named = |f: &dyn Fn(&str) -> bool| kids.iter().position(|k| k.get("name").and_then(Value::as_str).is_some_and(f));
+        let i = named(&|k| k == part).or_else(|| named(&|k| k.eq_ignore_ascii_case(part))).or_else(|| part.parse().ok().filter(|&i: &usize| i < kids.len())).or_else(|| (kids.len() == 1 && ["child", "emit"].contains(&part)).then_some(0));
+        let Some(i) = i else {
+            let parts: Vec<String> = kids.iter().enumerate().take(30).map(|(i, k)| words::part_name(k, i)).collect();
+            return Err(format!("{path} has no part '{part}'{}", if parts.is_empty() { " (nor any)".into() } else { format!(": {}", parts.join(", ")) }));
+        };
+        sub.push(i);
+        path += &format!("/{part}");
+        n = kids[i];
+    }
+    Ok((top, sub))
 }
 
 /// The image `width` wide (no wider than it is), as PNG bytes.
-fn png_of(img: &eframe::egui::ColorImage, width: usize) -> Result<(Vec<u8>, usize, usize), String> {
+pub(super) fn png_of(img: &eframe::egui::ColorImage, width: usize) -> Result<(Vec<u8>, usize, usize), String> {
     let [sw, sh] = img.size;
     let (w, h) = if sw > width { (width, (sh * width / sw).max(1)) } else { (sw, sh) };
     let mut rgb = Vec::with_capacity(w * h * 3);
@@ -929,7 +1424,7 @@ fn png_of(img: &eframe::egui::ColorImage, width: usize) -> Result<(Vec<u8>, usiz
     Ok((out, w, h))
 }
 
-fn base64(data: &[u8]) -> String {
+pub(super) fn base64(data: &[u8]) -> String {
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
@@ -943,4 +1438,102 @@ fn base64(data: &[u8]) -> String {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cart() -> Vec<Value> {
+        let v = json!([
+            { "type": "box", "name": "bed" },
+            { "type": "union", "name": "Cart", "children": [
+                { "type": "box", "name": "bed" },
+                { "type": "mirror", "axes": "x", "child": { "type": "cylinder", "name": "wheel" } },
+                { "type": "sphere" }
+            ] },
+            { "type": "box", "name": "a/b" }
+        ]);
+        v.as_array().unwrap().clone()
+    }
+
+    /// A part by the names on the way to it, or their numbers; what a name
+    /// was near to, and what parts there are, where there is none such.
+    #[test]
+    fn objects_and_parts_by_name() {
+        let o = cart();
+        let f = |r: Value| find_part(&o, Some(&r));
+        assert_eq!(f(json!("bed")).unwrap(), (0, vec![]));
+        assert_eq!(f(json!("cart")).unwrap(), (1, vec![]));
+        assert_eq!(f(json!(1)).unwrap(), (1, vec![]));
+        assert_eq!(f(json!("cart/bed")).unwrap(), (1, vec![0]));
+        assert_eq!(f(json!("Cart/1/wheel")).unwrap(), (1, vec![1, 0]));
+        assert_eq!(f(json!("Cart/1/child")).unwrap(), (1, vec![1, 0]));
+        assert_eq!(f(json!("1/2")).unwrap(), (1, vec![2]));
+        // (a name with a stroke in it is a name)
+        assert_eq!(f(json!("a/b")).unwrap(), (2, vec![]));
+        assert_eq!(f(json!("cart/axle")).unwrap_err(), "cart has no part 'axle': bed, 1, 2");
+        assert_eq!(f(json!("card")).unwrap_err(), "no object named 'card' (did you mean 'Cart'?)");
+        assert!(f(json!(9)).unwrap_err().contains("no object 9"));
+        assert!(find_part(&o, None).is_err());
+    }
+
+    /// Moved from where it is, turned as seen from above however it lies.
+    #[test]
+    fn a_node_moved_and_turned() {
+        let mut n = json!({ "type": "box", "position": [1, 2, 3], "rotation": [90, 170, 0], "radius": 1 });
+        change_node(&mut n, &json!({ "set": { "name": "x" }, "move": [0, -0.5, 0.25], "turn": 20, "remove": ["radius"], "place": { "on": true } })).unwrap();
+        assert_eq!(n, json!({ "type": "box", "name": "x", "position": [1.0, 1.5, 3.25], "rotation": [90.0, -170.0, 0.0], "place": { "on": true } }));
+        let mut n = json!({ "type": "box", "rotation": [10, 20, 30] });
+        change_node(&mut n, &json!({ "turn": 90 })).unwrap();
+        let turned = Mat3::euler_deg([0.0, 90.0, 0.0]).mul(Mat3::euler_deg([10.0, 20.0, 30.0]));
+        let is = Mat3::euler_deg(doc::as_vec3(&n["rotation"]).unwrap().map(|v| v as f32));
+        for v in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)] {
+            assert!((turned.apply(v) - is.apply(v)).length() < 1e-3);
+        }
+        assert!(change_node(&mut n, &json!({ "move": 3 })).is_err());
+        assert!(change_node(&mut n, &json!({ "turn": "left" })).is_err());
+    }
+
+    /// What is inside a mirror or a repeat is changed by its fields too; one
+    /// given whole, with its type, is another in its place, and so is a
+    /// material.
+    #[test]
+    fn a_child_is_changed_or_replaced() {
+        let posts = || json!({ "type": "mirror", "axes": "z", "material": { "color": [1, 0, 0], "roughness": 0.2 }, "child": { "type": "cylinder", "radius": 0.055, "height": 1.3, "position": [0, 0, 0.6] } });
+        let mut n = posts();
+        change_node(&mut n, &json!({ "set": { "child": { "height": 1.4, "position": [0, 0.05, 0.6] } } })).unwrap();
+        assert_eq!(n["child"], json!({ "type": "cylinder", "radius": 0.055, "height": 1.4, "position": [0, 0.05, 0.6] }));
+        let mut n = posts();
+        change_node(&mut n, &json!({ "set": { "child": { "type": "box" }, "material": { "color": [0, 1, 0] } } })).unwrap();
+        assert_eq!((&n["child"], &n["material"]), (&json!({ "type": "box" }), &json!({ "color": [0, 1, 0] })));
+    }
+
+    /// Several of one name are told apart by their index, in the words the
+    /// answers use; a number is a name first, then an index, alone and before
+    /// a part.
+    #[test]
+    fn one_of_several_by_name_and_index() {
+        let v = json!([
+            { "type": "box", "name": "floor" },
+            { "type": "sphere", "name": "apple" },
+            { "type": "sphere", "name": "Apple" },
+            { "type": "box" },
+            { "type": "union", "name": "1", "children": [{ "type": "box", "name": "top" }] }
+        ]);
+        let o = v.as_array().unwrap();
+        let f = |r: &str| find_part(o, Some(&json!(r)));
+        assert_eq!((0..5).map(|i| look::name_of(o, i)).collect::<Vec<_>>(), ["floor", "apple #1", "Apple #2", "box #3", "1"]);
+        for i in 0..5 {
+            assert_eq!(f(&look::name_of(o, i)).unwrap(), (i, vec![]), "{}", look::name_of(o, i));
+        }
+        assert_eq!(f("apple").unwrap().0, 1);
+        assert_eq!(f("Apple").unwrap().0, 2);
+        assert_eq!(f("sphere #2").unwrap().0, 2);
+        assert_eq!(f("1/top").unwrap(), (4, vec![0]));
+        assert_eq!(f("4/top").unwrap(), (4, vec![0]));
+        assert_eq!(f("2").unwrap().0, 2);
+        // (the list has changed since: it is another object now)
+        assert!(f("apple #3").is_err() && f("apple #9").is_err() && f("9").is_err());
+    }
 }
