@@ -537,11 +537,11 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             let at = one - smoothstep(0.0, gap, (f2 - f1) * sharp);
             // (the difference of the two distances changes faster than the point moves)
             let v = w * 1.5;
-            let t = over(at, line(f2 - f1, c, v), (v / c - 0.5).clamp(0.0, 1.0));
-            // (lines so soft that they fill the cells: a wide pixel reaches
-            // over the cell's middle to the next one, and they go the sooner)
-            let kt = shown(w * ((c - 0.05).max(F8::zero()) * 10.0 + 1.0), 0.7);
-            (to_mean(t, kt), if kind == tex::CRACKS { one } else { over(mean.1, id * 0.5 + 0.75, k) })
+            // (not for lines so soft that they fill the cells: a wide pixel
+            // reaches over a cell's middle to the next one, which `line` knows
+            // nothing of, and points do for what is as smooth as that)
+            let t = over(at, line(f2 - f1, c, v), (v / c - 0.5).clamp(0.0, 1.0) * (one - ramp(c, 0.05, 0.15)));
+            (to_mean(t, k), if kind == tex::CRACKS { one } else { over(mean.1, id * 0.5 + 0.75, k) })
         }
         tex::SPOTS => {
             let w = warped_foot(foot, warp);
@@ -590,11 +590,15 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             let still = shown(cycles, 1.0);
             let tau = core::f32::consts::TAU;
             let slope = one / ((one / (gain * gain) + lost.min(one) * tau) * (lost - 1.0).max(F8::zero()).exp()).sqrt();
-            let mean = over(F8::splat(0.5), (turn * tau).sin().mul_add(slope, F8::splat(0.5)).saturate(), still);
+            let mean = (turn * tau).sin().mul_add(slope, F8::splat(0.5)).saturate() - 0.5;
             if !k.gt(F8::zero()).any() {
-                return (mean, one);
+                return (mean.mul_add(still, F8::splat(0.5)), one);
             }
-            (over(mean, eval(kind, q, n, warp, sharp).0, k), one)
+            // (of what `still` leaves, `k` is the points' and the rest the
+            // mean's: a sine nothing bends pales by `still` alone)
+            let t = eval(kind, q, n, warp, sharp).0;
+            let both = (t - 0.5).mul_add(k, mean.mul_add(still - k, F8::splat(0.5)));
+            (F8::select(k.ge(one), t, both), one)
         }
         tex::BRICKS => {
             let (u, v) = plane_uv(q, n);
@@ -993,6 +997,37 @@ mod tests {
         assert!(wrong.is_empty(), "{} faces: {wrong:#?}", wrong.len());
     }
 
+    /// The mean of `kind`'s points over a pixel `size` wide on its `face`: of
+    /// its blend and of its brightness.
+    fn covered(kind: i32, q: V8, warp: f32, sharp: f32, size: f32) -> (F8, F8) {
+        let n = face(kind);
+        let (mut t, mut shade) = (F8::zero(), F8::zero());
+        for i in 0..64 {
+            let at = |k: i32| ((k as f32 + 0.5) / 8.0 - 0.5) * size;
+            let off = if n == UP { Vec3::new(at(i % 8), 0.0, at(i / 8)) } else { Vec3::new(at(i % 8), at(i / 8), 0.0) };
+            let (a, b) = eval(kind, q + off, V8::splat(n), F8::splat(warp), F8::splat(sharp));
+            (t, shade) = (t + a * (1.0 / 64.0), shade + b * (1.0 / 64.0));
+        }
+        (t, shade)
+    }
+
+    /// A sine that nothing bends, on a face it runs along, pales by the cycles
+    /// a pixel spans: half gone at a third of one, all of it at a half.
+    #[test]
+    fn stripes_pale_on_a_wall() {
+        for kind in [tex::STRIPES, tex::RIPPLES] {
+            let n = V8::splat(face(kind));
+            for (size, share) in [(0.25, 0.75), (1.0 / 3.0, 0.5), (0.4, 0.3), (0.5, 0.0)] {
+                for q in strewn(200) {
+                    let point = eval(kind, q, n, F8::zero(), F8::one()).0 - 0.5;
+                    let pixel = seen(kind, q, n, F8::zero(), F8::one(), &Foot::new(F8::splat(size), n, -n), averages(kind, 1.0)).0 - 0.5;
+                    let off = (pixel - point * share).abs().hmax();
+                    assert!(off < 0.002, "{}: a pixel of {size} cycles is off by {off:.3} from {share} of the contrast", name(kind));
+                }
+            }
+        }
+    }
+
     /// What pixels of a wall of windows see is near the mean of the points
     /// they cover, with soft edges as with hard ones: glass of a low sharpness
     /// went hard-edged while a window was still 25 pixels wide.
@@ -1005,18 +1040,13 @@ mod tests {
                 let (mut worst, mut worst_dim) = (0.0f32, 0.0f32);
                 let (mut sum, mut sum_dim, mut points) = (0.0, 0.0, 0.0);
                 for q in strewn(1500) {
-                    let eval = |q: V8| eval(tex::WINDOWS, q, n, F8::zero(), F8::splat(sharp));
-                    let (mut t, mut dim) = (F8::zero(), F8::zero());
-                    for i in 0..64 {
-                        let at = |k: i32| ((k as f32 + 0.5) / 8.0 - 0.5) * size;
-                        let (a, b) = eval(q + Vec3::new(at(i % 8), at(i / 8), 0.0));
-                        (t, dim) = (t + a * (1.0 / 64.0), dim + b * (1.0 / 64.0));
-                    }
+                    let (t, dim) = covered(tex::WINDOWS, q, 0.0, sharp, size);
+                    let point = eval(tex::WINDOWS, q, n, F8::zero(), F8::splat(sharp)).0;
                     let (a, b) = seen(tex::WINDOWS, q, n, F8::zero(), F8::splat(sharp), &Foot::new(F8::splat(size), n, -n), averages(tex::WINDOWS, sharp));
                     worst = worst.max((a - t).abs().hmax());
                     worst_dim = worst_dim.max((b - dim).abs().hmax());
                     (sum, sum_dim) = (sum + ((a - t) * (a - t)).hsum(), sum_dim + ((b - dim) * (b - dim)).hsum());
-                    points += ((eval(q).0 - t) * (eval(q).0 - t)).hsum();
+                    points += ((point - t) * (point - t)).hsum();
                 }
                 let rms = |s: f32| (s / 12000.0).sqrt();
                 println!("sharpness {sharp} pixel {size}: light off by {:.3} (rms), {worst:.2} at most (a point's by {:.3}); brightness by {:.3}, {worst_dim:.2}", rms(sum), rms(points), rms(sum_dim));
@@ -1028,8 +1058,9 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// Soft cells and cracks keep their mean at every distance between, and a
-    /// warp below 0 (which none of these patterns shows) does not keep them
+    /// Soft cells and cracks keep their mean at every distance between, each
+    /// pixel near the mean of what it covers (not by going flat), and a warp
+    /// below 0 (which none of these patterns shows) does not keep them
     /// from being filtered.
     #[test]
     fn soft_cells_and_odd_warps_are_filtered_too() {
@@ -1041,6 +1072,19 @@ mod tests {
                 println!("{:9} warp {warp} sharp {sharp}: {points:.3?}, by a pixel of {size} {part:.3?}", name(kind));
                 if (part[0] - points[0]).abs() > 0.04 {
                     wrong.push(format!("{} warp {warp} sharp {sharp}: {:.3}, by a pixel of {size} {:.3}", name(kind), points[0], part[0]));
+                }
+                if warp > 0.0 || !(0.1..0.5).contains(&size) {
+                    continue;
+                }
+                let n = V8::splat(UP);
+                let off = strewn(800).fold(0.0, |sum, q| {
+                    let d = seen(kind, q, n, F8::zero(), F8::splat(sharp), &Foot::new(F8::splat(size), n, -n), averages(kind, sharp)).0 - covered(kind, q, 0.0, sharp, size).0;
+                    sum + (d * d).hsum()
+                });
+                let off = (off / 6400.0).sqrt();
+                println!("{:9} sharp {sharp}: a pixel of {size} is off by {off:.3} from what it covers", name(kind));
+                if off > 0.155 {
+                    wrong.push(format!("{} sharp {sharp}: a pixel of {size} is off by {off:.3} from what it covers", name(kind)));
                 }
             }
         }

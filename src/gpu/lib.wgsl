@@ -2472,9 +2472,8 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             let dw = wide * 1.5;
             var t = 1.0 - sstep(0.0, gap, d * sharp);
             if (far) {
-                // (soft lines go the sooner)
-                let kt = shown(wide * (max(c - 0.05, 0.0) * 10.0 + 1.0), 0.7);
-                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0)), kt);
+                // (not for lines so soft that they fill the cells)
+                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0) * (1.0 - ramp01(c, 0.05, 0.15))), keep);
             }
             return vec2f(t, select(over(mean.y, v.z * 0.5 + 0.75, keep), 1.0, kind == 9u));
         }
@@ -2489,7 +2488,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             // stripes, waves, ripples: a sine, faded by the cycles a pixel
             // spans to its mean where it is in its cycle (render/pattern.rs)
             var k = 1.0;
-            var mean_t = 0.5;
+            var rest = 0.5;
             if (far) {
                 let wp = max(warp, 0.0);
                 var gain = sharp * 0.5;
@@ -2517,9 +2516,9 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
                 k = shown(length(vec2f(cycles, bend)), 1.0);
                 if (k < 1.0) {
                     let slope = 1.0 / sqrt((1.0 / (gain * gain) + min(lost, 1.0) * TAU) * exp(max(lost - 1.0, 0.0)));
-                    mean_t = over(0.5, clamp(sin(turn * TAU) * slope + 0.5, 0.0, 1.0), shown(cycles, 1.0));
+                    rest += (clamp(sin(turn * TAU) * slope + 0.5, 0.0, 1.0) - 0.5) * (shown(cycles, 1.0) - k);
                     if (k <= 0.0) {
-                        return vec2f(mean_t, 1.0);
+                        return vec2f(rest, 1.0);
                     }
                 }
             }
@@ -2536,7 +2535,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             } else {
                 t = clamp((sin((f * (warp * 0.5) + length(q.xz)) * TAU) * sharp) * 0.5 + 0.5, 0.0, 1.0);
             }
-            return vec2f(over(mean_t, t, k), 1.0);
+            return vec2f(select(rest + (t - 0.5) * k, t, k >= 1.0), 1.0);
         }
         case 12u: {
             let uv = plane_uv(q, n) * vec2f(1.0, 2.0);
