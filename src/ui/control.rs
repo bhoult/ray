@@ -344,7 +344,10 @@ impl App {
             }
             "save" => {
                 match a.get("path").and_then(Value::as_str) {
-                    Some(p) => self.save_as(p.into(), a.get("replace").and_then(Value::as_bool).unwrap_or(false))?,
+                    Some(p) => {
+                        let taken = self.untitled() && std::path::Path::new(p).exists();
+                        self.save_as(p.into(), a.get("replace").and_then(Value::as_bool).unwrap_or(false)).map_err(|e| if taken { format!("{e}, or, if that one is to go, with replace: true") } else { e })?
+                    }
                     None => self.save()?,
                 }
                 Ok(json!({"saved": self.path.display().to_string(), "dirty": self.doc.dirty}))
@@ -838,7 +841,7 @@ impl App {
                 Ok(of) => {
                     let ask = check::Ask { of, within: secs(8.0), cam: self.cam };
                     let now = self.now_whole();
-                    self.aside.get_or_insert_with(look::Aside::new).check(now, ask, q.reply);
+                    self.look_aside.get_or_insert_with(look::Aside::new).check(now, ask, q.reply);
                 }
                 Err(e) => {
                     let _ = q.reply.send(Err(e));
@@ -907,7 +910,7 @@ impl App {
         match ask {
             Ok(l) => {
                 let now = self.now_whole();
-                self.aside.get_or_insert_with(look::Aside::new).look(now, l, q.reply);
+                self.look_aside.get_or_insert_with(look::Aside::new).look(now, l, q.reply);
             }
             Err(e) => {
                 let _ = q.reply.send(Err(e));

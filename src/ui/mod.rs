@@ -991,7 +991,7 @@ pub struct App {
     waits: Vec<control::PendingWait>,
     /// draws the control socket's pictures from elsewhere (look.rs), from
     /// the first one asked for
-    aside: Option<look::Aside>,
+    look_aside: Option<look::Aside>,
     /// how the last one went: its file, or why it failed
     last_still: Option<Result<PathBuf, String>>,
     /// jobs posted to the render thread, and the one the shown image is of
@@ -1385,7 +1385,7 @@ impl App {
             still: None,
             still_waiters: Vec::new(),
             waits: Vec::new(),
-            aside: None,
+            look_aside: None,
             last_still: None,
             posted: 0,
             shown_serial: 0,

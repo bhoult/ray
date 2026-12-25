@@ -28,7 +28,7 @@ pub fn socket_path() -> PathBuf {
 /// (always before the assistant, where most of the rest is only fetched
 /// when it is looked for; Claude Code cuts it at 2,048 characters, or 4,096)
 const INSTRUCTIONS: &str = "Tools for the ray viewer, a real-time ray tracer of mesh-free scenes (distance shapes, NURBS, fractals, terrain, water) with physics. The user watches the same window.\n\
-Start: viewer_status (launch_viewer if none runs; run_command new_scene for an empty one), then describe_scene_format once before building: a page with the conventions, every shape, the materials and an example.\n\
+Start: viewer_status (launch_viewer if none runs), then run_command new_scene for an empty one (over unsaved edits it asks, in `said`: call it again at once, they are kept; it has no file until save_scene gives it a path); describe_scene_format once before building: a page with the conventions, every shape, the materials and an example.\n\
 Build: metres, y up, front is +z. Name everything. One add_objects call takes many nodes, a thing of several parts being one \"union\" of \"children\". Do not work out heights: give a node \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below), {\"against\": \"back wall\", \"gap\": 0.05}. Library materials go by name.\n\
 Read the answers: they say what an object touches and what floats or has sunk in, with the move that puts it right.\n\
 Look: screenshot with views, object or position is a picture from anywhere, or a sheet of several, that leaves the user's camera alone (set_camera moves it: once, at the end, for a good view of the result); with no arguments it is what the user sees. check_scene finds what a picture hides: small gaps, hidden, dark or burnt-out objects. Look and check once the main things stand, and again at the end.\n\
@@ -57,7 +57,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
     vec![
         (
             "viewer_status",
-            "Whether a viewer is running, and how it is: its scene file, unsaved_edits, kept_edits (unsaved edits an earlier run kept: run_command recover_unsaved_edits puts them back), object count, error, samples gathered, render_ms (gpu_ms, cpu_ms), falling_objects and moving, scene_moving (it moves by itself, an emitter or water: run_command pause holds it still), floor_beats (above 0: such a scene is drawn that many beats a frame), jobs (views rendered so far: it goes up while anything changes), selected, selection_outline (whether its outline shows), isolated (the one object the view shows: run_command isolate_selection), flame_drafts (fractal flames still showing as quick drafts), shader_builds, physics_behind (seconds the physics is behind the clock), gliding, recording and last_video, game (the walker, in game mode).",
+            "Whether a viewer is running, and how it is: its scene file, unsaved_edits, kept_edits (unsaved edits an earlier run kept: run_command 'recover unsaved edits' puts them back), object count, error, samples gathered, render_ms (gpu_ms, cpu_ms), falling_objects and moving, scene_moving (it moves by itself, an emitter or water: run_command pause holds it still), floor_beats (above 0: such a scene is drawn that many beats a frame), jobs (views rendered so far: it goes up while anything changes), selected, selection_outline (whether its outline shows), isolated (the one object the view shows: run_command isolate_selection), flame_drafts (fractal flames still showing as quick drafts), shader_builds, physics_behind (seconds the physics is behind the clock), gliding, recording and last_video, game (the walker, in game mode).",
             json!({"type": "object", "properties": {}}),
             "status",
         ),
@@ -230,14 +230,14 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
             json!({"type": "object", "properties": {"path": {"type": "string"}, "replace": {"type": "boolean"}}}),
             "save",
         ),
-        ("open_scene", "Open another scene file in the viewer (unsaved edits to the current one are lost). A screenshot the viewer saved (P / F12, or run_command screenshot: a PNG in the screenshots folder) opens too, as the moment it was taken: the scene with its edits then, the camera exactly, every render setting, and in game mode the walker at its height; the scene file it was taken of becomes the one edited (saving writes there).", json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}), "open"),
+        ("open_scene", "Open another scene file in the viewer. Unsaved edits of the scene left are kept in a file of their own (its kept_edits when it is opened again: run_command 'recover unsaved edits'); where they cannot be, it is not left, and the answer says why. A screenshot the viewer saved (P / F12, or run_command screenshot: a PNG in the screenshots folder) opens too, as the moment it was taken: the scene with its edits then, the camera exactly, every render setting, and in game mode the walker at its height; the scene file it was taken of becomes the one edited (saving writes there).", json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}), "open"),
         (
             "quick_save",
             "Keep everything as it is now in the viewer's quick save slot (F5; the quick save file in the viewer's Preferences, saves/quicksave.json by default; the reply's \"saved\" gives the path): the scene with its unsaved edits, the camera exactly where it is, every render setting. `ray <that file> -o shot.png` renders that view headless.",
             json!({"type": "object", "properties": {}}),
             "quick_save",
         ),
-        ("quick_load", "Back to the quick save (F9): its scene, camera and render settings (unsaved edits are lost).", json!({"type": "object", "properties": {}}), "quick_load"),
+        ("quick_load", "Back to the quick save (F9): its scene, camera and render settings. Unsaved edits are kept as open_scene keeps them.", json!({"type": "object", "properties": {}}), "quick_load"),
     ]
 }
 

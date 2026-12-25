@@ -296,6 +296,12 @@ reqs = [
     ("list_objects", {}),
     ("describe_scene_format", {}),
     ("describe_scene_format", {"about": ["torus", "materials"]}),
+    # (what the tools' texts say of a new scene: over unsaved edits it asks
+    # first, and it goes over no file that is there unless told to)
+    ("run_command", {"name": "new_scene"}),
+    ("run_command", {"name": "new_scene"}),
+    ("save_scene", {"path": f"{t}/build.json"}),
+    ("save_scene", {"path": f"{t}/build.json", "replace": True}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -696,6 +702,10 @@ except Exception:
     saved = []
 check(158, "with an object shown alone the file saved has the whole scene, none switched off", not err(158) and len(saved) == 3 and not any(o.get("disabled") for o in saved), f"{len(saved)} objects")
 check(159, "everything shows again", not err(159) and (data(159) or {}).get("isolated") is None)
+check(191, "a new scene asked for over unsaved edits says so, and to ask again", not err(191) and "again" in ((data(191) or {}).get("said") or "") and (data(191) or {}).get("file", "").endswith("build.json"), f"{(data(191) or {}).get('said')}")
+check(192, "asked again it is there", not err(192) and not (data(192) or {}).get("file", "").endswith("build.json"), f"{(data(192) or {}).get('file')}")
+check(193, "it is saved over no file that exists, and the answer says how to all the same", err(193) and "replace: true" in text(193), text(193))
+check(194, "which then does", not err(194) and (data(194) or {}).get("saved", "").endswith("build.json"), text(194)[:120])
 # building. The scene, the camera, the selection, the undo steps and the
 # samples the view has gathered, before and after four looks from elsewhere
 g165, g170 = data(165) or {}, data(170) or {}
