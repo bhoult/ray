@@ -62,7 +62,7 @@ pub struct Found<T> {
 /// hair off (the physics leaves up to two millimetres, a file's numbers are
 /// rounded) is not written anew.
 pub fn still(size: f32) -> f32 {
-    (size * 0.01).clamp(0.0, 0.001)
+    (size * 0.01).clamp(0.0, 0.0015)
 }
 
 // --- the parts of a thing, each in a box of its own
@@ -249,18 +249,18 @@ fn depth(ctx: &Ctx, regs: &mut Regs, i: usize, points: &[Vec3]) -> Vec<f32> {
     out
 }
 
-/// How far up out of object `i` each of `from` is, which are in it: infinity
-/// where that is not found.
-fn exit(ctx: &Ctx, regs: &mut Regs, i: usize, from: &[Vec3], fine: f32) -> Vec<f32> {
+/// How far out of object `i` each of `from` is, which are in it, straight up
+/// (`way` 1) or down (-1): infinity where that is not found.
+fn exit(ctx: &Ctx, regs: &mut Regs, i: usize, from: &[Vec3], way: f32, fine: f32) -> Vec<f32> {
     let o = &ctx.scene.objects[i];
     // (a ray from inside an exact shape meets it where it ends)
     if matches!(o.shape, Shape::Nurbs { .. } | Shape::Box { .. } | Shape::Sphere { .. }) {
-        return rays(ctx, regs, from, Vec3::Y, 1e7, &|k| k as usize == i);
+        return rays(ctx, regs, from, Vec3::Y * way, 1e7, &|k| k as usize == i);
     }
     let mut t = vec![0.0f32; from.len()];
     let mut left: Vec<usize> = (0..from.len()).collect();
     for _ in 0..400 {
-        let at: Vec<Vec3> = left.iter().map(|&k| from[k] + Vec3::Y * t[k]).collect();
+        let at: Vec<Vec3> = left.iter().map(|&k| from[k] + Vec3::Y * (way * t[k])).collect();
         let d = depth(ctx, regs, i, &at);
         let mut on = Vec::new();
         for (&k, d) in left.iter().zip(d) {
@@ -274,9 +274,10 @@ fn exit(ctx: &Ctx, regs: &mut Regs, i: usize, from: &[Vec3], fine: f32) -> Vec<f
             return t;
         }
     }
-    // (so deep, or so near a side of it: to the top of its box)
+    // (so deep, or so near a side of it: to the end of its box)
     for k in left {
-        t[k] = if o.aabb.max.y.is_finite() { (o.aabb.max.y - from[k].y).max(0.0) } else { t[k] };
+        let end = if way > 0.0 { o.aabb.max.y - from[k].y } else { from[k].y - o.aabb.min.y };
+        t[k] = if end.is_finite() { end.max(0.0) } else { t[k] };
     }
     t
 }
@@ -302,12 +303,13 @@ struct Across {
 
 /// The points of a cell a first look is taken through: shares of its three
 /// half edges, the way across counts (one along the rays looks at the same).
-fn lattice(cell: &Cell, rect: &Aabb, a: &Across) -> (Vec<([f32; 3], Vec3)>, [f32; 3]) {
+/// `more`: so many along each at least.
+fn lattice(cell: &Cell, rect: &Aabb, a: &Across, more: usize) -> (Vec<([f32; 3], Vec3)>, [f32; 3]) {
     let (u, v) = ((a.axis + 1) % 3, (a.axis + 2) % 3);
     let wide = cell.e.map(|e| e.get(u).hypot(e.get(v)));
     let widest = wide[0].max(wide[1]).max(wide[2]);
     let ways = wide.map(|w| w > widest * 1e-3 && w > 0.0);
-    let least = if ways.iter().filter(|w| **w).count() < 3 { 7 } else { 5 };
+    let least = if ways.iter().filter(|w| **w).count() < 3 { 7.max(more) } else { 5.max(more / 2) };
     let room = |k: usize| (rect.max.get(k) - rect.min.get(k)).max(1e-9) * 0.25;
     let n: [usize; 3] = std::array::from_fn(|i| {
         if !ways[i] {
@@ -345,62 +347,77 @@ fn within(rect: &Aabb, axis: usize, p: Vec3) -> bool {
 }
 
 /// The least of `f` over the cells, each given with the least it can be
-/// there: on a grid of each, then closer round its best. Infinity where `f`
-/// has no answer anywhere; not known when the time was up first.
+/// there: on a grid of each, then closer round the best few of it (a shape
+/// that is rough, or has feet, has more than one low place). Infinity where
+/// `f` has no answer anywhere; not known when the time was up first.
 fn search(mut cells: Vec<Look>, a: &Across, f: &mut dyn FnMut(&[Vec3]) -> Vec<f32>) -> Found<f32> {
     cells.sort_by(|x, y| x.0.total_cmp(&y.0));
     let mut best = f32::INFINITY;
+    // (of few parts each is looked at the closer: one may be a fractal)
+    let more = if cells.len() <= 8 { 17 } else { 0 };
     for (least, cell, rect) in &cells {
         if *least >= best - a.fine {
             break;
         }
-        let (points, mut step) = lattice(cell, rect, a);
-        let mut here = (f32::INFINITY, [0.0f32; 3]);
-        // looks at these; false: the time is up
-        let mut look = |points: &[([f32; 3], Vec3)], here: &mut (f32, [f32; 3])| -> bool {
-            for some in points.chunks(32) {
+        let (points, first) = lattice(cell, rect, a, more);
+        // looks at these, and adds what is found; false: the time is up
+        let mut look = |points: &[([f32; 3], Vec3)], found: &mut Vec<(f32, [f32; 3])>| -> bool {
+            for some in points.chunks(8) {
                 if Instant::now() > a.until {
                     return false;
                 }
                 let v = f(&some.iter().map(|p| p.1).collect::<Vec<_>>());
-                for (v, (s, _)) in v.into_iter().zip(some) {
-                    if v < here.0 {
-                        *here = (v, *s);
-                    }
-                }
+                found.extend(v.into_iter().zip(some).filter(|v| v.0.is_finite()).map(|(v, p)| (v, p.0)));
             }
             true
         };
-        if !look(&points, &mut here) {
-            return Found { is: best.min(here.0), known: false };
+        let mut found = Vec::new();
+        let known = look(&points, &mut found);
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        best = found.first().map_or(best, |f| best.min(f.0));
+        if !known {
+            return Found { is: best, known };
+        }
+        // the best few, none next to another
+        let mut starts: Vec<(f32, [f32; 3])> = Vec::new();
+        for f in found {
+            if starts.len() < 3 && !starts.iter().any(|s| (0..3).all(|i| (s.1[i] - f.1[i]).abs() <= first[i] * 4.5)) {
+                starts.push(f);
+            }
         }
         let long = cell.e.map(|e| e.length());
-        for _ in 0..60 {
-            if !here.0.is_finite() || here.0 <= least + a.fine || (0..3).all(|i| step[i] * long[i] < a.fine) {
-                break;
-            }
-            let (was, c) = here;
-            let mut round = Vec::new();
-            for k in 0..27 {
-                let off = [k % 3, k / 3 % 3, k / 9];
-                if off == [1; 3] || (0..3).any(|i| step[i] == 0.0 && off[i] != 1) {
-                    continue;
+        for mut here in starts {
+            let mut step = first;
+            for _ in 0..60 {
+                if here.0 <= least + a.fine || (0..3).all(|i| step[i] * long[i] < a.fine) {
+                    break;
                 }
-                let s = std::array::from_fn(|i| (c[i] + step[i] * (off[i] as f32 - 1.0)).clamp(-EDGE, EDGE));
-                let p = at(cell, s);
-                if within(rect, a.axis, p) {
-                    round.push((s, p));
+                let (was, c) = here;
+                let mut round = Vec::new();
+                for k in 0..27 {
+                    let off = [k % 3, k / 3 % 3, k / 9];
+                    if off == [1; 3] || (0..3).any(|i| step[i] == 0.0 && off[i] != 1) {
+                        continue;
+                    }
+                    let s = std::array::from_fn(|i| (c[i] + step[i] * (off[i] as f32 - 1.0)).clamp(-EDGE, EDGE));
+                    let p = at(cell, s);
+                    if within(rect, a.axis, p) {
+                        round.push((s, p));
+                    }
                 }
-            }
-            if !look(&round, &mut here) {
-                return Found { is: best.min(here.0), known: false };
-            }
-            // (nowhere better: closer)
-            if here.0 >= was {
-                step = step.map(|s| s * 0.5);
+                let mut found = Vec::new();
+                let known = look(&round, &mut found);
+                here = found.into_iter().fold(here, |a, b| if b.0 < a.0 { b } else { a });
+                best = best.min(here.0);
+                if !known {
+                    return Found { is: best, known };
+                }
+                // (nowhere better: closer)
+                if here.0 >= was {
+                    step = step.map(|s| s * 0.5);
+                }
             }
         }
-        best = best.min(here.0);
     }
     Found { is: best, known: true }
 }
@@ -538,6 +555,14 @@ impl Measured {
         y
     }
 
+    /// And where its upper side is.
+    fn over(&self, ctx: &Ctx, regs: &mut Regs, k: usize, b: &Aabb, points: &[Vec3]) -> Vec<f32> {
+        let start = b.max.y + (b.size().max_comp() * 0.01 + 1e-6);
+        let from: Vec<Vec3> = points.iter().map(|p| Vec3::new(p.x, start, p.z)).collect();
+        let hits = rays(ctx, regs, &from, -Vec3::Y, start - b.min.y + 1.0, &self.is(k));
+        hits.into_iter().map(|t| if t.is_finite() { start - t } else { b.max.y }).collect()
+    }
+
     /// How far down the `k`th can go before its underside meets `floor`: less
     /// than nothing, up, where it is sunk in it. None: there is nothing below.
     fn gap(&self, s: &Settings, k: usize, floor: &Floor, until: Instant) -> Option<Found<f32>> {
@@ -608,16 +633,21 @@ impl Measured {
             ask(floor.scene, s, |ctx, theirs| {
                 let deep: Vec<usize> = near.iter().copied().filter(|&i| top(i) > b.min.y).collect();
                 let up = |points: &[Vec3], y: &[f32]| -> Vec<(usize, Vec3)> { (0..points.len()).filter(|&i| y[i].is_finite()).map(|i| (i, Vec3::new(points[i].x, y[i] + start + floor.down, points[i].z))).collect() };
+                let ground = |i: usize| matches!(floor.scene.objects[i].shape, Shape::Plane { .. } | Shape::Terrain(_));
                 // how far up out of each it may have to come: further than
-                // that is only its side in the other's
+                // that is only its side in the other's (the ground has none)
                 let mut most: Vec<f32> = vec![f32::INFINITY; deep.len()];
-                if !deep.is_empty() {
-                    let mut first: Vec<Vec3> = cells.iter().filter(|c| c.0 < 0.0).take(256).flat_map(|c| lattice(&c.1, &c.2, &across).0).map(|p| p.1).collect();
-                    let every = first.len() / 4096 + 1;
+                if deep.iter().any(|&i| !ground(i)) {
+                    let mut first: Vec<Vec3> = cells.iter().filter(|c| c.0 < 0.0).take(256).flat_map(|c| lattice(&c.1, &c.2, &across, 0).0).map(|p| p.1).collect();
+                    let every = first.len() / 512 + 1;
                     first = first.into_iter().step_by(every).collect();
-                    let y = self.under(mine, regs, k, &b, &first);
+                    let mut y = Vec::new();
+                    for some in first.chunks(8).take_while(|_| Instant::now() < until) {
+                        y.extend(self.under(mine, regs, k, &b, some));
+                    }
+                    first.truncate(y.len());
                     let from: Vec<Vec3> = up(&first, &y).into_iter().map(|p| p.1).collect();
-                    for (most, &i) in most.iter_mut().zip(&deep) {
+                    for (most, &i) in most.iter_mut().zip(&deep).filter(|(_, i)| !ground(**i)) {
                         if Instant::now() > until {
                             break;
                         }
@@ -632,33 +662,73 @@ impl Measured {
                     let at: Vec<Vec3> = from.iter().map(|p| p.1).collect();
                     let mut t = vec![0.0f32; at.len()];
                     let mut sunk = vec![false; at.len()];
+                    // how far down what it is in goes that is no floor of its
+                    let mut through = vec![0.0f32; at.len()];
+                    let mut tops: Option<Vec<f32>> = None;
                     // (out of one it may be in the next: a carpet on the floor)
                     for _ in 0..4 {
                         let mut again = false;
                         for (&i, &most) in deep.iter().zip(&most) {
                             let now: Vec<Vec3> = at.iter().zip(&t).map(|(p, t)| if t.is_finite() { *p + Vec3::Y * *t } else { Vec3::splat(f32::NAN) }).collect();
                             let d = depth(ctx, theirs, i, &now);
-                            let in_it: Vec<usize> = (0..at.len()).filter(|&k| d[k] < 0.0).collect();
-                            let from: Vec<Vec3> = in_it.iter().map(|&k| now[k]).collect();
-                            for (k, e) in in_it.into_iter().zip(exit(ctx, theirs, i, &from, fine)) {
-                                // (where it is only its side that is in it, what is below is not seen)
-                                t[k] = if e > most { f32::INFINITY } else { t[k] + e };
-                                sunk[k] = true;
-                                again |= e > fine;
+                            let in_it: Vec<usize> = (0..at.len()).filter(|&c| d[c] < 0.0).collect();
+                            if in_it.is_empty() {
+                                continue;
+                            }
+                            let from: Vec<Vec3> = in_it.iter().map(|&c| now[c]).collect();
+                            let ups = exit(ctx, theirs, i, &from, 1.0, fine);
+                            // Of two in one another the lower is the floor, by
+                            // the middles of what is of each at this place, if
+                            // it goes further down as well. The ground always
+                            // is. (A car park went up onto the cars in it, whose
+                            // wheels are a little way in the asphalt.)
+                            let ground = ground(i);
+                            let downs = if ground { vec![f32::INFINITY; from.len()] } else { exit(ctx, theirs, i, &from, -1.0, fine) };
+                            if !ground && tops.is_none() {
+                                tops = Some(self.over(mine, regs, k, &b, &at));
+                            }
+                            for ((c, up), down) in in_it.into_iter().zip(ups).zip(downs) {
+                                let (low, high) = (at[c].y - start + t[c], tops.as_ref().map_or(0.0, |y| y[c] + floor.down + t[c]));
+                                let (its_low, its_high) = (now[c].y - down, now[c].y + up);
+                                if !ground && (its_low > low - hair(size.max_comp()) || its_low + its_high > low + high) {
+                                    through[c] = through[c].max(at[c].y - its_low + fine);
+                                } else if up > most {
+                                    // (it is only its side that is in it: what is below is not seen)
+                                    (t[c], sunk[c]) = (f32::INFINITY, true);
+                                } else {
+                                    (t[c], sunk[c]) = (t[c] + up, true);
+                                    again |= up > fine;
+                                }
                             }
                         }
                         if !again {
                             break;
                         }
                     }
-                    let free: Vec<usize> = (0..at.len()).filter(|&k| !sunk[k]).collect();
-                    let down = rays(ctx, theirs, &free.iter().map(|&k| at[k]).collect::<Vec<_>>(), -Vec3::Y, DOWN, &|i| kept.contains(&i));
-                    for (k, d) in free.into_iter().zip(down) {
-                        out[from[k].0] = d - start;
+                    let free: Vec<usize> = (0..at.len()).filter(|&c| !sunk[c]).collect();
+                    let from_there: Vec<Vec3> = free.iter().map(|&c| at[c] - Vec3::Y * through[c]).collect();
+                    let mut down = rays(ctx, theirs, &from_there, -Vec3::Y, DOWN, &|i| kept.contains(&i));
+                    // (that one reaches into another, the ground say: as far
+                    // as the top of it)
+                    let passed: Vec<usize> = (0..free.len()).filter(|&j| through[free[j]] > 0.0).collect();
+                    let below: Vec<Vec3> = passed.iter().map(|&j| from_there[j]).collect();
+                    for &i in near.iter().filter(|_| !passed.is_empty()) {
+                        let d = depth(ctx, theirs, i, &below);
+                        let in_it: Vec<usize> = (0..below.len()).filter(|&n| d[n] < 0.0).collect();
+                        let ups = exit(ctx, theirs, i, &in_it.iter().map(|&n| below[n]).collect::<Vec<_>>(), 1.0, fine);
+                        for (n, up) in in_it.into_iter().zip(ups) {
+                            let j = passed[n];
+                            if up <= through[free[j]] {
+                                down[j] = down[j].min(-up);
+                            }
+                        }
                     }
-                    for (k, (i, _)) in from.iter().enumerate() {
-                        if sunk[k] && t[k].is_finite() {
-                            out[*i] = -(start + t[k]);
+                    for (c, d) in free.into_iter().zip(down) {
+                        out[from[c].0] = through[c] + d - start;
+                    }
+                    for (c, (i, _)) in from.iter().enumerate() {
+                        if sunk[c] && t[c].is_finite() {
+                            out[*i] = -(start + t[c]);
                         }
                     }
                     out
@@ -692,7 +762,7 @@ fn beside(ctx: &Ctx, regs: &mut Regs, i: usize, under: &[Vec3], its: &mut dyn Fn
     if deep.is_empty() {
         return f32::INFINITY;
     }
-    let ups = exit(ctx, regs, i, &deep, fine);
+    let ups = exit(ctx, regs, i, &deep, 1.0, fine);
     let highest = ups.iter().copied().filter(|u| u.is_finite()).fold(0.0, f32::max);
     // up by none, or by as much as frees some of it, a few of the ways there are
     let mut by_some = ups.clone();
@@ -781,4 +851,50 @@ pub fn settle(m: &Measured, scene: &Scene, objects: &[Value], own: &[bool], s: &
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A rough underside, or one with feet, is found as low as it is: as a
+    /// look at sixty thousand places finds it, to a few thousandths of its
+    /// size (a fractal's has no lowest place to be come to).
+    #[test]
+    fn rough_undersides_are_found() {
+        let s = Settings::default();
+        let ground = json!({ "objects": [{ "type": "plane" }] });
+        let scene = Scene::from_value(&ground, &mut TerrainCache::default()).unwrap();
+        for shape in [
+            json!({ "type": "mandelbulb", "position": [0, 5, 0], "rotation": [10, 20, 30] }),
+            json!({ "type": "displace", "position": [0, 5, 0], "amplitude": 0.08, "frequency": 3, "child": { "type": "sphere", "radius": 0.7 } }),
+            json!({ "type": "relief", "position": [0, 5, 0], "depth": 0.05, "child": { "type": "box" } }),
+            json!({ "type": "bend", "position": [0, 5, 0], "rotation": [0, 0, 20], "amount": 0.7, "child": { "type": "box", "size": [2, 0.2, 0.4] } }),
+            json!({ "type": "revolve", "position": [0, 5, 0], "rotation": [25, 0, 0] }),
+            json!({ "type": "intersection", "position": [0, 5, 0], "children": [{ "type": "gyroid" }, { "type": "box", "size": [1.5, 1.5, 1.5] }] }),
+        ] {
+            let v = json!({ "objects": [shape] });
+            let m = Measured::of(&v, v["objects"].as_array().unwrap(), vec![(0, vec![])]).unwrap();
+            let b = m.bounds(0).unwrap();
+            let n = 245;
+            let share = |k: usize| (k as f32 + 0.5) / n as f32;
+            let low = ask(&m.scene, &s, |ctx, regs| {
+                let mut low = f32::INFINITY;
+                for x in 0..n {
+                    let row: Vec<Vec3> = (0..n).map(|z| Vec3::new(b.min.x + b.size().x * share(x), 0.0, b.min.z + b.size().z * share(z))).collect();
+                    low = m.under(ctx, regs, 0, &b, &row).into_iter().fold(low, f32::min);
+                }
+                low
+            });
+            let long = Time { one: Duration::from_secs(60), all: Instant::now() + Duration::from_secs(60) };
+            let t = Instant::now();
+            let got = settle(&m, &scene, ground["objects"].as_array().unwrap(), &[false], &s, &long)[0].unwrap();
+            println!("{}: {:.4} above the lowest seen ({low:.4}), {:.1} ms", shape["type"], got.is - low, t.elapsed().as_secs_f32() * 1000.0);
+            assert!(got.known && got.is - low < 0.004 * b.size().max_comp(), "{shape}: {got:?}, and it reaches down to {low}");
+        }
+        // (and what has no end has nothing to stand on)
+        let v = json!({ "objects": [{ "type": "gyroid", "position": [0, 5, 0] }] });
+        let m = Measured::of(&v, v["objects"].as_array().unwrap(), vec![(0, vec![])]).unwrap();
+        assert!(settle(&m, &scene, ground["objects"].as_array().unwrap(), &[false], &s, &Time::from_now())[0].is_none());
+    }
 }

@@ -784,6 +784,22 @@ mod tests {
             { "type": "box", "size": [0.1, 1.5, 0.1], "position": [0.9, 0.75, 0.9] },
         ]}]);
         goes("a slab with a post", set(slab, json!([{ "type": "plane" }, { "type": "box", "size": [0.4, 0.4, 0.4], "position": [0, 0.3, 0] }])), &[0.0]);
+        // of two in one another the lower is the floor: a car park does not
+        // go up onto a car whose wheels are in it, nor a crate onto a smaller
+        // one in it; and in the air they go down as if the other were not there
+        for up in [0.0, 1.0] {
+            let at = |y: f32| y + up;
+            let asphalt = json!([{ "type": "box", "size": [6, 0.04, 6], "position": [0, at(0.02), 0] }]);
+            for low in [0.0, -0.01] {
+                let car = json!([{ "type": "plane" }, { "type": "box", "size": [1.6, 1.4, 4], "position": [0, at(0.7 + low), 0] }]);
+                goes(&format!("a car park {up} up, a car {low} in it"), set(asphalt.clone(), car.clone()), &[up]);
+                goes(&format!("a tile {up} up under it"), set(json!([{ "type": "box", "size": [1, 0.04, 1], "position": [0, at(0.02), 0] }]), car), &[up]);
+            }
+            let (big, small) = (json!({ "type": "box", "size": [0.5, 0.5, 0.5], "position": [0, at(0.25), 0] }), json!({ "type": "box", "size": [0.3, 0.3, 0.3], "position": [0, at(0.15), 0] }));
+            goes(&format!("a crate {up} up, one in it"), set(json!([big]), json!([{ "type": "plane" }, small])), &[up]);
+            goes(&format!("a crate {up} up in another"), set(json!([small]), json!([{ "type": "plane" }, big])), &[up]);
+        }
+        goes("a plate in the top of a block", set(json!([{ "type": "box", "size": [0.4, 0.02, 0.4], "position": [0, 0.95, 0] }]), json!([{ "type": "plane" }, { "type": "box", "position": [0, 0.5, 0] }])), &[-0.06]);
         // (the book itself comes down onto the board, not onto the ground)
         goes("the book", set(json!([{ "type": "box", "size": [0.05, 0.2, 0.15], "position": [0.1, 0.5, 0] }]), json!([{ "type": "plane" }, bookcase(0.0)[0]])), &[0.2]);
     }
@@ -946,6 +962,7 @@ mod tests {
                 let own: Vec<bool> = scene.objects.iter().map(|o| o.doc_index == top).collect();
                 let t = Instant::now();
                 let Some(m) = Measured::of(&v, objects, vec![(top, vec![])]) else { continue };
+                let of = t.elapsed().as_secs_f32() * 1000.0;
                 let got = measure::settle(&m, &scene, objects, &own, &Settings::default(), &Time::from_now());
                 let ms = t.elapsed().as_secs_f32() * 1000.0;
                 n += 1;
@@ -953,7 +970,7 @@ mod tests {
                 about += got.iter().flatten().filter(|g| !g.known).count();
                 moved += got.iter().flatten().filter(|g| g.is.abs() > 0.001).count();
                 if ms > worst.0 {
-                    worst = (ms, format!("{} {got:?}", doc::label(&objects[top])));
+                    worst = (ms, format!("{:.0} of it to compile it: {} {got:?}", of, doc::label(&objects[top])));
                 }
             }
             println!("{name}: {n} objects, {:.1} ms each, {moved} would move, {about} only about; the longest {:.0} ms, {}", all / n.max(1) as f32, worst.0, worst.1);
