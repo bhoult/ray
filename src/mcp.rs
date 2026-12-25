@@ -25,11 +25,14 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
-const INSTRUCTIONS: &str = "Tools for the ray viewer: a real-time ray tracer of mesh-free scenes (signed distance shapes, NURBS surfaces, fractals, terrain, water) with rigid-body physics. \
-Start with viewer_status (launch_viewer if none is running) and describe_scene_format, which lists every shape, its fields and the conventions. \
-Build things out of primitives with add_object: one \"union\" node whose \"children\" are the parts keeps a compound object (a vehicle, a house) together. \
-Use raycast with x and z to find the ground's height before placing something on it, then screenshot to look at the result and adjust. \
-Edits are checked by compiling the scene: a bad node is refused with the reason, and every edit can be undone.";
+/// (always before the assistant, where most of the rest is only fetched
+/// when it is looked for; Claude Code cuts it at 2,048 characters, or 4,096)
+const INSTRUCTIONS: &str = "Tools for the ray viewer, a real-time ray tracer of mesh-free scenes (distance shapes, NURBS, fractals, terrain, water) with physics. The user watches the same window.\n\
+Start: viewer_status (launch_viewer if none runs; run_command new_scene for an empty one), then describe_scene_format once before building: a page with the conventions, every shape, the materials and an example.\n\
+Build: metres, y up, front is +z. Name everything. One add_objects call takes many nodes, a thing of several parts being one \"union\" of \"children\". Do not work out heights: give a node \"place\": {\"on\": \"table\"}, {\"on\": true} (what is below), {\"against\": \"back wall\", \"gap\": 0.05}. Library materials go by name.\n\
+Read the answers: they say what an object touches and what floats or has sunk in, with the move that puts it right.\n\
+Look: screenshot with views, object or position is a picture from anywhere, or a sheet of several, that leaves the user's camera alone (set_camera moves it: once, at the end, for a good view of the result); with no arguments it is what the user sees. check_scene finds what a picture hides: small gaps, hidden, dark or burnt-out objects. Look and check once the main things stand, and again at the end.\n\
+Correct: update_object with updates: [...] changes many objects at once by set, move, turn or place, and parts by path (\"lamp/shade\"). Every call that changes something is one undo step; a wrong name is refused with the nearest right one, and nothing is changed.";
 
 /// run_command's description: every command of the editor's menus and keys,
 /// by name (from the same table, so the two never disagree).
@@ -47,35 +50,58 @@ fn commands_text() -> &'static str {
 /// The tools: name, description, input schema, and the viewer command.
 fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
     let object = json!({"description": "The object: its index in the scene's object list, or its name.", "oneOf": [{"type": "integer"}, {"type": "string"}]});
+    let part = json!({"description": "An object's index or name; or a part of it by its path: \"cart/left wheel\", \"cart/3\".", "oneOf": [{"type": "integer"}, {"type": "string"}]});
+    let place = json!({"type": "object", "description": "{\"on\": object or true (what is below)} or {\"under\": ...}, and/or {\"against\": object, \"side\": left / right / front / back of it (default: the nearest), \"gap\": metres}."});
     let vec3 = json!({"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3});
     let set = |what: &str| json!({"type": "object", "description": format!("Fields to set on {what}; an object merges into an object, null removes a field.")});
     vec![
-        ("viewer_status", "Whether a viewer is running, its scene file, unsaved edits (and kept_edits: unsaved edits an earlier run of the viewer left of this scene when it closed or stopped, kept in a file of their own, which run_command 'recover unsaved edits' puts back), object count, samples gathered, device, the last frame's render time (render_ms, and the GPU's and CPU's parts), the window's frame time, what is still moving, jobs (the views sent to the renderer so far: it goes up while anything moves or changes), scene_moving (the scene moves by itself, an emitter's copies in flight or water moving: the view is then a moving one until run_command pause holds it still) with floor_beats (above 0 where such a scene is drawn at the least resolution it is allowed, a frame every that many frames of the display: fewer pictures a second, not a coarser picture), selected (the selected object's name, null with nothing selected: run_command deselect), isolated (the object shown alone in the view, null for the whole scene: run_command isolate_selection switches it; a screenshot is of what the view shows, the scene itself is whole) and selection_outline (whether its outline shows in the view: not in game mode, nor with run_command selection_outline having switched it off), shader_builds (the GPU kernels begun so far: one or two for every set of shape structures the scene has had; a scene that comes back to structures it had, as an emitter's objects do, begins none), physics_behind (seconds the physics has fallen behind since the scene was opened: it has 10 ms of each frame of the window, and with hundreds of bodies in motion the simulation runs slow; a render_video takes every step), and flame_drafts: how many fractal flames show as quick drafts (one just changed, here or in the window, or a scene just opened: for the moments the flames take to draw in full, 0 soon after; one being changed by a drag in the window, and an edit made here meanwhile, until the drag is let go; a screenshot or a render_video is always of the flames in full, a recording of the window shows what the window shows).", json!({"type": "object", "properties": {}}), "status"),
+        (
+            "viewer_status",
+            "Whether a viewer is running, and how it is: its scene file, unsaved_edits, kept_edits (unsaved edits an earlier run kept: run_command recover_unsaved_edits puts them back), object count, error, samples gathered, render_ms (gpu_ms, cpu_ms), falling_objects and moving, scene_moving (it moves by itself, an emitter or water: run_command pause holds it still), floor_beats (above 0: such a scene is drawn that many beats a frame), jobs (views rendered so far: it goes up while anything changes), selected, selection_outline (whether its outline shows), isolated (the one object the view shows: run_command isolate_selection), flame_drafts (fractal flames still showing as quick drafts), shader_builds, physics_behind (seconds the physics is behind the clock), gliding, recording and last_video, game (the walker, in game mode).",
+            json!({"type": "object", "properties": {}}),
+            "status",
+        ),
         (
             "launch_viewer",
             "Start the viewer (a window on the user's desktop) when none is running, optionally with a scene file (default saves/showcase.json). Waits until it takes commands.",
             json!({"type": "object", "properties": {"scene": {"type": "string", "description": "Path of a scene .json, e.g. saves/water.json"}}}),
             "launch",
         ),
-        ("describe_scene_format", "The scene format: conventions (units, axes, rotation order, compound objects), every shape type with its fields and an example, the fields every object has, and the material fields. Read this before building.", json!({"type": "object", "properties": {}}), "describe"),
+        (
+            "describe_scene_format",
+            "How scenes are written: read it once, before building. A page (about 8,000 characters): conventions, placing, a worked example, every shape with its fields and defaults, materials, environment. `about` gives more on some things.",
+            json!({"type": "object", "properties": {"about": {"type": "array", "items": {"type": "string"}, "description": "Shapes by name (every field, an example), \"materials\", \"textures\", \"environment\", \"objects\", \"fractals\", or \"all\" (very long)."}}}),
+            "describe",
+        ),
         ("list_materials", "The scene's named materials and the material library's definitions (to copy into a node, or to name with set_material).", json!({"type": "object", "properties": {}}), "materials"),
-        ("get_scene", "The whole scene document (JSON), the camera and the render settings.", json!({"type": "object", "properties": {}}), "scene"),
+        (
+            "get_scene",
+            "The whole scene document (JSON), the camera and the render settings; or, with `object`, one object's node as it is written (or a part's: \"cart/left wheel\").",
+            json!({"type": "object", "properties": {"object": part}}),
+            "scene",
+        ),
         ("list_objects", "The scene's objects: index, name, type, position, rotation, scale, material and world bounds.", json!({"type": "object", "properties": {}}), "objects"),
         (
             "add_object",
-            "Add an object (a scene node as JSON, e.g. {\"type\":\"box\",\"size\":[1,0.5,2],\"position\":[0,1,0],\"material\":{\"color\":[0.8,0.1,0.1]}}). A \"union\" node with \"children\" makes a compound object. drop: let it fall and settle with the physics. Returns its index.",
+            "Add an object (a scene node as JSON, e.g. {\"type\":\"box\",\"size\":[1,0.5,2],\"position\":[0,1,0],\"material\":\"oak\"}). A \"union\" node with \"children\" makes a compound object. \"place\" in the node puts it: {\"on\": object or true}, {\"under\": object}, {\"against\": object, \"side\": \"left\" / \"right\" / \"front\" / \"back\", \"gap\": metres}. drop: let it fall and settle with the physics. Returns its index, where it is, what it touches and what is wrong with that.",
             json!({"type": "object", "properties": {"node": {"type": "object"}, "drop": {"type": "boolean"}}, "required": ["node"]}),
             "add",
         ),
         (
             "update_object",
-            "Change an object's fields (position, rotation, scale, size, material, children...). The object stays where it is put (no physics) unless drop is true.",
-            json!({"type": "object", "properties": {"object": object, "set": set("the object"), "remove": {"type": "array", "items": {"type": "string"}}, "drop": {"type": "boolean"}}, "required": ["object"]}),
+            "Change an object: set (fields), move, turn, place; or many at once with updates, as one undo step. It stays where it is put (no physics) unless drop is true. Returns where it is now, what it touches and what is wrong with that.",
+            json!({"type": "object", "properties": {
+                "object": part, "set": set("the object"), "remove": {"type": "array", "items": {"type": "string"}, "description": "Fields to take out."},
+                "move": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Metres from where it is."},
+                "turn": {"type": "number", "description": "Degrees about the upright axis from how it stands (anticlockwise from above)."},
+                "place": place, "drop": {"type": "boolean"},
+                "updates": {"type": "array", "items": {"type": "object"}, "description": "Several: [{\"object\": ..., \"set\" / \"move\" / \"turn\" / \"place\" / \"remove\": ...}, ...], in place of all the above."}
+            }}),
             "update",
         ),
         (
             "add_objects",
-            "Add many objects at once (a list of scene nodes): one compile for all of them, where add_object would recompile per object. Returns the first new index.",
+            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, and what floats or has sunk in.",
             json!({"type": "object", "properties": {"nodes": {"type": "array", "items": {"type": "object"}}}, "required": ["nodes"]}),
             "add_many",
         ),
@@ -88,8 +114,8 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_material",
-            "Add or replace a named scene material (objects use it with \"material\": \"name\").",
-            json!({"type": "object", "properties": {"name": {"type": "string"}, "definition": {"type": "object", "description": "Material fields: color, roughness, metallic, transmission, ior, emission, texture... (see describe_scene_format)."}}, "required": ["name", "definition"]}),
+            "Add or replace a named scene material (objects use it with \"material\": \"name\"), or several with materials. The library's need no adding: a node that names one brings it in.",
+            json!({"type": "object", "properties": {"name": {"type": "string"}, "definition": {"type": "object", "description": "Material fields: color, roughness, metallic, transmission, ior, emission, texture... (see describe_scene_format)."}, "materials": {"type": "object", "description": "Several: {name: definition}."}}}),
             "material",
         ),
         (
@@ -100,13 +126,13 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "set_render_settings",
-            "Change the viewer's render settings (the right panel): mode (direct, path_trace, normals, albedo, depth, steps, cost), bounces, spp, device (both, gpu, cpu), scale (resolution), shadows, ao, fog, fog_strength (times the environment's fog density), bloom, bloom_strength, bloom_threshold, exposure, highlight_hue (0 to 1: how far bright light keeps its own colour; 0, the default: each channel clips by itself), saturation (1 as traced, 0 grey), contrast (1 as traced), warmth (-1 cooler .. 1 warmer, 0 as traced), headlight, aperture (depth of field: the lens's radius as a share of the distance in focus; 0 none, 0.01 a portrait lens, 0.03 a miniature; it shows once the still view has gathered samples), focus (that distance in metres; 0: whatever is in the middle of the view), motion_fps (the frames a second a moving view holds by drawing fewer pixels: \"display\", a number, or \"off\"), motion_bounces (the most bounces a moving frame's rays take: 4; 0 for as many as bounces), motion_direct (a path-traced view is drawn with direct light while it moves, without the speckle of one path-traced sample; path traced again when it stops; a screenshot asked for here is always as the mode says), motion_gather (a moving view's frames are gathered into a sharp picture; false: each shown alone), animate_water, haze_strength (times the environment's haze density, 0 none), haze_detail (points lit along each ray a sample, 1 to 16), haze_contrast (1 as lit; more: sharper beams, darker shadowed haze)... get_scene shows them all.",
+            "Change the viewer's render settings (an empty set returns them all): mode (direct, path_trace, normals, albedo, depth, steps, cost), device (both, gpu, cpu), scale (resolution), spp, max_samples, bounces, exposure (1), saturation, contrast (1), warmth (-1..1), highlight_hue (0..1: bright light keeps its colour), bloom, bloom_strength, bloom_threshold, shadows, ao, ao_radius (metres: 0.2 suits a room), fog, fog_strength, haze_strength, haze_detail, haze_contrast (times the environment's), headlight (a light at the camera), aperture (depth of field, a share of the distance: 0.01 a portrait lens, 0.03 a miniature; seen once the still view has gathered) and focus (metres; 0: the middle of the view), animate_water. While the view moves: motion_fps (\"display\", a number or \"off\"), motion_bounces, motion_direct (a path-traced view drawn with direct light), motion_gather (frames gathered into a sharp picture).",
             json!({"type": "object", "properties": {"set": set("the settings")}, "required": ["set"]}),
             "settings",
         ),
         (
             "set_preferences",
-            "Change the viewer's preferences (File > Preferences; saved as they change): videos and screenshots folders, microphone, video_fps, video_quality, video_steady (recordings drawn a whole frame at a time, smooth however slow the scene), video_steady_samples and video_size ([w, h]; [0, 0]: the view's), screenshot_interface, screenshot_samples and screenshot_size (screenshots of the view are rendered whole first: samples a pixel, 0 until converged; [w, h], [0, 0] the view's), look_speed, invert_look, smooth_wheel (the wheel's step eased), show_axes (the axes in the view's corner), show_outline (the outline round what is selected, in the view), whole_descriptions (the inspector's long descriptions whole, not their first sentence), keep_edits (unsaved edits kept once a minute and as the window closes), draft_flames (a fractal flame that changes shows as a quick draft while it is drawn in full aside, one being dragged until the drag is let go, and so do the flames of a scene just opened; off, the window draws each in full itself and stands still meanwhile), smooth_scene_motion (a scene that moves by itself, an emitter's copies in flight or water with its waves moving, is drawn as a moving view is: at the frame rate and, in a large view, at fewer pixels, though at two fifths of the resolution each way at the least, with fewer pictures a second where that takes longer; false: whole, as fast as that comes), sound (the scene is heard), volume and ambience (0 to 1: everything, and the wind, water and night in it), video_sound (rendered videos get a soundtrack), ui_scale... An empty set returns them all.",
+            "Change the viewer's own preferences (saved as they change; an empty set returns them all): videos and screenshots folders, microphone, video_fps, video_quality, video_steady (a whole frame at a time), video_steady_samples, video_size, screenshot_interface, screenshot_samples (0: until converged), screenshot_size ([0,0]: the view's), look_speed, invert_look, smooth_wheel, show_axes, show_outline (round what is selected), whole_descriptions, keep_edits (unsaved edits kept once a minute), draft_flames (a changing flame shows as a quick draft), smooth_scene_motion (a scene that moves by itself keeps the frame rate at fewer pixels), sound, volume and ambience (0..1), video_sound, ui_scale...",
             json!({"type": "object", "properties": {"set": set("the preferences")}}),
             "preferences",
         ),
@@ -124,9 +150,26 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "screenshot",
-            "The viewer's current image (the 3D view, without the panels) as a PNG. Waits until the image shows the latest changes and has gathered `samples` samples (or `timeout` seconds pass). While something moves (objects falling, water, an emitter's copies in flight) it is the picture as it is then, one sample, the view drawn whole for it (a moving view is otherwise drawn at fewer pixels); run_command pause holds the scene still, and the picture then gathers its samples.",
-            json!({"type": "object", "properties": {"width": {"type": "integer", "description": "Scaled down to this width (default 800)."}, "samples": {"type": "integer", "description": "Wait for this many samples per pixel (default 16)."}, "timeout": {"type": "number", "description": "Seconds to wait at most (default 15)."}}}),
+            "A picture. With no views, object or position: the view as the user sees it, once it shows the latest changes and has gathered `samples` (or `timeout` seconds pass; run_command pause holds a moving scene still). With any of them: the scene from elsewhere, drawn aside, the user's camera left as it is; a sheet of front, right, top and corner unless views says which. What stands in the way of a side (a ceiling from above, a near wall) is left out and named; the text gives each picture's directions and scale.",
+            json!({"type": "object", "properties": {
+                "views": {"type": "array", "items": {"type": "string"}, "description": "front, back, left, right, top, below, corner (from +x +y +z), camera (the user's), or a saved view's name; several make one sheet."},
+                "object": part,
+                "objects": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Frame these (default: everything but the ground)."},
+                "alone": {"type": "boolean", "description": "Only the object(s), nothing else."},
+                "hide": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Leave these out."},
+                "position": vec3, "look_at": vec3, "fov_degrees": {"type": "number", "description": "With position (default 50)."},
+                "light": {"type": "boolean", "description": "With a light at the camera, for dark places."},
+                "width": {"type": "integer", "description": "Pixels (default 800; aside 640, a sheet 960)."},
+                "samples": {"type": "integer", "description": "Samples per pixel (default 16; aside 4)."},
+                "timeout": {"type": "number", "description": "Seconds at most (default 15; aside 20)."}
+            }}),
             "screenshot",
+        ),
+        (
+            "check_scene",
+            "What is wrong with the scene, measured: what floats just above what it was to stand on, has sunk into something, is hidden inside another object, shows black or burnt out, or could not be compiled; each with the move that puts it right. Notes: what hangs in the air, what neither the camera nor a saved view sees.",
+            json!({"type": "object", "properties": {"objects": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Only these (default: all)."}, "timeout": {"type": "number", "description": "Seconds at most (default 8)."}}}),
+            "check",
         ),
         ("drop_all", "Let every movable object fall and settle with the physics (locked objects, terrain and water stay).", json!({"type": "object", "properties": {}}), "drop_all"),
         (
@@ -245,7 +288,8 @@ fn reply(out: &mut impl Write, msg: Value) -> Result<(), String> {
 /// One tool call, as MCP content.
 fn call(name: &str, args: Value) -> Value {
     let Some((_, _, _, cmd)) = tools().into_iter().find(|t| t.0 == name) else {
-        return error(format!("unknown tool {name}"));
+        let near = crate::ui::words::nearest(name, tools().iter().map(|t| t.0)).map_or(String::new(), |n| format!(" (did you mean {n}?)"));
+        return error(format!("unknown tool {name}{near}"));
     };
     let r = match cmd {
         "launch" => launch(args.get("scene").and_then(Value::as_str)),
@@ -257,12 +301,19 @@ fn call(name: &str, args: Value) -> Value {
             }),
         },
         "undo" if args.get("redo").and_then(Value::as_bool) == Some(true) => send("redo", &json!({})),
+        // (an assistant reads the answer: see control.rs `told`)
+        "add" | "add_many" | "update" | "describe" | "settings" | "preferences" if args.is_object() => {
+            let mut args = args;
+            args["tell"] = json!(true);
+            send(cmd, &args)
+        }
         _ => send(cmd, &args),
     };
     match r {
         Ok(v) if cmd == "screenshot" => {
             let data = v.get("png_base64").and_then(Value::as_str).unwrap_or("").to_string();
-            let note = format!(
+            // (from elsewhere: what each picture shows)
+            let note = v.get("note").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| format!(
                 "{}x{} (the view drawn at {}x{}), {} samples per pixel{}",
                 v["width"],
                 v["height"],
@@ -270,11 +321,36 @@ fn call(name: &str, args: Value) -> Value {
                 v["rendered"][1],
                 v["samples"],
                 if v["settled"] == json!(true) { "" } else { " (taken at the timeout: the image may not show the latest changes yet)" }
-            );
+            ));
             json!({"content": [{"type": "image", "data": data, "mimeType": "image/png"}, {"type": "text", "text": note}]})
         }
-        Ok(v) => json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]}),
+        Ok(Value::String(page)) => json!({"content": [{"type": "text", "text": page}]}),
+        Ok(mut v) => {
+            // (a camera is put back to the last bit from what this says)
+            if cmd != "camera" && cmd != "glide" {
+                plain(&mut v);
+            }
+            json!({"content": [{"type": "text", "text": v.to_string()}]})
+        }
         Err(e) => error(e),
+    }
+}
+
+/// Numbers that are a single-precision one's (0.4000000059604645) as short
+/// as they can be and still be read as the same (0.4). Not the camera's.
+pub(crate) fn plain(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(plain),
+        Value::Object(o) => o.iter_mut().filter(|(k, _)| *k != "camera").for_each(|(_, v)| plain(v)),
+        Value::Number(n) if n.is_f64() => {
+            if let Some(x) = n.as_f64()
+                && (x as f32) as f64 == x
+                && let Ok(short) = (x as f32).to_string().parse::<f64>()
+            {
+                *v = json!(short);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -367,5 +443,25 @@ mod tests {
             assert_eq!(named.contains(&n.as_str()), !hands, "run_command and {n}");
         }
         assert!(call("no_such_tool", json!({}))["isError"] == json!(true));
+        // what is always before the assistant, and what may be, are whole
+        // where Claude Code cuts them, and no longer than they need be
+        assert!(INSTRUCTIONS.len() <= 2048, "{} characters of instructions", INSTRUCTIONS.len());
+        for (name, desc, ..) in &all {
+            assert!(desc.len() <= 2048, "{name}: {} characters", desc.len());
+        }
+        let size = json!(all.iter().map(|t| json!({"name": t.0, "description": t.1, "inputSchema": t.2})).collect::<Vec<_>>()).to_string().len();
+        println!("{} tools, {size} characters, instructions {}", all.len(), INSTRUCTIONS.len());
+        assert!(size < 24_000, "{size} characters of tools");
+    }
+
+    /// A single-precision number is said short, and reads as the same one;
+    /// others, and a camera, are left to the last digit.
+    #[test]
+    fn numbers_are_said_short() {
+        let (x, y) = (0.4f32 as f64, 1.0 / 3.0);
+        let mut v = json!({"bounds": [x, y, 2], "camera": {"position": [x]}});
+        plain(&mut v);
+        assert_eq!(v, json!({"bounds": [0.4, y, 2], "camera": {"position": [x]}}));
+        assert_eq!(v["bounds"][0].as_f64().unwrap() as f32, 0.4f32);
     }
 }

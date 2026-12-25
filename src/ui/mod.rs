@@ -30,10 +30,15 @@ mod panel;
 mod perf;
 pub mod physics;
 mod previews;
+mod check;
 mod control;
 mod display;
+mod format;
+mod look;
+mod place;
 mod remote;
 mod shove;
+mod solid;
 pub mod sound;
 mod render_thread;
 pub mod schema;
@@ -41,6 +46,7 @@ mod script;
 mod style;
 mod thumbs;
 mod toasts;
+pub(crate) mod words;
 
 use crate::camera::Camera;
 use crate::math::{Mat3, Vec3};
@@ -946,6 +952,9 @@ pub struct App {
     still_waiters: Vec<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
     /// the control socket's waits (for a glide or a recording to end)
     waits: Vec<control::PendingWait>,
+    /// draws the control socket's pictures from elsewhere (look.rs), from
+    /// the first one asked for
+    aside: Option<look::Aside>,
     /// how the last one went: its file, or why it failed
     last_still: Option<Result<PathBuf, String>>,
     /// jobs posted to the render thread, and the one the shown image is of
@@ -1327,6 +1336,7 @@ impl App {
             still: None,
             still_waiters: Vec::new(),
             waits: Vec::new(),
+            aside: None,
             last_still: None,
             posted: 0,
             shown_serial: 0,
