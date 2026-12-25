@@ -619,6 +619,53 @@ said arrows ArrowDown "scene cornell.json.*browser in saves on '[^']*.json'" "th
 if grep -F "after ArrowDown" "$tmp/in-arrows.log" | grep -q "on 'cornell.json'"; then fail "the arrow down picked no other scene"; else pass "the arrow down picks another scene"; fi
 said arrows @bonsai.json "scene cornell.json.*on 'bonsai.json'" "a click picks a scene"
 said arrows @@clouds.json "scene clouds.json.*browser closed" "a double click opens it"
+# `ray` typed in a folder without scenes: those of the checkout it was built
+# in, or where that is gone a new one (it ended with "No such file")
+mkdir -p "$tmp/elsewhere"
+printf '#!/usr/bin/env bash\ncd "%s" && exec "%s" "$@"\n' "$tmp/elsewhere" "$(realpath "${RAY_BIN:-./target/release/ray}")" > "$tmp/ray-elsewhere"
+chmod +x "$tmp/ray-elsewhere"
+RAY_BIN="$tmp/ray-elsewhere" input elsewhere - 45 "20:ArrowRight"
+said elsewhere ArrowRight "scene (showcase.json.*browser in saves|untitled.json, 1 objects)" "ray typed in another folder opens"
+# undo: a step is one thing done and is called what it did; the looks are
+# steps too, and undone to what the file has nothing is unsaved
+input undo saves/cornell.json 190 "20:Ctrl+K;35:=add box;50:Enter;75:@Noir;95:Ctrl+Z;115:Ctrl+Z;135:Ctrl+Shift+Z;155:PageDown;170:PageUp"
+if [ "$(grep -oE "test: (undone|redone): .*" "$tmp/in-undo.log" | tr '\n' ';')" = "test: undone: the noir look;test: undone: add box;test: redone: add box;" ]; then pass "undo and redo say what they took back"; else fail "undo and redo say what they took back: $(grep -E 'test: (undone|redone)' "$tmp/in-undo.log" | tr '\n' ';')"; fi
+said undo Ctrl+Z "9 objects.*look Scene's own.*unsaved false" "undone to what the file has, nothing is unsaved"
+# a slider's drag with the handles: one step, whatever it passed through
+run in-drag saves/cornell.json 120 RAY_TEST_SELECT=7 RAY_TEST_DRAG=move,1,0,-120 RAY_TEST_INPUT="80:Ctrl+Z;100:Ctrl+Z"
+if [ "$(grep -c "test: undone: move " "$tmp/in-drag.log")" = 1 ]; then pass "a handle's drag is one undo step"; else fail "a handle's drag is one undo step: $(grep 'test: undone' "$tmp/in-drag.log" | tr '\n' ';')"; fi
+# a look put on and never saved: after Recover the scene's own is under it
+prefs "$tmp/look-kept"
+printf '{ "objects": [{ "type": "sphere" }, { "type": "plane", "offset": -1 }], "render": { "exposure": 1.3, "warmth": 0.1 } }\n' > "$tmp/look-kept.json"
+input lookkept "$tmp/look-kept.json" 80 "20:Ctrl+K;35:=add box;50:Enter;65:@Noir" "$tmp/look-kept"
+run in-lookback "$tmp/look-kept.json" 100 RAY_TEST_CONFIG="$tmp/look-kept" RAY_TEST_RECOVER=1 RAY_TEST_INPUT="30:F4;50:@Scene's own;70:Ctrl+S"
+said lookback F4 "3 objects.*look Noir.*unsaved true" "a look not saved is recovered with the edits"
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["render"]; sys.exit(len(d["objects"])!=3 or abs(r["exposure"]-1.3)>1e-3 or abs(r["warmth"]-.1)>1e-3 or r["saturation"]!=1)' "$tmp/look-kept.json"; then pass "and the scene's own picture is still under it"; else fail "and the scene's own picture is still under it: $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("render"))' "$tmp/look-kept.json" | cut -c1-200)"; fi
+# the panels keep their width whatever is selected (an emitter, a part with a
+# material of its own, the environment), so the view keeps its size
+input widths saves/night.json 140 "20:Escape;35:PageDown;50:PageDown;65:PageDown;80:PageDown;95:PageDown;110:PageDown"
+run in-width-part saves/vehicles.json 45 RAY_TEST_SELECT=1/2 RAY_TEST_INPUT="20:ArrowUp"
+views=$(grep -ho "view [0-9]*x[0-9]*" "$tmp/in-widths.log" "$tmp/in-width-part.log" | sort | uniq -c)
+if [ "$(echo "$views" | wc -l)" = 1 ] && [ "$(echo "$views" | awk '{print $1}')" -ge 7 ]; then pass "the view keeps its size whatever is selected"; else fail "the view keeps its size whatever is selected: $(echo $views)"; fi
+# the object list by keys, from its end: the last but one is deleted
+input next saves/cornell.json 100 "20:PageUp;35:PageUp;50:Delete;70:Ctrl+Z"
+if grep -q "test: undone: delete glass ball" "$tmp/in-next.log"; then pass "Page Up and Page Down go through the object list"; else fail "Page Up and Page Down go through the object list: $(grep -E 'test: (undone|after Delete)' "$tmp/in-next.log" | cut -c1-160 | tr '\n' ' ')"; fi
+# and by name in the palette
+input byname saves/cornell.json 120 "20:Ctrl+K;35:=select glass;50:Enter;70:Delete;90:Ctrl+Z"
+if grep -q "test: undone: delete glass ball" "$tmp/in-byname.log"; then pass "an object is selected by its name in the palette"; else fail "an object is selected by its name in the palette: $(grep -E 'test: (undone|after Delete)' "$tmp/in-byname.log" | cut -c1-160 | tr '\n' ' ')"; fi
+# a new scene: from the scene browser; a shape a click away; its first save
+# asks for a name (in a folder of its own: where the click missed, Ctrl+S
+# would save the scene that is open)
+mkdir -p "$tmp/fresh"
+printf '{ "objects": [{ "type": "sphere" }, { "type": "box" }, { "type": "cone" }] }\n' > "$tmp/fresh/mine.json"
+(cd "$tmp/fresh" && md5sum ./*.json) > "$tmp/fresh.md5"
+input new "$tmp/fresh/mine.json" 260 "20:Ctrl+O;40:@New scene;65:@sphere;90:Ctrl+S;115:Escape;135:Ctrl+N;155:Ctrl+N;180:Ctrl+K;195:=recover unsaved;215:Enter"
+said new "@New scene" "scene untitled.json, 1 objects.*browser closed.*unsaved false" "a new scene is begun from the scene browser"
+said new @sphere "2 objects.*unsaved true" "with the first shapes a click away"
+said new Ctrl+S "browser in fresh on 'untitled.json'" "its first save asks for a name"
+if grep -F "test: after Ctrl+N:" "$tmp/in-new.log" | head -1 | grep -q "2 objects" && grep -F "test: after Ctrl+N:" "$tmp/in-new.log" | tail -1 | grep -q "1 objects"; then pass "New scene asks twice over unsaved edits"; else fail "New scene asks twice over unsaved edits: $(grep -F 'after Ctrl+N' "$tmp/in-new.log" | cut -c1-120 | tr '\n' ' ')"; fi
+said new Enter "scene untitled.json, 2 objects.*unsaved true" "and a new scene left without a name can be recovered"
+if (cd "$tmp/fresh" && md5sum --quiet -c "$tmp/fresh.md5" && [ "$(ls)" = mine.json ]) >/dev/null 2>&1; then pass "and no file is written for it unasked"; else fail "and no file is written for it unasked: $(ls "$tmp/fresh" | tr '\n' ' ')"; fi
 input esc saves/cornell.json 130 "20:Ctrl+O;40:@bonsai.json;60:Ctrl+K;80:Escape;100:Escape"
 said esc Ctrl+K "browser in saves.*palette ''" "the palette opens over the browser"
 if grep -F "after Escape" "$tmp/in-esc.log" | head -1 | grep -q "browser in saves.*palette closed"; then pass "Esc in the palette leaves the browser open"; else fail "Esc in the palette over the browser: $(grep -F 'after Escape' "$tmp/in-esc.log" | head -1 | cut -c1-220)"; fi

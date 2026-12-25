@@ -1,7 +1,8 @@
-//! The command palette (Ctrl+K): every command, render mode, look and shape
-//! to add, found by typing a few letters of its name.
+//! The command palette (Ctrl+K): every command, render mode, look, shape to
+//! add and object of the scene, found by typing a few letters of its name.
 
 use super::actions::{self, Act};
+use super::doc::Selection;
 use super::{App, looks, schema, style, why_not};
 use crate::settings::Mode;
 use eframe::egui;
@@ -32,6 +33,8 @@ enum Do {
     Add(&'static str),
     Light,
     Environment,
+    /// an object of the scene, by its place in the list
+    Select(usize),
 }
 
 struct Entry {
@@ -81,6 +84,7 @@ impl App {
         all.extend(looks::LOOKS.iter().enumerate().map(|(i, l)| entry(Do::Look(i), format!("Look: {}", l.name), "look", l.tip)));
         all.push(entry(Do::Light, "Add light".into(), "add", "A small glowing sphere that floats in front of the camera."));
         all.extend(schema::shapes().iter().map(|s| entry(Do::Add(s.ty), format!("Add {}", s.ty.replace('_', " ")), "add", s.desc)));
+        all.extend(self.doc.objects().iter().enumerate().map(|(i, o)| entry(Do::Select(i), format!("Select {}", super::history::name_of(o)), "object", "Select it: its parameters show in the scene panel (the full stop key frames it in the view).")));
         all
     }
 
@@ -104,7 +108,7 @@ impl App {
         let area = egui::Modal::default_area(id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, screen.height() * 0.14)).default_height(480.0);
         let r = egui::Modal::new(id).area(area).frame(style::floating_ctx(ctx).inner_margin(egui::Margin::same(8))).backdrop_color(egui::Color32::from_black_alpha(60)).show(ctx, |ui| {
             ui.set_width(520.0_f32.min(screen.width() - 40.0));
-            let field = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("Type a command, a shape or a look").font(egui::FontId::proportional(16.0)).margin(egui::Margin::symmetric(8, 7)).desired_width(f32::INFINITY));
+            let field = ui.add(egui::TextEdit::singleline(&mut pal.query).hint_text("Type a command, a shape, a look or an object's name").font(egui::FontId::proportional(16.0)).margin(egui::Margin::symmetric(8, 7)).desired_width(f32::INFINITY));
             field.request_focus();
             if field.changed() {
                 pal.at = 0;
@@ -137,7 +141,7 @@ impl App {
                     }
                     let col = if !e.can { v.weak_text_color() } else if lit { v.strong_text_color() } else { v.text_color() };
                     p.text(rect.left_center() + egui::vec2(8.0, 0.0), egui::Align2::LEFT_CENTER, &e.name, egui::FontId::proportional(14.0), col);
-                    p.text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, &e.side, egui::FontId::proportional(12.0), v.weak_text_color());
+                    p.text(rect.right_center() - egui::vec2(8.0, 0.0), egui::Align2::RIGHT_CENTER, &e.side, egui::FontId::proportional(12.0), if lit { style::WEAK_LIT } else { v.weak_text_color() });
                     if resp.clicked() {
                         pal.at = i;
                         run = Some(i);
@@ -180,6 +184,7 @@ impl App {
             Do::Add(ty) => self.add_object(ty),
             Do::Light => self.add_light(),
             Do::Environment => self.show_env = true,
+            Do::Select(top) => self.sel = Selection::Node { top, sub: vec![] },
         }
     }
 }

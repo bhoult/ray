@@ -481,7 +481,7 @@ impl App {
         if woken && !(shove.spoken && doc.can_undo()) {
             // (one undo step back to before anything was shoved)
             shove.spoken = true;
-            doc.checkpoint(true);
+            doc.step("shove things");
             self.say("things give way as you walk into them (back in editing, Ctrl+Z puts them back)");
         }
     }

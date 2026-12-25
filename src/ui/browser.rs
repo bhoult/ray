@@ -212,7 +212,7 @@ impl App {
         let here = self.path.clone();
         let Some(d) = &mut self.file_dialog else { return };
         let mut open = true;
-        let (mut go, mut pick, mut cancel, mut into) = (false, None, false, None);
+        let (mut go, mut pick, mut cancel, mut into, mut new) = (false, None, false, None, false);
         let title = if d.save { "Save scene as" } else { "Open a scene" };
         let screen = ctx.content_rect();
         let size = egui::vec2((screen.width() - 120.0).clamp(420.0, 1130.0), (screen.height() - 200.0).clamp(320.0, 860.0));
@@ -371,6 +371,15 @@ impl App {
                 if r.clicked() {
                     cancel = true;
                 }
+                // (here, not a card among the scenes: those start scrolled to
+                // the one that is open)
+                if !d.save {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let r = ui.button("+ New scene").on_hover_text("Begin a scene of your own: a floor under a clear sky.");
+                        super::script::mark(ctx, "New scene", r.rect);
+                        new = r.clicked();
+                    });
+                }
             });
             if d.save && d.confirm.is_some() {
                 ui.colored_label(style::WARN, format!("{} exists. Replace writes over it.", d.target().display()));
@@ -383,6 +392,9 @@ impl App {
         });
         if let Some(dir) = into {
             d.go(dir);
+        }
+        if new {
+            return self.new_scene();
         }
         let target = d.target();
         let (save, ask) = (d.save, d.must_ask(&here));

@@ -6,6 +6,7 @@ use eframe::egui::{self, Key, KeyboardShortcut as Ks, Modifiers};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Act {
+    New,
     Open,
     Save,
     SaveAs,
@@ -22,6 +23,8 @@ pub enum Act {
     Cut,
     Paste,
     Deselect,
+    Next,
+    Previous,
     DropAll,
     Reset,
     Pause,
@@ -70,6 +73,9 @@ const fn cmd_shift(k: Key) -> Ks {
 
 pub const ACTIONS: &[Action] = &[
     Action { act: Act::Open, name: "Open…", keys: &[cmd(Key::O)], tip: "Open another scene file (the folder of the scene open now is listed: saves/ holds every scene and the quick save)." },
+    // (after Open: the first of these is what Ctrl+K and Enter do with nothing
+    // typed)
+    Action { act: Act::New, name: "New scene", keys: &[cmd(Key::N)], tip: "An empty floor under a clear sky, to build on. It is named when it is first saved. With unsaved edits it asks a second time (they are kept: File > Recover unsaved edits, when that scene is opened again)." },
     Action { act: Act::Save, name: "Save", keys: &[cmd(Key::S)], tip: "Write the scene, with your edits, back to its file, along with the camera where it is now and every render setting: the file opens as you left it." },
     Action { act: Act::SaveAs, name: "Save as…", keys: &[cmd_shift(Key::S)], tip: "Write the scene, the camera and every render setting to a new file, and go on editing that one." },
     Action {
@@ -127,6 +133,8 @@ pub const ACTIONS: &[Action] = &[
         keys: &[cmd_shift(Key::A)],
         tip: "Select nothing: the outline and the handles go. Esc does the same once no window is open, and so does a click on empty sky; inside a room every click lands on something.",
     },
+    Action { act: Act::Next, name: "Select next", keys: &[key(Key::PageDown)], tip: "The next object in the list (with a part of one selected, the next part). The full stop key frames it; Ctrl+K and a name selects any object." },
+    Action { act: Act::Previous, name: "Select previous", keys: &[key(Key::PageUp)], tip: "The previous object in the list (with a part of one selected, the previous part)." },
     Action {
         act: Act::DropAll,
         name: "Drop all",
@@ -185,7 +193,7 @@ pub const ACTIONS: &[Action] = &[
     Action { act: Act::Modifiers, name: "Modifiers", keys: &[key(Key::K)], tip: "Twist, bend, ripples, bumps, bricks...: each on a sample block; click one to apply it to the selection." },
     Action { act: Act::Headlight, name: "Headlight", keys: &[key(Key::L)], tip: "A light at the camera, on or off: it lights whatever you look at (inside objects, a fractal's crevices). Its strength is in Render > Lighting." },
     Action { act: Act::Sound, name: "Sound", keys: &[key(Key::N)], tip: "Hear the scene, or not: blows, splashes, steps, the wind and the waves. How loud is in Preferences > Sound." },
-    Action { act: Act::Palette, name: "Find a command…", keys: &[cmd(Key::K)], tip: "Type a few letters of any command, render mode, look or shape to add; Enter runs the one that is lit, the arrows choose another." },
+    Action { act: Act::Palette, name: "Find a command…", keys: &[cmd(Key::K)], tip: "Type a few letters of any command, render mode, look, shape to add or object to select; Enter runs the one that is lit, the arrows choose another." },
     Action { act: Act::Help, name: "Help", keys: &[key(Key::F1)], tip: "Every shape, parameter, material setting and control." },
     Action {
         act: Act::Preferences,

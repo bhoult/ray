@@ -11,6 +11,7 @@ mod browser;
 pub mod doc;
 mod emitter;
 mod config;
+mod fresh;
 mod game;
 mod hud;
 mod icons;
@@ -19,6 +20,7 @@ mod palette;
 mod record;
 mod recover;
 mod help;
+mod history;
 mod inspector;
 mod library;
 mod materials;
@@ -92,6 +94,15 @@ pub fn run(path: PathBuf, browse: bool) -> Result<(), String> {
     display::ask(None);
     // (unsaved edits kept long ago and never asked for: gone)
     std::thread::spawn(|| recover::prune(&recover::dir(), recover::KEEP));
+    // (`ray` alone, typed in a folder that is not its own: from there on it
+    // is as if started in its own, with the scenes and the material library.
+    // It ended with "saves/showcase.json: No such file or directory")
+    if browse
+        && !path.exists()
+        && let Some(home) = fresh::home()
+    {
+        let _ = std::env::set_current_dir(home);
+    }
     // the window on Vulkan (probing GL as well took 70 ms at start); where
     // that cannot open a window, again with GL
     match launch(&path, browse, wgpu::Backends::PRIMARY, &config, config_error.clone()) {
@@ -215,7 +226,11 @@ type Compiled = (serde_json::Value, Arc<Scene>, TerrainCache, Settings, Option<F
 /// Opens the window on `backends` (the scene loaded afresh for it).
 fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config: &config::Config, config_error: Option<String>) -> Result<(), String> {
     let config = config.clone();
-    let (mut v, moment) = crate::scene::read_doc(path).map_err(|e| format!("ray: {}: {e}", path.display()))?;
+    // (no scene named and none of ray's own to be found: a new one)
+    let none = browse && !path.exists();
+    let new = fresh::path(std::path::Path::new(""));
+    let path = if none { new.as_path() } else { path };
+    let (mut v, moment) = if none { (fresh::scene(), None) } else { crate::scene::read_doc(path).map_err(|e| format!("ray: {}: {e}", path.display()))? };
     crate::scene::json::migrate(&mut v);
     // (a screenshot: the file it came from is the one edited)
     let shot = moment.as_ref().map(|m| (path.to_path_buf(), m.clone()));
@@ -308,8 +323,9 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
                 app.say(format!("preferences: {e}"));
             }
             app.config_error = config_error;
+            app.desk.untitled = none;
             app.remember();
-            if browse {
+            if browse && !none {
                 app.file_dialog = Some(FileDialog::new(false, &app.path));
             }
             Ok(Box::new(app))
@@ -323,6 +339,19 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
     })
 }
 
+/// A checkerboard floor, 2 km across, round `x`, `z`.
+fn floor([x, z]: [f64; 2]) -> serde_json::Value {
+    serde_json::json!({
+        "name": "floor",
+        "type": "terrain",
+        "noise": "flat",
+        "size": 2000,
+        "base": 0,
+        "position": [x, 0, z],
+        "material": { "color": [0.5, 0.48, 0.45], "color2": [0.22, 0.21, 0.2], "texture": "checker", "texture_scale": 1, "roughness": 0.7, "space": "world" }
+    })
+}
+
 /// Why a command is greyed out (its menu entry says so on hover).
 fn why_not(act: Act) -> &'static str {
     match act {
@@ -333,6 +362,7 @@ fn why_not(act: Act) -> &'static str {
         Act::Isolate => "Select an object first.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
         Act::Recover => "No unsaved edits were kept for this scene.",
+        Act::Revert => "This scene has no file yet.",
         Act::RecordAround => "Not while recording, nor in game mode.",
         _ => "",
     }
@@ -1130,6 +1160,14 @@ struct Desk {
     before: Option<crate::settings::Settings>,
     /// a look saved into the file: its settings, and the scene's own under it
     under: Option<looks::Under>,
+    /// whether this run has a copy of the unsaved edits (recover.rs), and
+    /// what was kept with it
+    kept: bool,
+    kept_look: Option<looks::Aside>,
+    /// a new scene that has no file yet; and New scene asked for over
+    /// unsaved edits (it takes a second time)
+    untitled: bool,
+    new_armed: Option<Instant>,
     /// how far each step of RAY_TEST_INPUT is (tests)
     script: Vec<u8>,
     /// the scene browser's pictures (from when it is first opened)
@@ -1720,6 +1758,9 @@ impl App {
         }
         let under = self.under_look();
         self.store_view();
+        // (no edit of the scene: a step back would have taken the camera and
+        // the look saved out of the file's picture of them)
+        self.doc.everywhere(&["camera", "render"]);
         match self.doc.save(&path) {
             Ok(()) => {
                 looks::remember(&looks::file(), &path, under);
@@ -1728,6 +1769,7 @@ impl App {
                 self.mtime = mtime(&self.path);
                 self.changed_on_disk = false;
                 self.original_on_disk = false;
+                self.desk.untitled = false;
                 self.say(format!("saved {}", self.path.display()));
                 self.remember();
                 // (saved as it is: nothing is kept of its edits, an earlier
@@ -1818,7 +1860,13 @@ impl App {
     /// the physics reset. A file that does not load leaves the current scene as it is.
     /// A screenshot opens as the moment it was taken (take_moment).
     pub(super) fn open(&mut self, path: PathBuf) -> Result<(), String> {
-        let (mut v, moment) = crate::scene::read_doc(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (v, moment) = crate::scene::read_doc(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.open_doc(path, v, moment)
+    }
+
+    /// The scene `v` in place of the one in hand, as the file `path` (which
+    /// a new scene does not have yet), with a screenshot's `moment`.
+    fn open_doc(&mut self, path: PathBuf, mut v: serde_json::Value, moment: Option<serde_json::Value>) -> Result<(), String> {
         crate::scene::json::migrate(&mut v);
         // (its flames show as quick drafts first, a picture at once, and
         // are drawn in full on a thread as after a drag: the flames scene's
@@ -1842,6 +1890,7 @@ impl App {
         self.settings = s;
         self.path = moment.as_ref().map_or_else(|| path.clone(), |m| still_source(&path, m));
         self.desk.before = None;
+        self.desk.untitled = !path.exists();
         // (by the scene's own path: a screenshot opened is of the scene it was
         // taken of)
         self.desk.under = looks::recall(&looks::file(), &self.path);
@@ -1881,7 +1930,7 @@ impl App {
         self.pointer_edits = false;
         self.motion_from = self.posted;
         self.speed = self.scene.camera.speed;
-        self.say(format!("opened {}", self.path.display()));
+        self.say(if self.desk.untitled { "a new scene: Save gives it a name".to_string() } else { format!("opened {}", self.path.display()) });
         if let Some(m) = &moment {
             self.take_moment(&path, m);
         }
@@ -1915,12 +1964,22 @@ impl App {
         if self.keep_failed.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.kept_version = 0;
         }
-        if !self.config.keep_edits || !self.doc.dirty || self.doc.version == self.kept_version {
+        // (undone back to what the file has: there is nothing to recover)
+        if !self.doc.dirty && std::mem::take(&mut self.desk.kept) {
+            recover::forget(&recover::dir(), &self.path);
+            self.kept_version = 0;
+        }
+        if !self.config.keep_edits || !self.doc.dirty {
             return;
         }
         // (RAY_TEST_KEEP_EVERY=seconds: sooner, and said, for tests)
         let test = std::env::var("RAY_TEST_KEEP_EVERY").ok().and_then(|v| v.parse::<f32>().ok());
         if !now && self.last_keep.elapsed().as_secs_f32() < test.unwrap_or(recover::EVERY) {
+            return;
+        }
+        // (a look put on since is as much to keep as an edit)
+        let look = self.aside();
+        if self.doc.version == self.kept_version && look == self.desk.kept_look {
             return;
         }
         if !now && test.is_some() {
@@ -1934,9 +1993,11 @@ impl App {
         self.last_keep = Instant::now();
         let mut v = self.doc.v.clone();
         self.view_into(&mut v);
+        (self.desk.kept, self.desk.kept_look) = (true, look);
+        let look = look.and_then(|a| serde_json::to_string(&a).ok());
         let (dir, scene, failed) = (recover::dir(), self.path.clone(), self.keep_failed.clone());
         let write = move || {
-            let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| recover::write(&dir, &scene, &(t + "\n")).map_err(|e| e.to_string()));
+            let r = serde_json::to_string(&v).map_err(|e| e.to_string()).and_then(|t| recover::write(&dir, &scene, &(t + "\n"), look.as_deref()).map_err(|e| e.to_string()));
             if let Err(e) = r {
                 eprintln!("ray: unsaved edits could not be kept in {}: {e}", dir.display());
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1987,9 +2048,10 @@ impl App {
         // stays until the scene is saved)
         self.config.recent = recent;
         self.path = scene;
+        self.desk.untitled = !self.path.exists();
         // (opened as the copy, which has no look of its own on record: the
         // next save would have forgotten what is under the scene's)
-        self.desk.under = looks::recall(&looks::file(), &self.path);
+        self.take_aside(looks::Aside::read(&kept));
         self.mtime = mtime(&self.path);
         self.changed_on_disk = false;
         let on_disk = crate::scene::read_doc(&self.path).ok().map(|(mut v, _)| {
@@ -1998,7 +2060,7 @@ impl App {
         });
         let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
         self.original_on_disk = !unsaved;
-        self.doc.dirty = unsaved;
+        self.doc.set_unsaved(unsaved);
         self.recovery = Some((kept, when));
         // (this run has no copy of its own of what it recovered: the next
         // write, or the window closing, makes one)
@@ -2010,6 +2072,10 @@ impl App {
     /// The scene file in hand goes first in File > Open recent (not the
     /// quick save slot: F9 is the way to it).
     fn remember(&mut self) {
+        // (nothing to open yet)
+        if self.desk.untitled {
+            return;
+        }
         let slot = std::fs::canonicalize(self.quick_save_path()).ok();
         if slot.is_none() || std::fs::canonicalize(&self.path).ok() != slot {
             self.config.remember(&self.path);
@@ -2044,7 +2110,7 @@ impl App {
         });
         let unsaved = !on_disk.is_some_and(|v| crate::scene::same_scene(&v, &self.doc.v));
         self.original_on_disk = !unsaved;
-        self.doc.dirty = unsaved;
+        self.doc.set_unsaved(unsaved);
         (self.game, self.gun) = (None, None);
         let walker = moment.get("game").and_then(|g| Some((serde_json::from_value::<[f64; 3]>(g.get("feet")?.clone()).ok()?, g.get("height")?.as_f64()?, g.get("frame").and_then(|f| serde_json::from_value::<[[f64; 3]; 3]>(f.clone()).ok()))));
         self.cam.frame = None;
@@ -2657,7 +2723,7 @@ impl App {
             for (i, name) in views.iter().enumerate() {
                 ui.horizontal(|ui| {
                     let keys = if i < 9 { ui.ctx().format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9][i])) } else { String::new() };
-                    if ui.add(egui::Button::new(format!("{}  {name}", i + 1)).shortcut_text(keys)).on_hover_text("Go to this view.").clicked() {
+                    if ui.add(egui::Button::new(format!("{}  {name}", i + 1)).shortcut_text(style::keys(keys))).on_hover_text("Go to this view.").clicked() {
                         go = Some(i);
                     }
                     if icons::tool(ui, Icon::Close, "Remove", false, 20.0).on_hover_text("Take this view out of the list (Ctrl+Z brings it back).").clicked() {
@@ -3050,6 +3116,8 @@ impl App {
     fn drop_all(&mut self) {
         // (held still, nothing would fall)
         self.pause(false);
+        // (one undo step back to where everything stood)
+        self.doc.step("drop all");
         self.placed.0.clear();
         for o in 0..self.scene.objects.len() {
             let ob = &self.scene.objects[o];
@@ -3958,11 +4026,9 @@ impl App {
             return;
         }
         match act {
+            Act::New => self.new_scene(),
             Act::Open => self.file_dialog = Some(FileDialog::new(false, &self.path)),
-            // (how it went is said on screen)
-            Act::Save => {
-                let _ = self.save();
-            }
+            Act::Save => self.save_by_hand(),
             Act::QuickSave => {
                 let _ = self.quick_save();
             }
@@ -4010,6 +4076,8 @@ impl App {
             }
             Act::Heat => self.heat = !self.heat,
             Act::Deselect => self.sel = Selection::None,
+            Act::Next => self.sel = self.doc.along(&self.sel, 1),
+            Act::Previous => self.sel = self.doc.along(&self.sel, -1),
             Act::Isolate => {
                 self.isolate = match (&self.isolate, &self.sel) {
                     (None, Selection::Node { top, .. }) => Some((*top, self.doc.objects().len())),
@@ -4093,6 +4161,8 @@ impl App {
         match act {
             Act::Panels if !(self.show_scene || self.show_render || self.show_perf) => "Show panels".into(),
             Act::Pause if self.paused.is_some() => "Resume".into(),
+            Act::Undo => self.doc.undo_name().map_or("Undo".into(), |n| format!("Undo {n}")),
+            Act::Redo => self.doc.redo_name().map_or("Redo".into(), |n| format!("Redo {n}")),
             Act::Frame if !matches!(self.sel, Selection::Node { .. }) => "Frame everything".into(),
             Act::Recover => match &self.recovery {
                 Some((_, when)) => format!("Recover unsaved edits ({})", recover::ago(*when)),
@@ -4141,6 +4211,7 @@ impl App {
             Act::Isolate => node || self.isolate.is_some(),
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
+            Act::Revert => !self.desk.untitled,
             Act::RecordAround => self.recorder.is_none() && self.game.is_none(),
             _ => true,
         }
@@ -4151,11 +4222,11 @@ impl App {
     fn item(&mut self, ui: &mut egui::Ui, act: Act) {
         let a = actions::get(act);
         let keys = actions::keys_text(ui.ctx(), a);
-        let button = egui::Button::new(self.act_name(act)).shortcut_text(keys).selected(self.act_on(act));
+        let button = egui::Button::new(self.act_name(act)).shortcut_text(style::keys(keys)).selected(self.act_on(act));
         if ui.add_enabled(self.can(act), button).on_hover_text(a.tip).on_disabled_hover_text(why_not(act)).clicked() {
             self.run_act(act);
             // a Revert (or Recover) that only asked stays open for the second click
-            let asked = (act == Act::Revert && self.revert_armed.is_some()) || (act == Act::Recover && self.recover_armed.is_some());
+            let asked = (act == Act::New && self.desk.new_armed.is_some()) || (act == Act::Revert && self.revert_armed.is_some()) || (act == Act::Recover && self.recover_armed.is_some());
             if !asked {
                 ui.close();
             }
@@ -4185,10 +4256,10 @@ impl App {
     /// Puts the scene back as it was opened: every edit and everything the
     /// physics moved (one undo step), the start view.
     fn reset_scene(&mut self) {
-        self.doc.checkpoint(true);
+        self.doc.step("reset scene");
         self.doc.v = self.original.clone();
         self.doc.touch();
-        self.doc.dirty = !self.original_on_disk;
+        self.doc.set_unsaved(!self.original_on_disk);
         self.emitters.clear();
         self.world.bodies.clear();
         self.world.ripples.clear();
@@ -4221,19 +4292,34 @@ impl App {
     }
 
     fn undo(&mut self) {
-        if self.doc.undo() {
-            self.lost_bodies();
-            self.placed.0.clear();
-            self.say("undone");
+        if let Some(back) = self.doc.undo(&self.settings) {
+            self.gone_back("undone", back);
         }
     }
 
     fn redo(&mut self) {
-        if self.doc.redo() {
+        if let Some(back) = self.doc.redo(&self.settings) {
+            self.gone_back("redone", back);
+        }
+    }
+
+    /// The document went a step back (or on again): the rest follows it, and
+    /// what the step was is said.
+    fn gone_back(&mut self, how: &str, back: doc::Back) {
+        if let Some(p) = &back.picture {
+            looks::LOOKS[0].apply(p, &mut self.settings);
+        }
+        if let Some(sel) = back.sel {
+            self.sel = sel;
+        }
+        if back.scene {
             self.lost_bodies();
             self.placed.0.clear();
-            self.say("redone");
         }
+        if std::env::var_os("RAY_TEST_INPUT").is_some() {
+            eprintln!("test: {how}: {}", back.what);
+        }
+        self.say(format!("{how}: {}", back.what));
     }
 
     fn delete(&mut self) {
@@ -4396,16 +4482,7 @@ impl App {
 
     /// The checkerboard floor: flat terrain under the camera.
     fn add_floor(&mut self) {
-        let (x, z) = ((self.cam.pos.x as f64).round(), (self.cam.pos.z as f64).round());
-        self.sel = self.doc.add_object(serde_json::json!({
-            "name": "floor",
-            "type": "terrain",
-            "noise": "flat",
-            "size": 2000,
-            "base": 0,
-            "position": [x, 0, z],
-            "material": { "color": [0.5, 0.48, 0.45], "color2": [0.22, 0.21, 0.2], "texture": "checker", "texture_scale": 1, "roughness": 0.7, "space": "world" }
-        }));
+        self.sel = self.doc.add_object(floor([(self.cam.pos.x as f64).round(), (self.cam.pos.z as f64).round()]));
     }
 
     /// A ready-made light: a small glowing sphere that floats, 4 m ahead.
@@ -4445,6 +4522,7 @@ impl App {
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             let file = ui.menu_button("File", |ui| {
+                self.item(ui, Act::New);
                 self.item(ui, Act::Open);
                 self.recent_menu(ui);
                 self.item(ui, Act::Save);
@@ -4501,6 +4579,8 @@ impl App {
                 self.item(ui, Act::Copy);
                 self.item(ui, Act::Cut);
                 self.item(ui, Act::Paste);
+                self.item(ui, Act::Next);
+                self.item(ui, Act::Previous);
                 self.item(ui, Act::Deselect);
                 ui.separator();
                 self.item(ui, Act::DropAll);
@@ -4533,7 +4613,7 @@ impl App {
                 ui.separator();
                 ui.menu_button("Render mode", |ui| {
                     for (k, m) in Mode::ALL.into_iter().enumerate() {
-                        if ui.add(egui::Button::selectable(self.settings.mode == m, m.label()).shortcut_text(format!("{}", k + 1))).clicked() {
+                        if ui.add(egui::Button::selectable(self.settings.mode == m, m.label()).shortcut_text(style::keys(format!("{}", k + 1)))).clicked() {
                             self.settings.mode = m;
                             ui.close();
                         }
@@ -4557,7 +4637,7 @@ impl App {
                     (help::Tab::Controls, "Controls", "Mouse and keyboard."),
                 ] {
                     let keys = actions::keys_text(ui.ctx(), actions::get(Act::Help));
-                    let b = egui::Button::new(name).shortcut_text(if tab == help::Tab::Shapes { keys } else { String::new() });
+                    let b = egui::Button::new(name).shortcut_text(style::keys(if tab == help::Tab::Shapes { keys } else { String::new() }));
                     if ui.add(b).on_hover_text(tip).clicked() {
                         help::show_tab(ui.ctx(), tab);
                         self.help = true;
@@ -4580,10 +4660,15 @@ impl App {
             }
             ui.separator();
             let name = self.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+            let (name, tip) = match (self.desk.untitled, self.doc.dirty) {
+                (true, _) => ("new scene".to_string(), "It has no file yet: Ctrl+S asks for its name."),
+                (_, true) => (name, "Unsaved edits (Ctrl+S saves)."),
+                _ => (name, "Saved."),
+            };
             if self.doc.dirty {
-                ui.label(egui::RichText::new(format!("{name} ●")).font(style::strong(13.0)).color(ui.visuals().strong_text_color())).on_hover_text("Unsaved edits (Ctrl+S saves).");
+                ui.label(egui::RichText::new(format!("{name} ●")).font(style::strong(13.0)).color(ui.visuals().strong_text_color())).on_hover_text(tip);
             } else {
-                ui.label(name).on_hover_text("Saved.");
+                ui.label(name).on_hover_text(tip);
             }
             if self.changed_on_disk {
                 ui.colored_label(style::WARN, "changed on disk")
@@ -4626,7 +4711,7 @@ impl App {
                     // (its folder beside it: two scenes may share a name)
                     let dir = p.parent().map(config::tilde).unwrap_or_default();
                     let tip = format!("{}\n{}", p.display(), if self.doc.dirty { "Unsaved edits to this scene would be lost: it asks a second time." } else { "Open this scene." });
-                    if ui.add(egui::Button::new(name).shortcut_text(dir)).on_hover_text(tip).clicked() {
+                    if ui.add(egui::Button::new(name).shortcut_text(style::keys(dir))).on_hover_text(tip).clicked() {
                         pick = Some(p.clone());
                         ui.close();
                     }
@@ -4680,7 +4765,7 @@ impl App {
             // text says it)
             let own = if self.self_moving() && (mw, mh) != (w, h) && ui.available_width() > 460.0 { " · the scene moves (Z holds it)" } else { "" };
             ui.label(egui::RichText::new(format!("{:.0} fps · {size}{own}", self.view_fps)).color(ui.visuals().text_color())).on_hover_text(
-                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > moving frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off; it is not drawn at under a third of the resolution for long, but at fewer images a second.",
+                "The view or the scene is moving: images a second, and the pixels each is drawn at. With a frame rate to hold (Render > While moving > frame rate), a moving view is drawn at as many pixels as fit in a frame's time, and whole again when it stops. A scene that keeps moving by itself (a fountain running, a sea's waves) stays so until it is held still (Z, the ⏸ button), or always whole with Preferences > smooth scene motion off; it is not drawn at under a third of the resolution for long, but at fewer images a second.",
             );
             return;
         }
@@ -5130,6 +5215,10 @@ impl eframe::App for App {
         self.frame_ms = if self.frame_ms == 0.0 { dt * 1000.0 } else { self.frame_ms * 0.9 + dt * 100.0 };
         self.frames += 1;
         self.pointer_at_work = ctx.is_using_pointer() || self.test_draft;
+        // (what the user has hold of: a press of the pointer, or the field
+        // typed in. All it changes until it is let go is one undo step)
+        let press = ctx.input(|i| if i.pointer.any_down() { i.pointer.press_start_time().map(f64::to_bits) } else { None });
+        self.doc.frame(press.or_else(|| ctx.memory(|m| m.focused()).map(|id| id.value())), &self.sel);
         // (here, not in the browser's window: that is not drawn in game mode)
         if let Some(t) = &self.desk.thumbs {
             t.rest(self.file_dialog.is_none() || self.view_in_use());
@@ -5890,13 +5979,13 @@ impl App {
             }
         }
         if self.show_scene {
-            egui::SidePanel::left("scene").resizable(true).default_width(360.0).show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.scene_panel(ui));
+            egui::SidePanel::left("scene").resizable(true).default_width(360.0).min_width(334.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| style::held(ui, |ui| self.scene_panel(ui)));
             });
         }
         if self.show_render {
-            egui::SidePanel::right("render").resizable(true).default_width(310.0).show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.render_panel(ui));
+            egui::SidePanel::right("render").resizable(true).default_width(332.0).min_width(324.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| style::held(ui, |ui| self.render_panel(ui)));
             });
         }
         if self.help {
@@ -5913,7 +6002,7 @@ impl App {
             // beside the render panel (the view's edge; before the first frame
             // has measured it, the screen's less that panel's width)
             let screen = ctx.content_rect();
-            let right = if self.view_rect.width() > 1.0 { self.view_rect.right() } else { screen.right() - 320.0 };
+            let right = if self.view_rect.width() > 1.0 { self.view_rect.right() } else { screen.right() - 332.0 };
             let at = egui::pos2(right - 8.0, screen.top() + 40.0);
             egui::Window::new("Environment")
                 .open(&mut open)
@@ -5923,7 +6012,7 @@ impl App {
                 // (as tall as its rows where the window has the room: at
                 // 560 points its colours were below the fold)
                 .default_height((ctx.content_rect().height() - at.y - 190.0).clamp(560.0, 900.0))
-                .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| self.env_inspector(ui)));
+                .show(ctx, |ui| egui::ScrollArea::vertical().show(ui, |ui| style::held(ui, |ui| self.env_inspector(ui))));
             self.show_env = open;
         }
     }

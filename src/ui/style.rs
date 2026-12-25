@@ -20,8 +20,12 @@ pub const QUANTITY: Color32 = Color32::from_rgb(0x4a, 0x93, 0xe6);
 pub const GOOD: Color32 = Color32::from_rgb(0x62, 0xb8, 0x7a);
 pub const WARN: Color32 = Color32::from_rgb(0xff, 0x8a, 0x5c);
 pub const ERROR: Color32 = Color32::from_rgb(0xf0, 0x5a, 0x5a);
-/// The width of the name column of property rows.
+/// The width of the name column of property rows (their longest name's, so
+/// that the editors start on one line down every section of a panel), and
+/// the least of a number's box (so that they end on one).
 pub const LABEL_W: f32 = 118.0;
+const VALUE_W: f32 = 56.0;
+const ROW_GAP: f32 = 10.0;
 
 /// UI fonts from the system, ahead of egui's light default (which stays
 /// behind them, with the emoji and symbol fallbacks): Noto Sans for the
@@ -46,6 +50,10 @@ const RAISED: Color32 = Color32::from_gray(0x27);
 const CONTROL: Color32 = Color32::from_gray(0x31);
 const LIT: Color32 = Color32::from_gray(0x3f);
 const EDGE: Color32 = Color32::from_gray(0x36);
+/// Text that comes second: 4.5 to 1 and over on every surface but a lit one,
+/// where it is `WEAK_LIT` (the keys in a menu, at the right of the palette).
+const WEAK: Color32 = Color32::from_gray(0x98);
+pub const WEAK_LIT: Color32 = Color32::from_gray(0xb8);
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
@@ -85,8 +93,9 @@ pub fn apply(ctx: &egui::Context) {
         sp.icon_width_inner = 9.0;
         sp.menu_margin = egui::Margin::same(6);
         sp.window_margin = egui::Margin::same(12);
-        // (thin, and there only while a list is under the pointer)
-        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, ..egui::style::ScrollStyle::floating() };
+        // (thin, and faint until a list is under the pointer; but there: a
+        // list cut off at a whole row looked like all there was)
+        sp.scroll = egui::style::ScrollStyle { bar_width: 7.0, floating_width: 3.0, dormant_handle_opacity: 0.35, ..egui::style::ScrollStyle::floating() };
         let v = &mut s.visuals;
         *v = egui::Visuals::dark();
         v.panel_fill = PANEL;
@@ -104,7 +113,7 @@ pub fn apply(ctx: &egui::Context) {
         v.hyperlink_color = QUANTITY;
         v.warn_fg_color = WARN;
         v.error_fg_color = ERROR;
-        v.weak_text_color = Some(Color32::from_gray(0x8e));
+        v.weak_text_color = Some(WEAK);
         for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
             w.corner_radius = CornerRadius::same(4);
             w.expansion = 0.0;
@@ -140,6 +149,42 @@ pub fn floating_ctx(ctx: &egui::Context) -> egui::Frame {
     egui::Frame::popup(&ctx.style()).fill(Color32::from_rgba_unmultiplied(0x22, 0x22, 0x22, 0xf2)).stroke(Stroke::new(1.0, Color32::from_white_alpha(24)))
 }
 
+/// The keys at the right of a menu's entry, which is lit under the pointer.
+pub fn keys(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).color(WEAK_LIT)
+}
+
+/// What a panel holds, kept to the panel's width: egui widens a panel by what
+/// a row runs over it, on every frame again, and never back, and the view
+/// beside it is then drawn anew at another size. Clear of the scroll bar too,
+/// whether there is one or not: nothing moves aside as it comes and goes.
+pub fn held<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let room = ui.available_rect_before_wrap();
+    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(room.with_max_x(room.right() - 6.0)));
+    let r = body(&mut inner);
+    ui.advance_cursor_after_rect(inner.min_rect().with_max_x(room.right()));
+    r
+}
+
+/// Before a slider with something ahead of it in its row (a box to tick, a
+/// colour): narrower by as much, so that its value box stands with the others.
+pub fn rest(ui: &mut egui::Ui) {
+    let ahead = ui.cursor().left() - ui.min_rect().left();
+    let sp = ui.spacing_mut();
+    sp.slider_width = (sp.slider_width - ahead).max(30.0);
+}
+
+/// Before a button in a wrapped row that is not simply one (a menu, one that
+/// can be greyed out): on to the next line if it has no room on this. (egui
+/// moves only plain buttons on: the others ran out of the panel, and the
+/// panel grew by as much, with the picture drawn anew at another size.)
+pub fn room(ui: &mut egui::Ui, text: &str) {
+    let w = ui.painter().layout_no_wrap(text.to_string(), TextStyle::Button.resolve(ui.style()), Color32::WHITE).size().x;
+    if ui.available_size_before_wrap().x < w + 2.0 * ui.spacing().button_padding.x {
+        ui.end_row();
+    }
+}
+
 /// The one button of a window that does what it is for.
 pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(egui::RichText::new(text).font(strong(13.0)).color(Color32::from_gray(0x16))).fill(ACCENT))
@@ -149,8 +194,14 @@ pub fn primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
 pub fn title(ui: &mut egui::Ui, text: &str, right: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).heading().color(ui.visuals().strong_text_color())).truncate());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+        // (the right end first: a long name takes what that leaves, not the
+        // whole row with the rest run out of the panel)
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            right(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(text).heading().color(ui.visuals().strong_text_color())).truncate());
+            });
+        });
     });
     ui.add_space(2.0);
 }
@@ -263,11 +314,15 @@ pub fn props_wide<R>(ui: &mut egui::Ui, label_w: f32, id: impl std::hash::Hash, 
         // set before the grid: inside it the cells' widths come from the last frame
         // (room for the value box too: a row wider than the panel would widen
         // it, and the next frame's sliders with it)
-        ui.spacing_mut().slider_width = (w - label_w - 104.0).clamp(60.0, 260.0);
+        let sp = ui.spacing_mut();
+        sp.interact_size.x = VALUE_W;
+        // (a list of choices fills the column too)
+        sp.combo_width = (w - label_w - ROW_GAP).clamp(100.0, 260.0 + VALUE_W);
+        sp.slider_width = (w - label_w - ROW_GAP - VALUE_W - sp.item_spacing.x).clamp(60.0, 260.0);
         // (a slider's filled part is egui's selection colour: here it says how
         // much, `segmented` puts the other back)
         ui.visuals_mut().selection.bg_fill = QUANTITY.gamma_multiply(0.75);
-        egui::Grid::new(id).num_columns(2).min_col_width(label_w).spacing([10.0, 5.0]).show(ui, body).inner
+        egui::Grid::new(id).num_columns(2).min_col_width(label_w).spacing([ROW_GAP, 5.0]).show(ui, body).inner
     })
     .inner
 }
@@ -289,14 +344,22 @@ pub fn row<R>(ui: &mut egui::Ui, name: &str, tip: &str, add: impl FnOnce(&mut eg
     r
 }
 
+/// A slider's number as text: a zero with four decimals at most, where one
+/// that runs over decades wrote it 0.000000. (The text alone: egui's own limit
+/// on the decimals rounds the value too, each time the slider is drawn, and
+/// calls that a change: an edit no one made.)
+fn number(v: f64, decimals: RangeInclusive<usize>) -> String {
+    egui::emath::format_with_decimals_in_range(v, (*decimals.start()).min(4)..=*decimals.end())
+}
+
 /// A bounded number: a slider with its value box.
 pub fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, name: &str, tip: &str, v: &mut N, range: RangeInclusive<N>, log: bool) -> bool {
-    row(ui, name, tip, |ui| ui.add(egui::Slider::new(v, range).logarithmic(log)).on_hover_text(tip).changed())
+    row(ui, name, tip, |ui| ui.add(egui::Slider::new(v, range).logarithmic(log).custom_formatter(number)).on_hover_text(tip).changed())
 }
 
 /// `slider`, greyed out unless `on`.
 pub fn slider_if<N: egui::emath::Numeric>(ui: &mut egui::Ui, on: bool, name: &str, tip: &str, v: &mut N, range: RangeInclusive<N>, log: bool) -> bool {
-    row(ui, name, tip, |ui| ui.add_enabled(on, egui::Slider::new(v, range).logarithmic(log)).on_hover_text(tip).changed())
+    row(ui, name, tip, |ui| ui.add_enabled(on, egui::Slider::new(v, range).logarithmic(log).custom_formatter(number)).on_hover_text(tip).changed())
 }
 
 /// A switch.
@@ -350,7 +413,7 @@ pub fn row_text(ui: &egui::Ui, rect: egui::Rect, text: &str, kind: &str, selecte
     let v = ui.visuals();
     let (col, weak) = match (selected, dim) {
         (true, false) => (HELD_TEXT, HELD_TEXT.gamma_multiply(0.7)),
-        (_, true) => (v.weak_text_color(), v.weak_text_color().gamma_multiply(0.75)),
+        (_, true) => (v.weak_text_color(), v.weak_text_color()),
         _ => (Color32::from_gray(0xdc), v.weak_text_color()),
     };
     let p = ui.painter_at(rect);
@@ -362,5 +425,95 @@ pub fn row_text(ui: &egui::Ui, rect: egui::Rect, text: &str, kind: &str, selecte
     if !kind.is_empty() {
         let g = p.layout_no_wrap(kind.to_string(), TextStyle::Small.resolve(ui.style()), weak);
         p.galley(Pos2::new(rect.left() + tw + 7.0, line - base(&g)), g, weak);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG's contrast ratio of a text on an opaque surface.
+    fn contrast(text: Color32, on: Color32) -> f32 {
+        let light = |c: Color32| {
+            let [r, g, b] = [c.r(), c.g(), c.b()].map(|v| {
+                let v = v as f32 / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let (a, b) = (light(text), light(on));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// A row that runs over does not widen the panel it is in, nor does the
+    /// scroll bar that comes as there is more in it than its height.
+    #[test]
+    fn a_panel_keeps_its_width() {
+        let ctx = egui::Context::default();
+        let widths: Vec<f32> = (0..30)
+            .map(|frame| {
+                let tall = if frame < 3 { 20.0 } else { 30000.0 };
+                let mut w = 0.0;
+                let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                    let panel = egui::SidePanel::left("panel").default_width(300.0).show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| held(ui, |ui| ui.allocate_space(egui::vec2(ui.available_width() + 9.0, tall))));
+                    });
+                    w = panel.response.rect.width();
+                });
+                w
+            })
+            .collect();
+        assert!(widths.iter().all(|w| *w == widths[0]) && widths[0] >= 300.0, "{widths:?}");
+    }
+
+    /// A slider that is only looked at leaves its value as it is, however
+    /// fine, and says nothing changed; its zero is written short.
+    #[test]
+    fn a_slider_drawn_is_no_edit() {
+        let ctx = egui::Context::default();
+        let (mut fine, mut whole, mut touched) = (0.000_123_45f32, 7u32, false);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    props(ui, "rows", |ui| {
+                        touched |= slider(ui, "fine", "", &mut fine, 0.0..=0.05, true);
+                        touched |= slider_if(ui, false, "greyed out", "", &mut fine, 0.0..=0.05, true);
+                        touched |= slider(ui, "whole", "", &mut whole, 0..=16, false);
+                    });
+                });
+            });
+        }
+        assert_eq!((fine, whole, touched), (0.000_123_45, 7, false));
+        assert_eq!((number(0.0, 6..=15), number(0.0, 2..=15), number(4.0, 0..=0)), ("0.0000".into(), "0.00".into(), "4".into()));
+        assert_eq!(number(0.000_123_45, 6..=15), "0.00012345");
+    }
+
+    /// Text of every kind can be read on every surface it stands on: 4.5 to
+    /// 1, what WCAG asks of small text.
+    #[test]
+    fn text_can_be_read() {
+        assert!((contrast(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 0.01);
+        let held_weak = Color32::from_rgb(
+            (HELD_TEXT.r() as f32 * 0.7 + HELD.r() as f32 * 0.3) as u8,
+            (HELD_TEXT.g() as f32 * 0.7 + HELD.g() as f32 * 0.3) as u8,
+            (HELD_TEXT.b() as f32 * 0.7 + HELD.b() as f32 * 0.3) as u8,
+        );
+        for (what, text, on) in [
+            ("weak, a field", WEAK, FIELD),
+            ("weak, a panel", WEAK, PANEL),
+            ("weak, a window", WEAK, RAISED),
+            ("weak, a list's row under the pointer", WEAK, CONTROL),
+            ("keys, a menu's lit entry", WEAK_LIT, LIT),
+            ("keys, an entry that is on", WEAK_LIT, HELD),
+            ("held", HELD_TEXT, HELD),
+            ("a held row's kind", held_weak, HELD),
+            ("a link", QUANTITY, PANEL),
+            ("a warning", WARN, RAISED),
+            ("an error", ERROR, PANEL),
+            ("the main button", Color32::from_gray(0x16), ACCENT),
+        ] {
+            let k = contrast(text, on);
+            assert!(k >= 4.5, "{what}: {k:.2}");
+        }
     }
 }

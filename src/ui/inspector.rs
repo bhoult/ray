@@ -592,6 +592,15 @@ fn outline_ancestors(objects: &[Value], top: usize, path: &[usize]) -> Vec<Vec<u
     up
 }
 
+/// What stands beside a node's name over its parameters: its type, unless
+/// that is its name, and what it is a part of (whose row in the list may be
+/// far above it).
+fn kind(ty: &str, name: &str, whole: Option<&Value>) -> String {
+    let ty = if ty == name { "" } else { ty };
+    let of = whole.map_or(String::new(), |w| format!("in {}", super::history::name_of(w)));
+    [ty, &of].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" ")
+}
+
 /// How many nodes in `n`'s tree use the scene material `name`.
 fn uses(n: &Value, name: &str) -> usize {
     let me = (n.get("material").and_then(Value::as_str) == Some(name)) as usize;
@@ -604,12 +613,7 @@ impl App {
         ui.separator();
         match self.sel.clone() {
             Selection::Node { top, sub } => self.node_inspector(ui, top, sub),
-            Selection::None => {
-                ui.label(
-                    egui::RichText::new("Click an object in the view or in the list to see and edit its parameters.")
-                        .color(ui.visuals().weak_text_color()),
-                );
-            }
+            Selection::None => self.nothing_selected(ui),
         }
     }
 
@@ -895,8 +899,10 @@ impl App {
         let has_children = node.get("children").is_some_and(Value::is_array);
         // its own fields, to edit (what it holds stays where it is)
         let mut n = own_fields(node);
+        let whole = sub.split_last().and_then(|(_, p)| self.doc.node(top, p));
+        let kind = kind(&ty, &name, whole);
         style::title(ui, &name, |ui| {
-            ui.label(egui::RichText::new(&ty).color(ui.visuals().weak_text_color()));
+            ui.label(egui::RichText::new(kind).color(ui.visuals().weak_text_color()));
         });
         if let Some(i) = info {
             style::description(ui, i.desc, &mut self.config.whole_descriptions);
@@ -931,6 +937,7 @@ impl App {
                 action = Some("frame");
             }
             if sub.is_empty() && ty != "emitter" {
+                style::room(ui, "Into group");
                 ui.add_enabled_ui(!groups.is_empty(), |ui| {
                     ui.menu_button("Into group", |ui| {
                         for (g, label) in &groups {
@@ -952,6 +959,7 @@ impl App {
                 self.show_modifiers = true;
             }
             let emitter = ty == "emitter" && sub.is_empty();
+            style::room(ui, "Wrap in");
             ui.add_enabled_ui(!emitter, |ui| {
             ui.menu_button("Wrap in", |ui| {
                 // (a group holds whole objects: only those can go into one)
@@ -1037,12 +1045,10 @@ impl App {
             let total = self.cycles_in_all();
             let (cycles, evals) = (first..end).filter_map(|i| self.costs.get(i as usize)).fold((0, 0), |(c, e), k| (c + k.cycles, e + k.evals));
             let tpu = crate::render::ticks_per_us();
-            let mut text = format!(
-                "Cost: {:.1}% of the last frame's CPU time ({:.2} ms over all cores), {} evaluations of 8 points",
-                cycles as f64 / total * 100.0,
-                cycles as f64 / tpu / 1000.0,
-                evals
-            );
+            // (one line, whatever the numbers: at two or three by turns, as
+            // they changed, all the inspector below them moved)
+            let line = format!("CPU cost: {:.1}% of the last frame", cycles as f64 / total * 100.0);
+            let mut text = format!("{:.2} ms over all cores, {evals} evaluations of 8 points.", cycles as f64 / tpu / 1000.0);
             // (within one object: a group member's path goes on inside it)
             if end == first + 1
                 && let Some(id) = sub.get(o.path.len()..).and_then(|rest| o.node_id(rest))
@@ -1050,11 +1056,11 @@ impl App {
                 let all = o.node_cycles.first().copied().unwrap_or(0.0);
                 let mine = o.node_cycles.get(id).copied().unwrap_or(0.0);
                 if all > 0.0 {
-                    text += &format!("\nOne evaluation ≈ {all:.0} cycles; this node ≈ {mine:.0} ({:.0}%)", mine / all * 100.0);
+                    text += &format!(" One evaluation ≈ {all:.0} cycles; this node ≈ {mine:.0} ({:.0}%).", mine / all * 100.0);
                 }
             }
-            style::note(ui, text).on_hover_text(
-                "Measured while rendering: CPU cycles spent intersecting, shadowing, occluding and shading this object, summed over all threads. \
+            style::note(ui, line).on_hover_text(
+                text + "\n\nMeasured while rendering: CPU cycles spent intersecting, shadowing, occluding and shading this object, summed over all threads. \
                  The per-node figure is an estimate from timing each operation of the object's distance program.",
             );
         }
@@ -1453,7 +1459,6 @@ impl App {
     }
 
     pub(super) fn env_inspector(&mut self, ui: &mut egui::Ui) {
-        style::note(ui, "The scene's sun, sky, light, fog and gravity (saved with the scene; Ctrl+Z undoes).");
         let env = self.scene.env;
         let e = self.doc.v.get("environment").cloned().unwrap_or(json!({}));
         // one edit of the environment: `force` makes it an undo step of its own
@@ -1511,7 +1516,7 @@ impl App {
                             let m = (v * 60.0).round() as i64;
                             format!("{:02}:{:02}", m / 60 % 24, m % 60)
                         };
-                        ui.spacing_mut().slider_width -= 26.0;
+                        style::rest(ui);
                         if ui.add_enabled(on, egui::Slider::new(&mut h, 0.0..=24.0).custom_formatter(clock)).on_hover_text(tip).changed() {
                             set(&mut self.doc, "time_of_day", Some(json!((h as f64 * 100.0).round() / 100.0)), false);
                         }
@@ -1640,6 +1645,15 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_part_says_what_it_is_in() {
+        let car = json!({ "type": "union", "name": "car" });
+        assert_eq!(kind("box", "box", None), "");
+        assert_eq!(kind("box", "ramp", None), "box");
+        assert_eq!(kind("box", "box", Some(&car)), "in car");
+        assert_eq!(kind("cylinder", "wheel", Some(&json!({ "type": "group" }))), "cylinder in group");
+    }
 
     /// The inspector edits a node's own fields without copying what it
     /// holds, and writes back the node a whole copy edited the same way

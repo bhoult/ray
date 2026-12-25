@@ -101,13 +101,15 @@ impl App {
                 let own = self.own_settings();
                 let look = looks::LOOKS.iter().find(|l| l.is_on(&own, &self.settings)).map_or("by hand", |l| l.name);
                 eprintln!(
-                    "test: after {what}: scene {}, {} objects, mode {}, look {look}, browser {}, palette {}, unsaved {}, focus {keys}",
+                    "test: after {what}: scene {}, {} objects, mode {}, look {look}, browser {}, palette {}, unsaved {}, view {:.0}x{:.0}, focus {keys}",
                     self.path.file_name().unwrap_or_default().to_string_lossy(),
                     self.doc.objects().len(),
                     self.settings.mode.label(),
                     self.file_dialog.as_ref().map_or("closed".into(), |d| d.state()),
                     self.desk.palette.as_ref().map_or("closed".into(), |p| p.state()),
-                    self.doc.dirty
+                    self.doc.dirty,
+                    self.view_rect.width(),
+                    self.view_rect.height()
                 );
             }
         }

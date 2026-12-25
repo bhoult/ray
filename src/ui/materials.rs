@@ -121,7 +121,7 @@ fn hdr(ui: &mut egui::Ui, name: &str, c: &mut [f32; 3], tip: &str) -> bool {
     let changed = style::row(ui, name, tip, |ui| {
         ui.horizontal(|ui| {
             let a = ui.color_edit_button_rgb(&mut hue).on_hover_text(tip).changed();
-            ui.spacing_mut().slider_width -= 46.0;
+            style::rest(ui);
             let b = ui.add(egui::Slider::new(&mut s, 0.0..=1000.0).logarithmic(true)).on_hover_text(tip).changed();
             a || b
         })
@@ -283,7 +283,7 @@ fn optional(ui: &mut egui::Ui, v: &mut Option<f32>, first: f32, range: std::ops:
             if changed {
                 *v = set.then_some(first);
             }
-            ui.spacing_mut().slider_width -= 26.0;
+            style::rest(ui);
             match v {
                 Some(x) => changed |= ui.add(egui::Slider::new(x, range).logarithmic(true)).on_hover_text(tip).changed(),
                 None => {

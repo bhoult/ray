@@ -1,8 +1,10 @@
 //! The scene being edited: the JSON document itself (so saving writes back
 //! what was loaded, plus the edits, in the same key order), node addressing,
-//! and undo / redo.
+//! and undo / redo (history.rs says what a step is called).
 
+use super::history::{change, name_of};
 use crate::math::{Mat3, Vec3};
+use crate::settings::Settings;
 use serde_json::{Map, Value};
 use std::time::Instant;
 
@@ -17,15 +19,63 @@ pub enum Selection {
 
 pub struct Doc {
     pub v: Value,
-    undo: Vec<Value>,
-    redo: Vec<Value>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     last_edit: Option<Instant>,
     pub dirty: bool,
     /// new on every change (recompile), and never the same as any other
     /// document's: what is kept for one version (compiled, the inspector's
     /// work) is not taken for a scene opened since
     pub version: u64,
+    /// which document this is, whatever way it was come to: undone and done
+    /// again it is the same one (a version is new each time). The one the
+    /// file holds, if any: undone back to it, nothing is unsaved
+    state: u64,
+    saved: Option<u64>,
+    /// what the user has hold of (the pointer, a field typed in), frames
+    /// since, and whether the last step was made with it: until it is let
+    /// go, everything it changes is that one step, however long it takes
+    hand: Option<u64>,
+    idle: u8,
+    in_hand: bool,
+    /// the step just begun goes into the one before it if it turns out to
+    /// change the same thing
+    may_join: bool,
+    /// what is selected, as the frame began
+    sel: Selection,
+    /// the name of the step to be undone, as last worked out: for which
+    /// version, with how many steps
+    named: std::cell::RefCell<Option<(u64, usize, Option<String>)>>,
 }
+
+/// A step of the history: what it changed, as that was before it (undone:
+/// as it was after).
+struct Step {
+    /// the scene, and which it was; none for a change of the picture alone
+    v: Option<Value>,
+    state: u64,
+    /// the picture's settings; none where the step left them alone
+    picture: Option<Settings>,
+    sel: Selection,
+    /// what it is called, where comparing the scenes would not say
+    name: Option<String>,
+}
+
+/// What an undo (or a redo) went back to.
+pub struct Back {
+    pub what: String,
+    /// the picture's settings to put back
+    pub picture: Option<Settings>,
+    /// the scene is another now
+    pub scene: bool,
+    /// what to select, where the step added, took out or moved objects in the
+    /// list: the selection of now would be of another one
+    pub sel: Option<Selection>,
+}
+
+/// Edits of the same thing no further apart than this are one step (key
+/// presses; what the pointer does until it is let go is one in any case).
+const JOIN_SECS: f32 = 1.0;
 
 /// The next document version (process-wide: see Doc::version).
 fn next_version() -> u64 {
@@ -41,7 +91,43 @@ impl Doc {
         if !v.is_object() {
             v = Value::Object(Map::new());
         }
-        Doc { v, undo: Vec::new(), redo: Vec::new(), last_edit: None, dirty: false, version: next_version() }
+        let version = next_version();
+        Doc {
+            v,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            last_edit: None,
+            dirty: false,
+            version,
+            state: version,
+            saved: Some(version),
+            hand: None,
+            idle: 0,
+            in_hand: false,
+            may_join: false,
+            sel: Selection::None,
+            named: Default::default(),
+        }
+    }
+
+    /// A frame of the window begins with `hand` (the pointer, a field's
+    /// number) on something and `sel` selected.
+    pub fn frame(&mut self, hand: Option<u64>, sel: &Selection) {
+        // (a widget still changes its value in the frame it is let go)
+        self.idle = if hand.is_some() { 0 } else { self.idle.saturating_add(1) };
+        if self.idle > 1 || (hand.is_some() && hand != self.hand) {
+            self.hand = hand;
+            self.in_hand = false;
+        }
+        if self.sel != *sel {
+            self.sel = sel.clone();
+        }
+    }
+
+    /// Whether the scene is as its file has it.
+    pub fn set_unsaved(&mut self, on: bool) {
+        self.dirty = on;
+        self.saved = (!on).then_some(self.state);
     }
 
     pub fn objects(&self) -> &[Value] {
@@ -67,11 +153,7 @@ impl Doc {
     }
 
     pub fn node(&self, top: usize, sub: &[usize]) -> Option<&Value> {
-        let mut n = self.objects().get(top)?;
-        for &k in sub {
-            n = child(n, k)?;
-        }
-        Some(n)
+        node_in(&self.v, top, sub)
     }
 
     pub fn node_mut(&mut self, top: usize, sub: &[usize]) -> Option<&mut Value> {
@@ -82,45 +164,146 @@ impl Doc {
         Some(n)
     }
 
-    /// Records the state before an edit. Edits within half a second of each
-    /// other (a slider drag) share one undo step unless `force`.
+    /// Records the state before an edit: a step of its own with `force`, else
+    /// one with the edits before it of the same thing (a slider's drag,
+    /// however slow; a key pressed again and again).
     pub fn checkpoint(&mut self, force: bool) {
-        let now = Instant::now();
-        let fresh = self.last_edit.is_none_or(|t| (now - t).as_secs_f32() > 0.5);
-        if force || fresh {
-            self.undo.push(self.v.clone());
-            if self.undo.len() > UNDO_LIMIT {
-                self.undo.remove(0);
-            }
-            self.redo.clear();
+        // (what is in hand began with a step of the scene's? One of the
+        // picture alone holds no scene to go back to)
+        let same = self.in_hand && self.undo.last().is_some_and(|s| s.v.is_some());
+        if force || !same {
+            let soon = self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
+            self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), name: None });
+            self.may_join = !force && soon;
         }
-        self.last_edit = Some(now);
+        self.edited();
+    }
+
+    /// `checkpoint(true)`, for a step with a name of its own.
+    pub fn step(&mut self, name: impl Into<String>) {
+        self.checkpoint(true);
+        if let Some(s) = self.undo.last_mut() {
+            s.name = Some(name.into());
+        }
+    }
+
+    /// The picture's settings (nothing of the scene) are changed from
+    /// `before`: a step like any other, called `what`.
+    pub fn picture(&mut self, what: &str, before: Settings) {
+        let soon = self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
+        let same = self.undo.last().is_some_and(|s| s.v.is_none() && s.name.as_deref() == Some(what));
+        if !(same && (self.in_hand || soon)) {
+            self.push(Step { v: None, state: self.state, picture: Some(before), sel: self.sel.clone(), name: Some(what.to_string()) });
+        }
+        self.edited();
+    }
+
+    fn push(&mut self, step: Step) {
+        self.undo.push(step);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn edited(&mut self) {
+        self.in_hand = self.hand.is_some();
+        self.last_edit = Some(Instant::now());
     }
 
     /// Marks the document changed (after an edit).
     pub fn touch(&mut self) {
+        // (the edit is made: is it of what the step before it changed?)
+        if std::mem::take(&mut self.may_join)
+            && let [.., Step { v: Some(a), name: None, .. }, Step { v: Some(b), name: None, .. }] = &self.undo[..]
+            && let Some(first) = change(a, b)
+            && Some(first) == change(b, &self.v)
+        {
+            self.undo.pop();
+        }
         self.dirty = true;
         self.version = next_version();
+        self.state = self.version;
     }
 
-    pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo.pop() else { return false };
-        self.redo.push(std::mem::replace(&mut self.v, prev));
-        self.last_edit = None;
-        self.touch();
-        true
+    /// Takes the last step back; `now`: the picture's settings as they are.
+    /// Steps nothing came of (a handle pressed and let go) are passed over.
+    pub fn undo(&mut self, now: &Settings) -> Option<Back> {
+        while let Some(step) = self.undo.pop() {
+            if !self.did(&step) {
+                continue;
+            }
+            let (back, other) = self.go(step, now);
+            self.redo.push(other);
+            return Some(back);
+        }
+        None
     }
 
-    pub fn redo(&mut self) -> bool {
-        let Some(next) = self.redo.pop() else { return false };
-        self.undo.push(std::mem::replace(&mut self.v, next));
+    pub fn redo(&mut self, now: &Settings) -> Option<Back> {
+        let step = self.redo.pop()?;
+        let (back, other) = self.go(step, now);
+        self.undo.push(other);
+        Some(back)
+    }
+
+    /// Goes to where `step` leads; that, and the step that leads back here.
+    fn go(&mut self, step: Step, now: &Settings) -> (Back, Step) {
+        let what = self.name_of_step(&step);
+        let mut other = Step { v: None, state: self.state, picture: step.picture.map(|_| *now), sel: self.sel.clone(), name: Some(what.clone()) };
+        let scene = step.v.is_some();
+        let mut sel = None;
+        if let Some(v) = step.v {
+            let old = std::mem::replace(&mut self.v, v);
+            // (a selection is a place in the list: with another object there
+            // than the one selected, it goes back to what it was)
+            let of = |d: &Value, s: &Selection| match s {
+                Selection::Node { top, sub } => node_in(d, *top, sub).map(|n| (n.get("type").cloned(), n.get("name").cloned())),
+                Selection::None => None,
+            };
+            let count = |d: &Value| d.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
+            if count(&old) != count(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
+                sel = Some(if of(&self.v, &step.sel).is_some() { step.sel } else { Selection::None });
+            }
+            other.v = Some(old);
+            self.touch();
+            self.state = step.state;
+            self.dirty = self.saved != Some(self.state);
+        }
         self.last_edit = None;
-        self.touch();
-        true
+        self.in_hand = false;
+        (Back { what, picture: step.picture, scene, sel }, other)
+    }
+
+    fn name_of_step(&self, step: &Step) -> String {
+        step.name.clone().or_else(|| change(step.v.as_ref()?, &self.v).map(|c| c.what)).unwrap_or_else(|| "an edit".into())
+    }
+
+    /// Whether anything came of a step (its scene is not the one in hand).
+    fn did(&self, step: &Step) -> bool {
+        step.v.as_ref() != Some(&self.v)
+    }
+
+    /// What undo would take back, and what redo would do again.
+    pub fn undo_name(&self) -> Option<String> {
+        let mut named = self.named.borrow_mut();
+        match &*named {
+            Some((version, steps, name)) if (*version, *steps) == (self.version, self.undo.len()) => name.clone(),
+            _ => {
+                // (the first that anything came of)
+                let name = self.undo.iter().rev().find(|s| self.did(s)).map(|s| self.name_of_step(s));
+                *named = Some((self.version, self.undo.len(), name.clone()));
+                name
+            }
+        }
+    }
+
+    pub fn redo_name(&self) -> Option<String> {
+        self.redo.last().and_then(|s| s.name.clone())
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
+        self.undo.iter().rev().any(|s| self.did(s))
     }
 
     pub fn can_redo(&self) -> bool {
@@ -131,11 +314,9 @@ impl Doc {
     pub fn delete(&mut self, sel: &Selection) -> Selection {
         match sel {
             Selection::Node { top, sub } if sub.is_empty() => {
-                self.checkpoint(true);
-                let objs = self.array_mut("objects");
-                if *top < objs.len() {
-                    objs.remove(*top);
-                }
+                let Some(name) = self.node(*top, &[]).map(name_of) else { return Selection::None };
+                self.step(format!("delete {name}"));
+                self.array_mut("objects").remove(*top);
                 self.touch();
                 Selection::None
             }
@@ -147,7 +328,8 @@ impl Doc {
                 if kids.len() <= 1 || last[0] >= kids.len() {
                     return sel.clone();
                 }
-                self.checkpoint(true);
+                let name = name_of(&kids[last[0]]);
+                self.step(format!("delete {name}"));
                 if let Some(kids) = self.node_mut(*top, parent).and_then(|p| p.get_mut("children")).and_then(Value::as_array_mut) {
                     kids.remove(last[0]);
                 }
@@ -163,6 +345,7 @@ impl Doc {
         match sel {
             Selection::Node { top, sub } => {
                 let Some(mut copy) = self.node(*top, sub).cloned() else { return sel.clone() };
+                let name = format!("duplicate {}", name_of(&copy));
                 if let Some(o) = copy.as_object_mut() {
                     let p = o.get("position").and_then(as_vec3).unwrap_or([0.0; 3]);
                     o.insert("position".into(), vec3([p[0] + offset[0], p[1] + offset[1], p[2] + offset[2]]));
@@ -171,7 +354,7 @@ impl Doc {
                     }
                 }
                 if sub.is_empty() {
-                    self.checkpoint(true);
+                    self.step(name);
                     let objs = self.array_mut("objects");
                     objs.insert(top + 1, copy);
                     self.touch();
@@ -182,7 +365,7 @@ impl Doc {
                 if self.node(*top, parent).and_then(|p| p.get("children")).is_none_or(|k| !k.is_array()) {
                     return sel.clone();
                 }
-                self.checkpoint(true);
+                self.step(name);
                 if let Some(kids) = self.node_mut(*top, parent).and_then(|p| p.get_mut("children")).and_then(Value::as_array_mut) {
                     kids.insert(last[0] + 1, copy);
                     self.touch();
@@ -198,7 +381,7 @@ impl Doc {
 
     /// Adds a top-level object; selects it.
     pub fn add_object(&mut self, node: Value) -> Selection {
-        self.checkpoint(true);
+        self.step(format!("add {}", name_of(&node)));
         let objs = self.array_mut("objects");
         objs.push(node);
         let top = objs.len() - 1;
@@ -212,7 +395,8 @@ impl Doc {
         if !has_children {
             return None;
         }
-        self.checkpoint(true);
+        let to = name_of(self.node(top, sub)?);
+        self.step(format!("add {} to {to}", name_of(&node)));
         let kids = self.node_mut(top, sub)?.get_mut("children")?.as_array_mut()?;
         kids.push(node);
         let k = kids.len() - 1;
@@ -253,7 +437,8 @@ impl Doc {
         } else {
             w.insert("child".into(), inner);
         }
-        self.checkpoint(true);
+        let ty = wrapper.get("type").and_then(Value::as_str).unwrap_or("another").replace('_', " ");
+        self.step(format!("wrap {} in {ty}", name_of(&node)));
         *self.node_mut(top, sub)? = wrapper;
         self.touch();
         Some(Selection::Node { top, sub: sub.to_vec() })
@@ -273,7 +458,8 @@ impl Doc {
         let (t, r, s) = placement(&n);
         let back = gx.1.transpose();
         set_placement(&mut n, (back.apply(t - gx.0) * (1.0 / gx.2), back.mul(r), s / gx.2));
-        self.checkpoint(true);
+        let to = name_of(self.node(group, &[])?);
+        self.step(format!("put {} into {to}", name_of(&n)));
         self.array_mut("objects").remove(top);
         let g = if top < group { group - 1 } else { group };
         let kids = self.node_mut(g, &[])?.get_mut("children")?.as_array_mut()?;
@@ -312,20 +498,60 @@ impl Doc {
                 o.entry(key).or_insert(v);
             }
         }
-        self.checkpoint(true);
+        self.step(format!("take {} out of its group", name_of(&n)));
         self.node_mut(top, parent)?.get_mut("children")?.as_array_mut()?.remove(k);
         self.array_mut("objects").insert(top + 1, n);
         self.touch();
         Some(Selection::Node { top: top + 1, sub: vec![] })
     }
 
+    /// The object `by` places on from `sel` in the list, or for a part of
+    /// one, among the parts it stands with: round from the last to the first.
+    /// From nothing selected, the first or the last.
+    pub fn along(&self, sel: &Selection, by: isize) -> Selection {
+        let round = |i: usize, n: usize| (i as isize + by).rem_euclid(n.max(1) as isize) as usize;
+        let n = self.objects().len();
+        match sel {
+            _ if n == 0 => Selection::None,
+            Selection::None => Selection::Node { top: if by < 0 { n - 1 } else { 0 }, sub: vec![] },
+            Selection::Node { top, sub } => match sub.split_last() {
+                None => Selection::Node { top: round(*top, n), sub: vec![] },
+                Some((&k, parent)) => {
+                    let parts = self.node(*top, parent).map_or(0, |p| children(p).len());
+                    Selection::Node { top: *top, sub: [parent, &[round(k, parts)]].concat() }
+                }
+            },
+        }
+    }
+
     /// Saves to `path` (pretty JSON).
     pub fn save(&mut self, path: &std::path::Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(&self.v).map_err(|e| e.to_string())?;
         std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
-        self.dirty = false;
+        self.set_unsaved(false);
         Ok(())
     }
+
+    /// Saving wrote `keys` (the camera, the render settings): no edit of the
+    /// scene, so no step takes it back.
+    pub fn everywhere(&mut self, keys: &[&str]) {
+        for step in self.undo.iter_mut().chain(&mut self.redo) {
+            for k in keys {
+                if let (Some(o), Some(now)) = (step.v.as_mut().and_then(Value::as_object_mut), self.v.get(*k)) {
+                    o.insert(k.to_string(), now.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The node of scene `d` at `sub` of its object `top`.
+fn node_in<'a>(d: &'a Value, top: usize, sub: &[usize]) -> Option<&'a Value> {
+    let mut n = d.get("objects")?.as_array()?.get(top)?;
+    for &k in sub {
+        n = child(n, k)?;
+    }
+    Some(n)
 }
 
 /// A node's position, rotation and scale.
@@ -421,7 +647,7 @@ mod tests {
         a.v = json!({ "objects": [] });
         a.touch();
         let edited = a.version;
-        assert!(a.undo() && a.version > edited, "undo is a change too");
+        assert!(a.undo(&Settings::default()).is_some() && a.version > edited, "undo is a change too");
     }
 
     /// Into a turned, scaled group and out again: it stays where it was.
@@ -448,5 +674,160 @@ mod tests {
         assert_eq!(n["material"], json!("red"));
         // only a group's members come out
         assert!(d.out_of_group(0, &[]).is_none());
+    }
+
+    fn ball_and_box() -> Doc {
+        Doc::new(json!({ "objects": [{ "type": "sphere", "name": "ball", "radius": 1 }, { "type": "box", "size": [1, 1, 1] }] }))
+    }
+
+    fn set(d: &mut Doc, top: usize, key: &str, v: Value) {
+        d.checkpoint(false);
+        d.node_mut(top, &[]).unwrap()[key] = v;
+        d.touch();
+    }
+
+    /// Everything undone, by name, the last first.
+    fn undone(d: &mut Doc) -> Vec<String> {
+        std::iter::from_fn(|| {
+            let name = d.undo_name();
+            let back = d.undo(&Settings::default()).map(|b| b.what);
+            assert_eq!(name, back, "the menu names the step that goes");
+            back
+        })
+        .collect()
+    }
+
+    /// A drag is one step however slow it is, and two sliders are two steps
+    /// however quick one is on the other. (Steps were told apart by the time
+    /// between edits alone: half a second.)
+    #[test]
+    fn a_step_is_what_was_done_not_how_fast() {
+        let none = Selection::None;
+        let mut d = ball_and_box();
+        // two fields changed at once, by keys or a script
+        set(&mut d, 0, "radius", json!(2));
+        set(&mut d, 1, "size", json!([2, 1, 1]));
+        // and one of them again and again
+        set(&mut d, 1, "size", json!([3, 1, 1]));
+        set(&mut d, 1, "size", json!([4, 1, 1]));
+        assert_eq!(undone(&mut d), ["size of box", "radius of ball"]);
+        // a slider held still for a while in the middle of its drag
+        d.frame(Some(1), &none);
+        set(&mut d, 0, "radius", json!(3));
+        d.last_edit = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+        set(&mut d, 0, "radius", json!(4));
+        // (let go, it may still change in that frame)
+        d.frame(None, &none);
+        d.last_edit = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+        set(&mut d, 0, "radius", json!(5));
+        d.frame(None, &none);
+        d.frame(None, &none);
+        d.last_edit = Instant::now().checked_sub(std::time::Duration::from_secs(5));
+        d.frame(Some(1), &none);
+        set(&mut d, 0, "radius", json!(6));
+        assert_eq!(d.undo(&Settings::default()).unwrap().what, "radius of ball");
+        assert_eq!(d.node(0, &[]).unwrap()["radius"], json!(5));
+        d.undo(&Settings::default()).unwrap();
+        assert_eq!(d.node(0, &[]).unwrap()["radius"], json!(1));
+        assert!(!d.can_undo());
+    }
+
+    /// A step nothing came of is passed over, and a scene undone back to
+    /// what its file holds has nothing unsaved; done again, it has.
+    #[test]
+    fn undone_to_the_file_nothing_is_unsaved() {
+        let s = Settings::default();
+        let mut d = ball_and_box();
+        d.add_object(json!({ "type": "torus" }));
+        // (a handle pressed and let go)
+        d.checkpoint(true);
+        assert!(d.dirty);
+        assert_eq!(d.undo_name().as_deref(), Some("add torus"));
+        assert_eq!(d.undo(&s).unwrap().what, "add torus");
+        assert!(!d.dirty && d.undo(&s).is_none());
+        assert_eq!(d.redo_name().as_deref(), Some("add torus"));
+        d.redo(&s).unwrap();
+        assert!(d.dirty);
+        // saved now, with a camera: that is the file, and undo leaves the camera
+        d.v["camera"] = json!({ "fov": 40 });
+        d.touch();
+        d.everywhere(&["camera", "render"]);
+        d.set_unsaved(false);
+        assert_eq!(d.undo(&s).unwrap().what, "add torus");
+        assert!(d.dirty && d.v["camera"]["fov"] == json!(40));
+        d.redo(&s).unwrap();
+        assert!(!d.dirty);
+        // edits recovered are unsaved, undone or not
+        let mut d = ball_and_box();
+        d.set_unsaved(true);
+        set(&mut d, 0, "radius", json!(2));
+        d.undo(&s).unwrap();
+        assert!(d.dirty);
+    }
+
+    /// A look is a step among the scene's: undone, it gives the picture's
+    /// settings back and leaves the scene, and whether it is saved, alone.
+    #[test]
+    fn the_pictures_steps_are_between_the_scenes() {
+        let bright = |x: f32| Settings { exposure: x, ..Settings::default() };
+        let mut d = ball_and_box();
+        set(&mut d, 0, "radius", json!(2));
+        d.set_unsaved(false);
+        let version = d.version;
+        d.picture("look golden", bright(1.0));
+        d.picture("exposure", bright(2.0));
+        d.picture("exposure", bright(2.5));
+        assert!(!d.dirty && d.version == version);
+        let b = d.undo(&bright(3.0)).unwrap();
+        assert_eq!((b.what.as_str(), b.scene, b.picture.unwrap().exposure), ("exposure", false, 2.0));
+        let b = d.undo(&bright(2.0)).unwrap();
+        assert_eq!((b.what.as_str(), b.picture.unwrap().exposure), ("look golden", 1.0));
+        assert!(!d.dirty && d.version == version);
+        let b = d.redo(&bright(1.0)).unwrap();
+        assert_eq!(b.picture.unwrap().exposure, 2.0);
+        d.undo(&bright(2.0)).unwrap();
+        let b = d.undo(&bright(1.0)).unwrap();
+        assert!(b.scene && b.picture.is_none() && b.what == "radius of ball");
+    }
+
+    #[test]
+    fn the_list_is_walked_by_keys() {
+        let at = |top: usize, sub: &[usize]| Selection::Node { top, sub: sub.to_vec() };
+        let d = Doc::new(json!({ "objects": [{ "type": "sphere" }, { "type": "union", "children": [{ "type": "box" }, { "type": "cone" }, { "type": "torus" }] }] }));
+        assert_eq!((d.along(&Selection::None, 1), d.along(&Selection::None, -1)), (at(0, &[]), at(1, &[])));
+        assert_eq!((d.along(&at(0, &[]), 1), d.along(&at(1, &[]), 1), d.along(&at(0, &[]), -1)), (at(1, &[]), at(0, &[]), at(1, &[])));
+        assert_eq!((d.along(&at(1, &[2]), 1), d.along(&at(1, &[1]), -1)), (at(1, &[0]), at(1, &[0])));
+        assert_eq!(Doc::new(json!({})).along(&Selection::None, 1), Selection::None);
+    }
+
+    /// Undo of what added or took out an object selects what was selected
+    /// then: the place in the list may be another object's now. (Undo of a
+    /// Duplicate left the next object in the list selected, for Delete to
+    /// take.) Undo of a setting leaves the selection alone.
+    #[test]
+    fn undo_never_selects_another_object() {
+        let (s, none) = (Settings::default(), Selection::None);
+        let at = |top: usize| Selection::Node { top, sub: vec![] };
+        let mut d = ball_and_box();
+        d.frame(None, &at(0));
+        let copy = d.duplicate(&at(0), [0.0; 3]);
+        assert_eq!(copy, at(1));
+        d.frame(None, &copy);
+        let b = d.undo(&s).unwrap();
+        assert_eq!((b.what.as_str(), b.sel), ("duplicate ball", Some(at(0))));
+        d.frame(None, &at(0));
+        assert_eq!(d.redo(&s).unwrap().sel, Some(at(1)));
+        d.undo(&s).unwrap();
+        // deleted, then brought back: selected again
+        d.frame(None, &at(1));
+        assert_eq!(d.delete(&at(1)), none);
+        d.frame(None, &none);
+        let b = d.undo(&s).unwrap();
+        assert_eq!((b.what.as_str(), b.sel), ("delete box", Some(at(1))));
+        // a setting of the ball undone with the box selected
+        d.frame(None, &at(0));
+        set(&mut d, 0, "radius", json!(9));
+        d.frame(None, &at(1));
+        assert_eq!(d.undo(&s).unwrap().sel, None);
     }
 }
