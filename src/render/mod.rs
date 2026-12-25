@@ -1441,6 +1441,11 @@ impl Renderer {
             // divides them by)
             self.samples = total;
             frame.inv = 1.0 / total as f32;
+            // (enough of them: the filtered picture goes, and what is shown
+            // from here on is the samples' own)
+            if total >= denoise::OFF {
+                frame.unfiltered();
+            }
             self.pixel_ms = t0.elapsed().as_secs_f32() * 1000.0 / (frame.pw * frame.ph * spp as usize) as f32;
         }
         let trace_ms = t0.elapsed().as_secs_f32() * 1000.0;
