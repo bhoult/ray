@@ -197,7 +197,21 @@ impl Denoiser {
 
     /// Lets go of its memory.
     pub fn free(&mut self) {
-        *self = Denoiser::default();
+        if !self.a.v.is_empty() {
+            *self = Denoiser::default();
+        }
+    }
+}
+
+impl Drop for Denoiser {
+    /// The threads' rows go with it: 8 MB each at 4K, which stayed for good.
+    /// (Not waited for: a thread lets go of its own when it is next free.)
+    fn drop(&mut self) {
+        if !self.a.v.is_empty() {
+            rayon::spawn_broadcast(|_| {
+                let _ = SCRATCH.try_with(|s| s.try_borrow_mut().map(|mut s| *s = Scratch::default()));
+            });
+        }
     }
 }
 
@@ -516,6 +530,19 @@ mod tests {
                 assert!((v - 0.5).abs() < 0.2, "{bad}: pixel {} {} is {v}", i % w, i / w);
             }
         }
+    }
+
+    /// Its memory is given back, the threads' rows with the planes.
+    #[test]
+    fn its_memory_is_given_back() {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
+        let held = || pool.broadcast(|_| SCRATCH.with_borrow(|s| s.rows[0].capacity()));
+        let shot = Shot::new(90, 100, 4, 0.1, |_, _| 0.5);
+        let mut d = Denoiser::default();
+        assert!(pool.install(|| d.run(&shot.noisy(), &|| false)));
+        assert!(held().iter().any(|&n| n > 0));
+        pool.install(|| d.free());
+        assert_eq!((held(), d.planes()[0].len()), (vec![0; 3], 0));
     }
 
     /// How long the filter takes, for a picture that is all noise and one

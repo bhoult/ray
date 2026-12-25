@@ -459,7 +459,9 @@ fn run_args() -> Result<(), String> {
     if let Some(b) = args.bounces {
         s.bounces = b;
     }
-    s.max_samples = s.max_samples.max(args.frames * s.spp);
+    // (room for two passes at least: a filtered picture is never let have all
+    // its samples in one, and --frames 1 --spp 16 is to be sixteen)
+    s.max_samples = s.max_samples.max(args.frames.max(2) * s.spp);
     let mut cam = start_camera(&scene);
     // (one of the scene's saved views; --camera's numbers still go over it)
     if let Some(which) = &args.view {

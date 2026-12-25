@@ -381,6 +381,9 @@ pub struct Frame {
     /// there, and the picture shown is the samples' own)
     denoiser: denoise::Denoiser,
     calm: u32,
+    /// what the filtered picture in `out` was finished with: while neither
+    /// changes, the passes that go on under it need not finish it again
+    look: Option<(Settings, View)>,
     /// 0xAARRGGBB, `pw` x `ph`
     pub out: Vec<u32>,
     bloom: post::Bloom,
@@ -408,6 +411,7 @@ impl Frame {
             measure: None,
             denoiser: Default::default(),
             calm: 0,
+            look: None,
             out: vec![0u32; pw * ph],
             bloom: post::Bloom::new(pw, ph),
         }
@@ -1211,11 +1215,24 @@ impl Renderer {
             cam.bx += x * cam.kx;
             cam.by += y * cam.ky;
         }
+        // (a finished picture that is to be filtered and has not the passes
+        // for it, the filter turned on over it: traced anew, in two or more)
+        let bare = filtered && same && (s.max_samples.max(denoise::LEAST)..denoise::OFF).contains(&self.samples) && self.frame.as_ref().is_some_and(|f| f.passes < 2);
+        let fresh = fresh || bare;
         if fresh && !done {
             self.samples = 0;
         }
         let frame = self.frame.as_mut().unwrap();
-        if !filtered || self.samples >= denoise::OFF {
+        if self.live && s.denoise && accumulate {
+            // (a view that moves at the still one's size: the filter's memory
+            // stays for when it stands again. Given back here, the first
+            // moving picture waited for it, 14 to 21 ms at 4K). A sample it
+            // adds is not measured: what was is of no use then
+            if self.samples < s.max_samples.max(1) || heat_new {
+                frame.passes = 0;
+            }
+            (frame.measure, frame.calm) = (None, 0);
+        } else if !filtered || self.samples >= denoise::OFF {
             frame.unfiltered();
         } else if self.samples == 0 {
             (frame.passes, frame.calm) = (0, 0);
@@ -1223,7 +1240,9 @@ impl Renderer {
         self.key = Some(key);
         self.stopped = false;
         let frame = self.frame.as_mut().unwrap();
-        let spp = s.spp.clamp(1, 64);
+        // (never all of a picture's samples in one pass where it is filtered:
+        // that goes by how far the passes are apart)
+        let spp = s.spp.clamp(1, if filtered { s.max_samples.div_ceil(2).clamp(1, 64) } else { 64 });
         let converged = (done || (accumulate && self.samples >= s.max_samples.max(1))) && !heat_new;
         let t0 = Instant::now();
         let mut steps = 0u64;
@@ -1480,7 +1499,16 @@ impl Renderer {
         cam = full;
         cam.setup(frame.w as u32, frame.h as u32);
         let heat_max = (cycles as f32 / cpu_pixels * 3.0).max(1.0);
-        finish(frame, scene, &cam, cone, s, view, s.edge_aa && self.samples < 4 && gather.is_none(), heat_max);
+        // (a filtered picture that stands is as it was finished; the costs
+        // drawn over one change with every pass)
+        let look = (Settings { spp: 1, max_samples: 0, ..*s }, *view);
+        if frame.calm == 0 || view.heat || frame.look != Some(look) {
+            // (by the samples behind the picture shown: one filtered from two
+            // of them lost its smooth edges when the fourth came under it)
+            let behind = if frame.calm > 0 { frame.calm } else { self.samples };
+            finish(frame, scene, &cam, cone, s, view, s.edge_aa && behind < 4 && gather.is_none(), heat_max);
+            frame.look = Some(look);
+        }
         let post_ms = t1.elapsed().as_secs_f32() * 1000.0;
         self.stats = FrameStats {
             trace_ms,
@@ -1527,15 +1555,22 @@ impl Renderer {
         // (its planes are written over from here on)
         frame.calm = 0;
         let noisy = denoise::Noisy { sums: [&frame.acc[0], &frame.acc[1], &frame.acc[2]], squares: &frame.squares, samples, passes: frame.passes, w: frame.pw, h: frame.ph };
-        let made = frame.denoiser.run(&noisy, stop);
+        // (asked once more after the last round: the post pass takes 8 ms at
+        // 1080p on two cores, 33 at 4K, and is not to be waited for either)
+        let made = frame.denoiser.run(&noisy, stop) && !stop();
         if made {
             frame.calm = samples;
+            frame.look = Some((Settings { spp: 1, max_samples: 0, ..*s }, *view));
             let mut cam = *cam;
             cam.setup(frame.w as u32, frame.h as u32);
             finish(frame, scene, &cam, cam.pixel_angle * s.detail.max(0.05), s, view, s.edge_aa && samples < 4, self.stats.heat_max);
         }
         self.stats.denoised = frame.calm;
-        self.stats.denoise_ms = t.elapsed().as_secs_f32() * 1000.0;
+        // (one given up says nothing of what one takes: it was taken for a
+        // very quick one, and the view that stood next was filtered at once)
+        if made {
+            self.stats.denoise_ms = t.elapsed().as_secs_f32() * 1000.0;
+        }
         made
     }
 }
@@ -3496,6 +3531,181 @@ mod tests {
                     assert!(top > 6.0, "{device:?}: the disk is not mirrored ({top})");
                 }
             }
+        }
+    }
+
+    /// The mirrored sun goes from a floor little by little as it gets rougher:
+    /// where a wet patch ends, or a texture crosses that roughness, there is
+    /// no seam through it. The same on both devices.
+    #[test]
+    fn the_suns_disk_fades_from_a_rougher_floor() {
+        let mut gpu = Renderer::new();
+        match Gpu::headless() {
+            Ok(g) => gpu.gpu = Some(g),
+            Err(e) => eprintln!("no GPU ({e}): only the CPU is looked at"),
+        }
+        let mut cpu = Renderer::new();
+        // (the light about the middle of the sun in a floor so rough)
+        let mut light = |device: Device, id: u64, rough: f32| {
+            let r = if device == Device::Gpu { &mut gpu } else { &mut cpu };
+            if device == Device::Gpu && r.gpu.is_none() {
+                return None;
+            }
+            let sc = scene(serde_json::json!({
+                "environment": { "preset": "golden", "sun_azimuth": 0, "sun_elevation": 30, "clouds": 0, "fog_density": 0 },
+                "objects": [{ "type": "plane", "material": { "color": [0.02, 0.02, 0.02], "roughness": rough } }]
+            }));
+            let cam = Camera::new(Vec3::new(0.0, 2.0, 0.0), 0.0, -0.52, 24.0);
+            let s = Settings { device, denoise: false, ..Settings::default() };
+            for _ in 0..256 {
+                r.render(&sc, &cam, &s, 96, 64, id, &View::default(), &Waves::default());
+            }
+            let f = r.frame.as_ref().unwrap();
+            Some((26..38).flat_map(|y| (42..54).map(move |x| (x, y))).map(|(x, y)| f.acc[0][y * f.pw + x] * f.inv).sum::<f32>() / 144.0)
+        };
+        let mut both = Vec::new();
+        for (k, device) in [Device::Cpu, Device::Gpu].into_iter().enumerate() {
+            let of: Vec<f32> = [0.09, 0.105, 0.15, 0.195, 0.205].into_iter().enumerate().filter_map(|(i, rough)| light(device, (10 * k + i) as u64 + 1, rough)).collect();
+            if of.is_empty() {
+                continue;
+            }
+            for (a, b) in [(0, 1), (3, 4)] {
+                assert!(of[a] / of[b] < 1.15, "{device:?}: a seam where the disk goes: {of:?}");
+            }
+            assert!(of.windows(2).all(|w| w[0] > w[1]), "{device:?}: {of:?}");
+            both.push(of);
+        }
+        if let [a, b] = &both[..] {
+            assert!(a.iter().zip(b).all(|(a, b)| (a / b - 1.0).abs() < 0.05), "the devices differ: {a:?} {b:?}");
+        }
+    }
+
+    /// A ball on a floor, for the tests of the filter: rough enough for grain,
+    /// with an edge.
+    fn ball() -> Scene {
+        scene(serde_json::json!({
+            "environment": { "clouds": 0, "fog_density": 0 },
+            "objects": [{ "type": "plane", "material": { "color": [0.5, 0.5, 0.5], "roughness": 0.9 } }, { "type": "sphere", "radius": 0.5, "position": [0, 0.5, 0] }]
+        }))
+    }
+
+    /// The picture filtered from two samples is shown while more come under
+    /// it: finished as a picture of two (its edges smoothed; with the fourth
+    /// sample they went to steps until the filter ran again), and not
+    /// finished anew while nothing about that changes.
+    #[test]
+    fn a_filtered_picture_stands_as_it_was_finished() {
+        let sc = ball();
+        let cam = Camera::new(Vec3::new(0.0, 1.0, 3.0), 0.0, -0.2, 50.0);
+        let s = Settings { device: Device::Cpu, max_samples: 64, ..Settings::default() };
+        assert!(s.edge_aa);
+        let mut r = Renderer::new();
+        let pass = |r: &mut Renderer, s: &Settings| {
+            r.render(&sc, &cam, s, 96, 64, 1, &View::default(), &Waves::default());
+            r.frame.as_ref().unwrap().out.clone()
+        };
+        pass(&mut r, &s);
+        pass(&mut r, &s);
+        assert!(r.denoise(&sc, &cam, &s, &View::default(), &|| false));
+        let two = r.frame.as_ref().unwrap().out.clone();
+        // (finished again: the exposure goes up and comes back)
+        for _ in 0..3 {
+            assert!(pass(&mut r, &Settings { exposure: 1.3, ..s }) != two);
+        }
+        let six = pass(&mut r, &s);
+        assert_eq!((r.stats.samples, r.stats.denoised), (6, 2));
+        let off = two.iter().zip(&six).filter(|(a, b)| a != b).count();
+        assert_eq!(off, 0, "{off} pixels of the picture filtered from 2 samples changed with the 6th under it");
+        r.frame.as_mut().unwrap().out[0] ^= 1;
+        assert!(pass(&mut r, &s)[0] == two[0] ^ 1, "finished again for nothing");
+    }
+
+    /// A filter told to leave off does so up to the last moment, before the
+    /// post pass too, and is not taken for one that was done very quickly.
+    #[test]
+    fn a_filter_given_up_is_not_finished_or_timed() {
+        let sc = ball();
+        let cam = Camera::new(Vec3::new(0.0, 1.0, 3.0), 0.0, -0.2, 50.0);
+        let s = Settings { device: Device::Cpu, ..Settings::default() };
+        let view = View::default();
+        let mut r = Renderer::new();
+        for _ in 0..3 {
+            r.render(&sc, &cam, &s, 96, 64, 1, &view, &Waves::default());
+        }
+        // (asked by every band of the five rounds, and once after them)
+        let asked = AtomicUsize::new(0);
+        assert!(r.denoise(&sc, &cam, &s, &view, &|| asked.fetch_add(1, Ordering::Relaxed) > 1000));
+        let rounds = 5 * r.frame.as_ref().unwrap().ph.div_ceil(32);
+        assert_eq!(asked.swap(0, Ordering::Relaxed), rounds + 1);
+        let took = r.stats.denoise_ms;
+        r.render(&sc, &cam, &s, 96, 64, 1, &view, &Waves::default());
+        assert!(!r.denoise(&sc, &cam, &s, &view, &|| asked.fetch_add(1, Ordering::Relaxed) >= rounds), "told to stop after its last round, it went on to the post pass");
+        assert_eq!((r.stats.denoised, r.stats.settled()), (0, 0));
+        assert_eq!(r.stats.denoise_ms, took, "the time of a filter given up was taken for the filter's");
+    }
+
+    /// A view that moves at the still one's own size leaves the filter's
+    /// memory where it is (the first moving picture waited while it was given
+    /// back); turning the setting off gives it back.
+    #[test]
+    fn a_view_moving_at_the_still_ones_size_keeps_the_filters_memory() {
+        let sc = ball();
+        let s = Settings { device: Device::Cpu, ..Settings::default() };
+        let mut r = Renderer::new();
+        let pass = |r: &mut Renderer, s: &Settings, live: bool, x: f32| {
+            let cam = Camera::new(Vec3::new(x, 1.0, 3.0), 0.0, -0.2, 50.0);
+            r.view_kind(live, 96, 64);
+            r.render(&sc, &cam, s, 96, 64, 1, &View::default(), &Waves::default());
+            r.denoise(&sc, &cam, s, &View::default(), &|| false)
+        };
+        let held = |r: &Renderer| {
+            let f = r.frame.as_ref().unwrap();
+            (f.squares.as_ptr(), f.squares.len(), f.denoiser.planes()[0].len())
+        };
+        pass(&mut r, &s, false, 0.0);
+        assert!(pass(&mut r, &s, false, 0.0));
+        let had = held(&r);
+        assert!(had.1 > 0 && had.2 > 0);
+        for k in 1..4 {
+            assert!(!pass(&mut r, &s, true, k as f32 * 0.1), "a moving view was filtered");
+            assert_eq!((held(&r), r.stats.denoised), (had, 0));
+        }
+        // (it stands again: the moving view's sample is one pass of it)
+        assert!(pass(&mut r, &s, false, 0.3));
+        assert_eq!((r.stats.samples, r.frame.as_ref().unwrap().passes), (2, 2));
+        pass(&mut r, &Settings { denoise: false, ..s }, false, 0.3);
+        assert_eq!((held(&r).1, held(&r).2), (0, 0));
+    }
+
+    /// A picture that has all its samples is filtered when that is asked for,
+    /// and so is one that would get them all in a single pass; once, and then
+    /// it rests.
+    #[test]
+    fn a_finished_picture_is_filtered_when_it_is_asked_for() {
+        let sc = ball();
+        let cam = Camera::new(Vec3::new(0.0, 1.0, 3.0), 0.0, -0.2, 50.0);
+        let on = Settings { device: Device::Cpu, max_samples: 16, ..Settings::default() };
+        let pass = |r: &mut Renderer, s: &Settings, live: bool| {
+            r.view_kind(live, 96, 64);
+            r.render(&sc, &cam, s, 96, 64, 1, &View::default(), &Waves::default());
+            r.stats.traced
+        };
+        // (passes traced until it rests, at most so many)
+        let rest = |r: &mut Renderer, s: &Settings| (0..60).find(|_| !pass(r, s, false));
+        let mut r = Renderer::new();
+        assert_eq!(rest(&mut r, &Settings { denoise: false, ..on }), Some(16));
+        assert_eq!(rest(&mut r, &on), Some(16), "the filter turned on over a finished picture");
+        assert!(r.denoise(&sc, &cam, &on, &View::default(), &|| false));
+        assert_eq!(r.stats.settled(), 16);
+        assert_eq!(rest(&mut r, &on), Some(0), "filtered, it was traced once more");
+        // (a moving pass of the same view traces nothing, and costs it nothing)
+        assert!(!pass(&mut r, &on, true) && !pass(&mut r, &on, false));
+        assert!(r.denoise(&sc, &cam, &on, &View::default(), &|| false));
+        for (spp, most, passes) in [(16, 16, 2), (64, 3, 2), (2, 2, 2), (1, 1, 1), (4, 1, 1)] {
+            let s = Settings { spp, max_samples: most, ..on };
+            let mut r = Renderer::new();
+            assert_eq!(rest(&mut r, &s), Some(passes), "{spp} samples a frame of {most}");
+            assert_eq!(r.denoise(&sc, &cam, &s, &View::default(), &|| false), most > 1, "{spp} samples a frame of {most}");
         }
     }
 

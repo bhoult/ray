@@ -315,6 +315,11 @@ fn rng_init(pixel: u32, smp: u32) {
     rng_state = lowbias(pixel * 0x9E3779B1u + smp * 0x85EBCA77u);
 }
 
+// (not one of the sequence: shade.rs Rng8::aside)
+fn aside() -> f32 {
+    return unit(lowbias(rng_state ^ 0x5BD1E995u));
+}
+
 fn rnd() -> f32 {
     rng_state = rng_state + 0x9E3779B9u;
     return unit(lowbias(rng_state));
@@ -3338,6 +3343,7 @@ fn occlusion(sf: Surf, n: vec3f) -> f32 {
 }
 
 const ROUGH_SUN: f32 = 0.2;
+const SMOOTH_SUN: f32 = 0.1;
 
 fn sun_spec(n: vec3f, v: vec3f, rough: f32, f0: vec3f, vis: f32) -> vec3f {
     let l = F.sun_dir;
@@ -3840,7 +3846,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                 new_d = gdir;
             }
             // (its highlight is worked out: shade.rs direct)
-            sun = sf.rough < ROUGH_SUN;
+            sun = sf.rough < mix(SMOOTH_SUN, ROUGH_SUN, aside());
         }
         path.thr = path.thr * w;
         if (pt && keep && bounce >= 2u) {

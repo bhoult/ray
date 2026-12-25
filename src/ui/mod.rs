@@ -5453,6 +5453,7 @@ impl eframe::App for App {
             self.gpu_state = out.gpu.clone();
             // the moving view's resolution follows what its frames take
             if out.stats.traced
+                && !out.again
                 && out.serial > self.motion_from
                 && let Some(budget) = self.motion_budget()
             {
@@ -5514,7 +5515,7 @@ impl eframe::App for App {
             if out.stats.traced && out.scene_id == self.scene_id {
                 self.costs = out.costs;
             }
-            if out.stats.traced {
+            if out.stats.traced && !out.again {
                 self.perf.frame(out.stats.trace_ms + out.stats.post_ms);
             }
         }

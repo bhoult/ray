@@ -117,6 +117,12 @@ impl Rng8 {
         let s = pixel.mul_lo(I8::splat(0x9E37_79B1u32 as i32)) + (sample.wrapping_mul(0x85EB_CA77) as i32);
         Rng8 { s: lowbias(s) }
     }
+    /// Uniform in [0, 1), and not one of the sequence: what is drawn after it
+    /// is what would have been.
+    #[inline(always)]
+    pub fn aside(&self) -> F8 {
+        unit(lowbias(self.s ^ 0x5BD1_E995))
+    }
     /// Uniform in [0, 1).
     #[inline(always)]
     pub fn next(&mut self) -> F8 {
@@ -847,6 +853,10 @@ fn occlusion(ctx: &Ctx, regs: &mut Regs, sf: &Surf, n: V8, lm: M8) -> F8 {
 /// out highlight alone (direct light); a smoother one mirrors its disk too,
 /// in the middle of the highlight, which is never narrower than this.
 const ROUGH_SUN: f32 = 0.2;
+/// The roughness from which the disk begins to go. (All of it going at
+/// ROUGH_SUN, the sun in a floor had a seam where a wet patch ended: a
+/// quarter less light on the rougher side.)
+const SMOOTH_SUN: f32 = 0.1;
 
 /// The sun's GGX highlight.
 fn sun_spec(ctx: &Ctx, n: V8, v: V8, rough: F8, f0: V8, vis: F8) -> V8 {
@@ -1180,8 +1190,9 @@ pub fn direct(ctx: &Ctx, regs: &mut Regs, rng: &mut Rng8, o: V8, d: V8, cone: f3
         }
         // a rough surface's highlight is worked out (sun_spec): the few of the
         // rays it scatters that happened on the sun counted it once more, each
-        // a speck that took a thousand samples to fade
-        sun = tm | sf.rough.lt(F8::splat(ROUGH_SUN));
+        // a speck that took a thousand samples to fade (from SMOOTH_SUN on
+        // by chance: fewer and fewer of the samples see it)
+        sun = tm | sf.rough.lt(rng.aside().mul_add(F8::splat(ROUGH_SUN - SMOOTH_SUN), F8::splat(SMOOTH_SUN)));
         path.thr = path.thr.hadamard(w);
         path.active = keep & path.thr.max_comp().gt(F8::splat(0.003));
         if path.active.none() {

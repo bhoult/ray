@@ -91,6 +91,9 @@ pub struct Output {
     /// it (trace, post, the pixels handed over), milliseconds
     pub live: bool,
     pub pass_ms: f32,
+    /// the picture of a pass that went out before, filtered since: the pass
+    /// is not to be counted again
+    pub again: bool,
 }
 
 struct Shared {
@@ -109,6 +112,17 @@ struct Shared {
     /// slices, to give way to a view that starts to move within a slice
     /// (off, they are traced whole, which takes about a tenth less time)
     alert: AtomicBool,
+}
+
+impl Shared {
+    /// Puts a picture out for the window.
+    fn hand(&self, mut out: Output) {
+        let mut slot = self.out.lock().unwrap();
+        // (the first of this pass, not taken yet: this one is in its place,
+        // and is the one that counts)
+        out.again &= slot.is_none();
+        *slot = Some(out);
+    }
 }
 
 pub struct RenderThread {
@@ -270,8 +284,9 @@ impl Calm {
     }
 }
 
-/// Hands the window the picture the renderer has.
-fn show(sh: &Shared, ctx: &egui::Context, renderer: &Renderer, job: &Job, pass_ms: f32) {
+/// Hands the window the picture the renderer has. `again`: a second one of the
+/// same pass, filtered.
+fn show(sh: &Shared, ctx: &egui::Context, renderer: &Renderer, job: &Job, pass_ms: f32, again: bool) {
     let frame = renderer.picture().unwrap();
     // to RGBA on every core (a single thread would leave the others idle
     // between frames), straight into memory not yet written
@@ -295,8 +310,9 @@ fn show(sh: &Shared, ctx: &egui::Context, renderer: &Renderer, job: &Job, pass_m
         gpu: renderer.gpu.as_ref().map(|g| (g.name.clone(), g.error.clone(), g.compile_ms, g.compiling(), g.kernel_builds)),
         live: job.live,
         pass_ms,
+        again,
     };
-    *sh.out.lock().unwrap() = Some(out);
+    sh.hand(out);
     ctx.request_repaint();
 }
 
@@ -428,16 +444,16 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
         }
         if !job.whole || done || shown.elapsed() >= SHOW_EVERY {
             shown = Instant::now();
-            show(&sh, &ctx, &renderer, job, pass_ms);
+            show(&sh, &ctx, &renderer, job, pass_ms, false);
         }
         if !job.whole && renderer.grainy() && calm.wanted(&renderer.stats, done) && filter(&mut renderer) {
             calm.since_ms = 0.0;
-            show(&sh, &ctx, &renderer, job, pass_ms);
+            show(&sh, &ctx, &renderer, job, pass_ms, true);
         }
         idle = !traced;
         last_end = Some(Instant::now());
         if traced {
-            sample_ms = pass_ms / s.spp.clamp(1, 64) as f32;
+            sample_ms = pass_ms / renderer.stats.spp.max(1) as f32;
             // (its first pass: left alone that long, it gathers samples)
             // (a gathered view's: the first of its frames)
             if job.live && renderer.stats.samples <= s.spp.clamp(1, 64) && renderer.rounds() == 0 {
@@ -467,6 +483,45 @@ fn run(sh: Arc<Shared>, ctx: egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pass counts once: its filtered picture is `again` where the window
+    /// has had the first, and not where it takes the first one's place.
+    #[test]
+    fn a_filtered_picture_is_not_a_second_pass() {
+        let sh = Shared {
+            job: Mutex::new(None),
+            wake: Condvar::new(),
+            out: Mutex::new(None),
+            quit: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            stop: Arc::new(AtomicU8::new(0)),
+            dropped: AtomicU64::new(0),
+            alert: AtomicBool::new(false),
+        };
+        let hand = |again: bool| {
+            sh.hand(Output {
+                image: Arc::new(egui::ColorImage::new([1, 1], vec![egui::Color32::BLACK])),
+                drawn: [8, 8],
+                stats: FrameStats { traced: true, ..FrameStats::default() },
+                costs: Vec::new(),
+                prices: Vec::new(),
+                scene_id: 1,
+                serial: 1,
+                gpu: None,
+                live: false,
+                pass_ms: 1.0,
+                again,
+            })
+        };
+        let take = || sh.out.lock().unwrap().take().map(|o| !o.again);
+        hand(false);
+        assert_eq!(take(), Some(true));
+        hand(true);
+        assert_eq!(take(), Some(false), "a filtered pass was counted twice");
+        hand(false);
+        hand(true);
+        assert_eq!((take(), take()), (Some(true), None), "a pass was not counted");
+    }
 
     /// A still view is filtered as its samples double, and never so often
     /// that it gets them much later: over a view's 1024 the filter takes a
