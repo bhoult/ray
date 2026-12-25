@@ -63,7 +63,8 @@ fn voronoi(q: V8) -> (F8, F8, F8) {
 fn warped(q: V8, warp: F8) -> V8 {
     let seed = I8::splat(0x1234_5678);
     let n = V8::new(fbm3(q, 3, seed), fbm3(q + Vec3::new(5.2, 1.3, 7.7), 3, seed), fbm3(q + Vec3::new(9.1, 4.7, 2.3), 3, seed));
-    n.mul_add(warp * 0.8, q)
+    // (below 0 a warp is none, as on the GPU)
+    n.mul_add(warp.max(F8::zero()) * 0.8, q)
 }
 
 /// Pattern `kind` at points `q` (in pattern units) on surfaces with normal
@@ -379,6 +380,12 @@ fn fbm_seen(p: V8, octaves: u32, seed: I8, w: F8) -> F8 {
 /// `warp` times this is how many units its points move over a unit.
 const WARP_SLOPE: f32 = 0.5;
 
+/// How wide a pixel is among the points `warp` moves about (none below 0).
+#[inline(always)]
+fn warped_foot(foot: &Foot, warp: F8) -> F8 {
+    foot.round * (warp.max(F8::zero()) * WARP_SLOPE + 1.0)
+}
+
 /// The mean of marble's (1 - |sin|)^k over a turn (within 0.3%).
 #[inline(always)]
 fn vein_mean(k: F8) -> F8 {
@@ -462,7 +469,7 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             (over(at, one - bare, far.clamp(0.0, 1.0)), one)
         }
         tex::NOISE => {
-            let w = foot.round * (warp * WARP_SLOPE + 1.0);
+            let w = warped_foot(foot, warp);
             let k = shown(w, 0.7);
             if !k.gt(F8::zero()).any() {
                 return (F8::splat(0.5), one);
@@ -518,7 +525,7 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
         }
         tex::CELLS | tex::CRACKS => {
             let warp = if kind == tex::CRACKS { warp + 0.3 } else { warp };
-            let w = foot.round * (warp * WARP_SLOPE + 1.0);
+            let w = warped_foot(foot, warp);
             let k = shown(w, 0.7);
             if !k.gt(F8::zero()).any() {
                 return mean;
@@ -531,10 +538,13 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             // (the difference of the two distances changes faster than the point moves)
             let v = w * 1.5;
             let t = over(at, line(f2 - f1, c, v), (v / c - 0.5).clamp(0.0, 1.0));
-            (to_mean(t, k), if kind == tex::CRACKS { one } else { over(mean.1, id * 0.5 + 0.75, k) })
+            // (lines so soft that they fill the cells: a wide pixel reaches
+            // over the cell's middle to the next one, and they go the sooner)
+            let kt = shown(w * ((c - 0.05).max(F8::zero()) * 10.0 + 1.0), 0.7);
+            (to_mean(t, kt), if kind == tex::CRACKS { one } else { over(mean.1, id * 0.5 + 0.75, k) })
         }
         tex::SPOTS => {
-            let w = foot.round * (warp * WARP_SLOPE + 1.0);
+            let w = warped_foot(foot, warp);
             let k = shown(w, 0.7);
             if !k.gt(F8::zero()).any() {
                 return mean;
@@ -1011,6 +1021,43 @@ mod tests {
                 println!("sharpness {sharp} pixel {size}: light off by {:.3} (rms), {worst:.2} at most (a point's by {:.3}); brightness by {:.3}, {worst_dim:.2}", rms(sum), rms(points), rms(sum_dim));
                 if rms(sum).max(rms(sum_dim)) > 0.03 || worst.max(worst_dim) > 0.2 {
                     wrong.push(format!("sharpness {sharp} pixel {size}: light off by {:.3}, {worst:.2} at most, brightness by {:.3}, {worst_dim:.2}", rms(sum), rms(sum_dim)));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Soft cells and cracks keep their mean at every distance between, and a
+    /// warp below 0 (which none of these patterns shows) does not keep them
+    /// from being filtered.
+    #[test]
+    fn soft_cells_and_odd_warps_are_filtered_too() {
+        let mut wrong = Vec::new();
+        for (kind, warp, sharp) in [(tex::CELLS, 0.0, 0.4), (tex::CELLS, 1.0, 0.4), (tex::CELLS, 0.0, 0.2), (tex::CRACKS, 0.0, 0.1), (tex::CRACKS, 1.0, 0.1), (tex::CRACKS, 0.0, 0.3)] {
+            let points = seen_by(kind, warp, sharp, 0.0);
+            for size in [0.05, 0.1, 0.2, 0.3, 0.4, 0.6] {
+                let part = seen_by(kind, warp, sharp, size);
+                println!("{:9} warp {warp} sharp {sharp}: {points:.3?}, by a pixel of {size} {part:.3?}", name(kind));
+                if (part[0] - points[0]).abs() > 0.04 {
+                    wrong.push(format!("{} warp {warp} sharp {sharp}: {:.3}, by a pixel of {size} {:.3}", name(kind), points[0], part[0]));
+                }
+            }
+        }
+        for kind in [tex::NOISE, tex::CELLS, tex::CRACKS, tex::SPOTS, tex::STRIPES, tex::WAVES, tex::RIPPLES] {
+            for warp in [-0.5, -2.0, -3.0] {
+                let wide = seen_by(kind, warp, 1.0, 40.0);
+                if wide[1] > 0.01 {
+                    wrong.push(format!("{} warp {warp}: wide pixels differ by {:.3}", name(kind), wide[1]));
+                }
+                let n = V8::splat(face(kind));
+                let (points, near) = strewn(500).fold((0.0f32, 0.0f32), |(a, b), q| {
+                    let still = eval(kind, q, n, F8::splat(if kind == tex::CRACKS { -0.3 } else { 0.0 }), F8::one()).0;
+                    let point = eval(kind, q, n, F8::splat(warp), F8::one()).0;
+                    let pixel = seen(kind, q, n, F8::splat(warp), F8::one(), &Foot::new(F8::splat(0.02), n, -n), averages(kind, 1.0)).0;
+                    (a.max(if warp < -0.3 { (point - still).abs().hmax() } else { 0.0 }), b + (pixel - point).abs().hsum() / 4000.0)
+                });
+                if points > 0.0 || near > 0.1 {
+                    wrong.push(format!("{} warp {warp}: its points differ from the unwarped by {points:.3}, a small pixel from them by {near:.3}", name(kind)));
                 }
             }
         }

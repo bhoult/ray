@@ -2349,7 +2349,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
     }
     // how far the pixel reaches where the points are warped, and how much of
     // these patterns it shows
-    let wide = ft.round * (w * WARP_SLOPE + 1.0);
+    let wide = ft.round * (max(w, 0.0) * WARP_SLOPE + 1.0);
     var keep = 1.0;
     if (warps) {
         if (far) {
@@ -2472,7 +2472,9 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             let dw = wide * 1.5;
             var t = 1.0 - sstep(0.0, gap, d * sharp);
             if (far) {
-                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0)), keep);
+                // (soft lines go the sooner)
+                let kt = shown(wide * (max(c - 0.05, 0.0) * 10.0 + 1.0), 0.7);
+                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0)), kt);
             }
             return vec2f(t, select(over(mean.y, v.z * 0.5 + 0.75, keep), 1.0, kind == 9u));
         }
