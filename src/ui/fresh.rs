@@ -103,8 +103,9 @@ const FIRST: [&str; 5] = ["sphere", "box", "cylinder", "cone", "torus"];
 
 /// What the mouse and the keys do in the view, in a few words (Help >
 /// Controls has it all).
-const HANDS: [(&str, &str); 6] = [
+const HANDS: [(&str, &str); 7] = [
     ("Click", "select an object"),
+    ("Shift + click", "select one more"),
     ("Drag an object", "pick it up, let go to drop it"),
     ("Drag elsewhere", "look around"),
     ("Wheel, W A S D", "move"),

@@ -23,8 +23,17 @@ pub enum Act {
     Cut,
     Paste,
     Deselect,
+    SelectAll,
+    Up,
     Next,
     Previous,
+    Group,
+    TakeApart,
+    Hide,
+    Lock,
+    Repeat,
+    SetDown,
+    Drop,
     DropAll,
     Reset,
     Pause,
@@ -48,6 +57,21 @@ pub enum Act {
     RecordAround,
     Preferences,
     Palette,
+}
+
+impl Act {
+    /// Whether it changes the scene (or puts another in its place), or takes
+    /// something from it. Such a key does nothing while the help, the file
+    /// window or the preferences are open: End is meant for the text there,
+    /// and Delete for a letter of it.
+    pub fn edits(self) -> bool {
+        use Act::*;
+        match self {
+            New | QuickLoad | Revert | Recover | Undo | Redo | Duplicate | Delete | Copy | Cut | Paste | Group | TakeApart | Hide | Lock | Repeat | SetDown | Drop | DropAll | Reset => true,
+            Open | Save | SaveAs | QuickSave | Screenshot | Deselect | SelectAll | Up | Next | Previous | Pause | Frame | StartView | GoAround | GetOut | Panels | Heat | Outline | Isolate | Device | Tool | Help | Library
+            | Modifiers | Headlight | Sound | Game | Record | RecordAround | Preferences | Palette => false,
+        }
+    }
 }
 
 pub struct Action {
@@ -112,20 +136,20 @@ pub const ACTIONS: &[Action] = &[
     },
     Action { act: Act::Undo, name: "Undo", keys: &[cmd(Key::Z)], tip: "Take back the last edit (also what the physics moved)." },
     Action { act: Act::Redo, name: "Redo", keys: &[cmd_shift(Key::Z), cmd(Key::Y)], tip: "Do again what Undo took back." },
-    Action { act: Act::Duplicate, name: "Duplicate", keys: &[cmd(Key::D)], tip: "Copy the selected object (or part) next to it." },
-    Action { act: Act::Delete, name: "Delete", keys: &[key(Key::Delete)], tip: "Remove the selected object or part (a combinator keeps at least one child)." },
+    Action { act: Act::Duplicate, name: "Duplicate", keys: &[cmd(Key::D)], tip: "Copy the selected object (or part) next to it; several keep their arrangement, and the copies are selected." },
+    Action { act: Act::Delete, name: "Delete", keys: &[key(Key::Delete)], tip: "Remove what is selected, objects or parts (a combinator keeps at least one child)." },
     Action {
         act: Act::Copy,
         name: "Copy",
         keys: &[cmd(Key::C)],
-        tip: "Copy the selected object (or part) to the clipboard, as its JSON: Paste adds it to this scene or to another, and it pastes into a text file as it would stand in a scene file.",
+        tip: "Copy the selected object (or part) to the clipboard, as its JSON: Paste adds it to this scene or to another, and it pastes into a text file as it would stand in a scene file. Several are copied as a list, each where it stands.",
     },
     Action { act: Act::Cut, name: "Cut", keys: &[cmd(Key::X)], tip: "Copy the selected object (or part) to the clipboard and take it out of the scene." },
     Action {
         act: Act::Paste,
         name: "Paste",
         keys: &[cmd(Key::V)],
-        tip: "Add the object on the clipboard to the scene: one copied here or in another scene, or an object's JSON from anywhere (a list of them adds them all). A copy pasted where its original stands goes a little aside.",
+        tip: "Add the object on the clipboard to the scene: one copied here or in another scene, or an object's JSON from anywhere (a list of them adds them all). One that would stand where an object stands already goes a little aside; the others go where they were copied.",
     },
     Action {
         act: Act::Deselect,
@@ -133,8 +157,22 @@ pub const ACTIONS: &[Action] = &[
         keys: &[cmd_shift(Key::A)],
         tip: "Select nothing: the outline and the handles go. Esc does the same once no window is open, and so does a click on empty sky; inside a room every click lands on something.",
     },
+    Action { act: Act::SelectAll, name: "Select all", keys: &[cmd(Key::A)], tip: "Every object in the list that shows, the ground too. Shift + click (or Ctrl + click) in the view or in the list takes one away again, or adds one; Ctrl + drag in the view adds what is in the box you draw." },
+    Action { act: Act::Up, name: "Select what it is in", keys: &[key(Key::Backspace)], tip: "From a part to the group or shape it is in, and from there further up to the whole object: a click in the view selects the part under the cursor, and the handles are those of what is selected." },
     Action { act: Act::Next, name: "Select next", keys: &[key(Key::PageDown)], tip: "The next object in the list (with a part of one selected, the next part). The full stop key frames it; Ctrl+K and a name selects any object." },
     Action { act: Act::Previous, name: "Select previous", keys: &[key(Key::PageUp)], tip: "The previous object in the list (with a part of one selected, the previous part)." },
+    Action {
+        act: Act::Group,
+        name: "Group selection",
+        keys: &[cmd(Key::G)],
+        tip: "Put the objects selected into one group, where they stand: it moves, falls and is picked up as one. Members of a group go into a group within it. Take apart undoes it.",
+    },
+    Action { act: Act::TakeApart, name: "Take apart", keys: &[cmd_shift(Key::G)], tip: "Make the members of the group selected objects of their own again, where they are, with the material and settings they had from it." },
+    Action { act: Act::Hide, name: "Hide selection", keys: &[cmd(Key::H)], tip: "Hide what is selected (left out of the scene, as with the eye in the list), or show it again when all of it is hidden." },
+    Action { act: Act::Lock, name: "Lock selection", keys: &[cmd(Key::L)], tip: "Hold the objects selected in place: they are not picked up, do not fall and are not knocked about. Again, when all of them are locked, lets them go." },
+    Action { act: Act::Repeat, name: "Repeat…", keys: &[], tip: "A row of copies of what is selected, each further than the last by the same offset: how many and how far is asked." },
+    Action { act: Act::SetDown, name: "Set down", keys: &[key(Key::End)], tip: "Move each object selected straight down until it touches what is below it, as it stands: it does not fall over, bounce or slide. One sunk into the ground comes up onto it. Water is not stood on: it goes to the bottom." },
+    Action { act: Act::Drop, name: "Drop selection", keys: &[], tip: "Let what is selected fall and settle under the physics, as Drop all does everything." },
     Action {
         act: Act::DropAll,
         name: "Drop all",
@@ -153,7 +191,7 @@ pub const ACTIONS: &[Action] = &[
         keys: &[key(Key::Z)],
         tip: "Hold the scene still, or let it go on: emitters, falling and floating objects and the water's waves stop where they are, while the camera (and game mode's walker) stay free. A scene that never settles, with a fountain running or a sea moving, then gathers its samples: smooth edges, a path-traced picture without grain, depth of field. The handles still move things; picking one up to carry it waits for the scene to go on.",
     },
-    Action { act: Act::Frame, name: "Frame selection", keys: &[key(Key::Period)], tip: "Point the camera at the selected object, from a distance that fits it; with nothing selected, at everything in the scene (the ground apart)." },
+    Action { act: Act::Frame, name: "Frame selection", keys: &[key(Key::Period)], tip: "Point the camera at what is selected, from a distance that fits it; with nothing selected, at everything in the scene (the ground apart)." },
     Action { act: Act::StartView, name: "Start view", keys: &[key(Key::Home)], tip: "Back to the view the scene was opened or last saved with." },
     Action {
         act: Act::GoAround,
@@ -185,7 +223,7 @@ pub const ACTIONS: &[Action] = &[
         act: Act::Isolate,
         name: "Isolate selection",
         keys: &[key(Key::I)],
-        tip: "Show the selected object alone, everything else out of the picture, to work on it (under the headlight, since the scene's lamps are out of the picture too); again to show everything. Only the view changes: the scene, its undo history and what Save writes are as they were, and the physics goes on with everything in it. A screenshot is of what the view shows.",
+        tip: "Show what is selected alone, everything else out of the picture, to work on it (under the headlight, since the scene's lamps are out of the picture too); again to show everything. Only the view changes: the scene, its undo history and what Save writes are as they were, and the physics goes on with everything in it. A screenshot is of what the view shows.",
     },
     Action { act: Act::Device, name: "Next device", keys: &[key(Key::G)], tip: "Trace on GPU + CPU, the GPU only, or the CPU only (in turn)." },
     Action { act: Act::Tool, name: "Next handle tool", keys: &[key(Key::T)], tip: "The selection's handles: move, rotate, scale (in turn)." },

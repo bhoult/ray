@@ -4,9 +4,11 @@
 //!
 //! In the view: left click selects, left drag on a movable object picks it up
 //! (it drops with physics), left drag elsewhere looks around, right drag pans,
-//! the wheel moves forward and back, WASD flies.
+//! the wheel moves forward and back, WASD flies. Shift or Ctrl + click takes
+//! one more (several.rs, arrange.rs: what is done to several at once).
 
 pub(crate) mod actions;
+mod arrange;
 mod browser;
 pub mod doc;
 mod emitter;
@@ -24,6 +26,7 @@ mod history;
 mod inspector;
 mod library;
 mod materials;
+mod measure;
 mod motion;
 mod pace;
 mod panel;
@@ -43,6 +46,7 @@ pub mod sound;
 mod render_thread;
 pub mod schema;
 mod script;
+mod several;
 mod style;
 mod thumbs;
 mod toasts;
@@ -56,12 +60,13 @@ use crate::settings::{Mode, MotionRate, Settings};
 use actions::Act;
 use icons::Icon;
 use browser::FileDialog;
-use doc::{Doc, Selection};
+use doc::{Doc, Place, Selection};
 use eframe::egui;
 use materials::Library;
 use perf::Perf;
 use physics::Body;
 use render_thread::{Job, RenderThread};
+use several::{Fixed, Frame, Grip};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -370,7 +375,10 @@ fn why_not(act: Act) -> &'static str {
     match act {
         Act::Undo => "Nothing to undo.",
         Act::Redo => "Nothing to redo.",
-        Act::Duplicate | Act::Delete | Act::Copy | Act::Cut => "Select an object first.",
+        Act::Duplicate | Act::Delete | Act::Copy | Act::Cut | Act::Group | Act::Hide | Act::Lock | Act::Drop | Act::SetDown | Act::Repeat => "Select an object first.",
+        Act::TakeApart => "Select a group first.",
+        Act::Up => "Select a part of an object first.",
+        Act::SelectAll => "The scene has no objects.",
         Act::Deselect => "Nothing is selected.",
         Act::Isolate => "Select an object first.",
         Act::QuickLoad => "Nothing quick saved yet (F5).",
@@ -447,34 +455,54 @@ enum Gesture {
     /// carries `objects[top]`: distance along the ray and the offset from the
     /// grabbed point to its centre of mass
     Carry { top: usize, dist: f32, offset: Vec3 },
-    /// slides `objects[top]` along world axis `axis` (the move handles): its
-    /// position when grabbed, and where along the axis it was grabbed
-    Axis { top: usize, axis: usize, start: Vec3, grab: f32 },
-    /// turns `objects[top]` (the rotate rings): its rotation so far, and the
-    /// pointer's angle about its centre on the screen last frame; while it
-    /// is turned about the ring's axis (Shift, Ctrl), its rotation as that
-    /// began and the angle turned since
-    Turn { top: usize, axis: usize, rot: Mat3, angle: f32, about: Option<(Mat3, f32)> },
-    /// resizes `objects[top]` along its own axis `axis` (the scale handles):
-    /// where along the axis it was grabbed, from `origin` along `dir`. The
-    /// node as grabbed is in `App::size_start`
-    Size { top: usize, axis: usize, grab: f32, origin: Vec3, dir: Vec3 },
+    /// slides what the handles have hold of (`App::hold`) along axis `axis`
+    /// of the frame it stands in (the move handles): where it was in the
+    /// world when grabbed, and where along the axis it was grabbed
+    Axis { axis: usize, start: Vec3, grab: f32 },
+    /// turns it (the rotate rings): its rotation in the world so far (for
+    /// several, how far they are turned), and the pointer's angle about its
+    /// centre on the screen last frame; while it is turned about the ring's
+    /// axis (Shift, Ctrl), its rotation as that began and the angle turned
+    /// since
+    Turn { axis: usize, rot: Mat3, angle: f32, about: Option<(Mat3, f32)> },
+    /// resizes it along its own axis `axis` (the scale handles): where along
+    /// the axis it was grabbed, from `origin` along `dir`
+    Size { axis: usize, grab: f32, origin: Vec3, dir: Vec3 },
+    /// draws a box from here: the objects in it are selected too as it is
+    /// let go (Ctrl + drag)
+    Box(egui::Pos2),
 }
 
 impl Gesture {
-    /// The object a handle is dragging.
-    fn handle_target(&self) -> Option<usize> {
-        match *self {
-            Gesture::Axis { top, .. } | Gesture::Turn { top, .. } | Gesture::Size { top, .. } => Some(top),
-            _ => None,
-        }
-    }
-
-    /// The axis of the handle being dragged.
+    /// The axis of the handle being dragged; none when it is no handle.
     fn handle_axis(&self) -> Option<usize> {
         match *self {
             Gesture::Axis { axis, .. } | Gesture::Turn { axis, .. } | Gesture::Size { axis, .. } => Some(axis),
             _ => None,
+        }
+    }
+}
+
+/// What the handles have hold of while one is dragged, as it was grabbed.
+enum Hold {
+    /// the node at `at`, which stands in `frame`
+    One { at: Place, frame: Frame, node: serde_json::Value },
+    Several(Grip),
+}
+
+impl Hold {
+    /// The objects of the list it is, or is part of.
+    fn tops(&self) -> std::collections::HashSet<usize> {
+        match self {
+            Hold::One { at, .. } => std::iter::once(at.0).collect(),
+            Hold::Several(g) => g.tops(),
+        }
+    }
+
+    fn places(&self) -> Vec<Place> {
+        match self {
+            Hold::One { at, .. } => vec![at.clone()],
+            Hold::Several(g) => g.places(),
         }
     }
 }
@@ -739,19 +767,21 @@ impl Tool {
 
     fn tip(self) -> &'static str {
         match self {
-            Tool::Move => "Drag an x / y / z arrow to slide the object along that axis (Ctrl: on a 10 cm grid). T cycles the tools.",
-            Tool::Rotate => "Drag a ring to turn the object freely, like a trackball; hold Shift to turn it only about that ring's axis, Ctrl to turn it about that axis in steps of 15 degrees. T cycles the tools.",
-            Tool::Scale => "Drag a handle to resize the object evenly; hold Shift to stretch it only along that axis (its own axes: boxes, ellipsoids, clouds, cylinders, cones; a sphere becomes an ellipsoid; other shapes scale evenly). T cycles the tools.",
+            Tool::Move => "Drag an x / y / z arrow to slide the object along that axis (Ctrl: on a 10 cm grid). A part of an object slides along the axes of what it is in; several objects go together. T cycles the tools.",
+            Tool::Rotate => "Drag a ring to turn the object freely, like a trackball; hold Shift to turn it only about that ring's axis, Ctrl to turn it about that axis in steps of 15 degrees. Several turn about their middle. T cycles the tools.",
+            Tool::Scale => "Drag a handle to resize the object evenly; hold Shift to stretch it only along that axis (its own axes: boxes, ellipsoids, clouds, cylinders, cones; a sphere becomes an ellipsoid; other shapes scale evenly). Several are resized evenly, about their middle. T cycles the tools.",
         }
     }
 }
 
-/// The selected object's handles: where it is, each axis handle's ends on
-/// the screen (world axes to move, the object's own to scale), and the
-/// rotate rings as screen polylines.
+/// The selection's handles: where it is, the axes of the frame it stands in
+/// (the world's, for an object of the list), how it is turned in the world,
+/// each axis handle's ends on the screen (those axes to move, the object's
+/// own to scale), and the rotate rings as screen polylines.
 struct Handles {
-    top: usize,
     origin: Vec3,
+    axes: [Vec3; 3],
+    rot: Mat3,
     dirs: [Vec3; 3],
     arrows: [(egui::Pos2, egui::Pos2); 3],
     rings: [Vec<egui::Pos2>; 3],
@@ -866,11 +896,33 @@ fn screen_angle(centre: egui::Pos2, p: egui::Pos2) -> f32 {
     (centre.y - p.y).atan2(p.x - centre.x)
 }
 
+/// The node `n`'s vector `key` (none: zero).
+fn vec3_of(n: &serde_json::Value, key: &str) -> Vec3 {
+    let p = n.get(key).and_then(doc::as_vec3).unwrap_or([0.0; 3]);
+    Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+}
+
+fn position_in(doc: &Doc, at: &Place) -> Vec3 {
+    doc.node(at.0, &at.1).map_or(Vec3::ZERO, |n| vec3_of(n, "position"))
+}
+
+/// The keys that fly the camera.
+const FLY_KEYS: [egui::Key; 10] = [egui::Key::W, egui::Key::A, egui::Key::S, egui::Key::D, egui::Key::R, egui::Key::F, egui::Key::Q, egui::Key::E, egui::Key::C, egui::Key::Space];
+
 /// Distance from `p` to the segment `a`-`b` (screen points).
 fn segment_distance(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     let ab = b - a;
     let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
     (p - (a + ab * t)).length()
+}
+
+/// `App::grip`'s last answer, and what it is the answer for. (Worked out for
+/// every use of it, it took 13 ms of each frame with 1,600 selected.)
+struct Gripped {
+    version: u64,
+    sel: Selection,
+    near: Option<Vec3>,
+    grip: Option<std::rc::Rc<Grip>>,
 }
 
 pub struct App {
@@ -883,13 +935,13 @@ pub struct App {
     compiled_emit: u64,
     scene_id: u64,
     cache: TerrainCache,
-    /// View > Isolate selection: the object shown alone (its place among
-    /// the document's objects, and how many there were then: with another
-    /// count it is over), the scene with only it compiled for the view,
-    /// and that scene's own compile cache. Only what is drawn and what a
-    /// click lands on: the document, the physics and game mode have the
-    /// whole scene
-    pub(super) isolate: Option<(usize, usize)>,
+    /// View > Isolate selection: the objects shown alone (their places
+    /// among the document's objects, and how many there were then: with
+    /// another count it is over), the scene with only them compiled for the
+    /// view, and that scene's own compile cache. Only what is drawn and
+    /// what a click lands on: the document, the physics and game mode have
+    /// the whole scene
+    pub(super) isolate: Option<(Vec<usize>, usize)>,
     isolated: Option<Arc<Scene>>,
     isolate_cache: TerrainCache,
     error: Option<String>,
@@ -959,8 +1011,16 @@ pub struct App {
     gesture: Option<Gesture>,
     /// what the selected object's handles do
     pub(super) tool: Tool,
-    /// the node a scale handle grabbed, as it was
-    size_start: Option<serde_json::Value>,
+    /// what the handle being dragged has hold of, and how many edits of the
+    /// scene there had been when its step began (more: `still_held`)
+    hold: Option<(Hold, u64)>,
+    /// what the handles of several have hold of, as last worked out
+    gripped: std::cell::RefCell<Option<Gripped>>,
+    /// the node last clicked in the view, and where: of a `repeat`'s copies,
+    /// the one the handles stand at
+    clicked: Option<(Place, Vec3)>,
+    /// the Repeat window, while it is open
+    repeat: Option<arrange::Repeat>,
     /// objects placed by hand with the handles (top-level indices): they stay
     /// put, floating or not, until dropped; and how many objects there were
     /// (indices shift when that changes, so the set is cleared)
@@ -1375,7 +1435,10 @@ impl App {
             keep_failed: Default::default(),
             gesture: None,
             tool: Tool::default(),
-            size_start: None,
+            hold: None,
+            gripped: Default::default(),
+            clicked: None,
+            repeat: None,
             placed: Default::default(),
             test_drag: None,
             test_orbit: None,
@@ -1479,14 +1542,16 @@ impl App {
         };
         app.desk.under = looks::recall(&looks::file(), &app.path);
         // RAY_TEST_SELECT=n selects object n, n/a/b its part a's part b,
-        // =env the environment (tests)
+        // several of these apart by + all of them, =env the environment
+        // (tests)
         match std::env::var("RAY_TEST_SELECT").ok().as_deref() {
             Some("env") => app.show_env = true,
-            Some(i) => {
-                let mut it = i.split('/').map(str::parse::<usize>);
-                if let Some(Ok(top)) = it.next() {
-                    app.sel = Selection::Node { top, sub: it.flatten().collect() };
-                }
+            Some(all) => {
+                let place = |i: &str| -> Option<Place> {
+                    let mut it = i.split('/').map(str::parse::<usize>);
+                    Some((it.next()?.ok()?, it.flatten().collect()))
+                };
+                app.sel = Selection::of(all.split('+').filter_map(place).collect());
             }
             None => {}
         }
@@ -1690,7 +1755,7 @@ impl App {
         if self.drafts_allowed() { Scene::from_value_draft } else { Scene::from_value }
     }
 
-    /// View > Isolate selection: the scene with only that object, compiled
+    /// View > Isolate selection: the scene with only those objects, compiled
     /// for the view (the others switched off in a copy of the document,
     /// their places kept, with a compile cache of its own: the scene's own
     /// would forget what the others are made of). None shows alone when
@@ -1698,15 +1763,15 @@ impl App {
     /// out: which is which is not known any more).
     fn isolate_scene(&mut self) {
         self.isolated = None;
-        let Some((top, count)) = self.isolate else { return };
-        if count != self.doc.objects().len() || top >= count {
+        let Some((tops, count)) = &self.isolate else { return };
+        if *count != self.doc.objects().len() || tops.iter().any(|t| t >= count) {
             self.isolate = None;
             return;
         }
         let mut v = self.doc.v.clone();
         if let Some(objects) = v.get_mut("objects").and_then(serde_json::Value::as_array_mut) {
             for (i, o) in objects.iter_mut().enumerate() {
-                if i != top
+                if !tops.contains(&i)
                     && let Some(o) = o.as_object_mut()
                 {
                     o.insert("disabled".into(), true.into());
@@ -1759,12 +1824,8 @@ impl App {
                 self.physics_behind = 0.0;
                 (self.isolate, self.isolated) = (None, None);
                 self.placed.0.clear();
-                self.gesture = None;
-                if let Selection::Node { top, sub } = &self.sel
-                    && self.doc.node(*top, sub).is_none()
-                {
-                    self.sel = Selection::None;
-                }
+                (self.gesture, self.hold) = (None, None);
+                self.sel = self.sel.there(&self.doc.v);
                 self.desk.under = looks::recall(&looks::file(), &self.path);
                 self.compile();
                 if self.error.is_none() {
@@ -2027,7 +2088,7 @@ impl App {
         self.physics_behind = 0.0;
         (self.isolate, self.isolated) = (None, None);
         self.placed.0.clear();
-        self.gesture = None;
+        (self.gesture, self.hold) = (None, None);
         self.charge = None;
         self.sel = Selection::None;
         // (another scene is not held still)
@@ -2467,15 +2528,10 @@ impl App {
         self.scene.objects.iter().position(|o| o.doc_index == top).map(|i| i as u32)
     }
 
-    /// The compiled objects of the selection, first and one past the last: a
-    /// group's members (they are compiled one after another), or the member
-    /// a part of which is selected.
-    fn selected_objects(&self) -> Option<(u32, u32)> {
-        self.selected_in(&self.scene)
-    }
-
-    /// As `selected_objects`, among the objects of `scene` (the one the
-    /// view shows has others when an object is shown alone).
+    /// The compiled objects of the one node selected, among those of `scene`
+    /// (the one the view shows has others when an object is shown alone),
+    /// first and one past the last: a group's members (they are compiled one
+    /// after another), or the member a part of which is selected.
     pub(super) fn selected_in(&self, scene: &Scene) -> Option<(u32, u32)> {
         let Selection::Node { top, sub } = &self.sel else { return None };
         // one path leads on from the other
@@ -2871,14 +2927,7 @@ impl App {
             self.say("once around is the camera's: Tab leaves game mode");
             return;
         }
-        let selected = match (&self.sel, self.selected_objects()) {
-            (Selection::Node { top, .. }, Some((a, b))) => {
-                let objects = self.scene.objects[a as usize..b as usize].iter().map(|o| o.aabb);
-                let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == *top).map(|v| v.aabb);
-                objects.chain(clouds).reduce(|a, b| a.union(b)).filter(|b| b.is_finite()).map(|b| b.center())
-            }
-            _ => None,
-        };
+        let selected = self.selected_bounds().filter(|b| b.is_finite()).map(|b| b.center());
         let pivot = match selected {
             Some(c) => [c.x as f64, c.y as f64, c.z as f64],
             None => self.orbit_pivot(self.view_rect.center()),
@@ -2998,7 +3047,7 @@ impl App {
         // (as the camera holds it: compared with it next frame)
         self.game_eye = self.cam.exact();
         self.game = Some(g);
-        self.gesture = None;
+        (self.gesture, self.hold) = (None, None);
     }
 
     /// A frame of game mode: the pointer held, the mouse looks, the keys
@@ -3178,26 +3227,33 @@ impl App {
         Some(focus)
     }
 
-    /// Selects what is under `pos`: the hit node of the hit object, or a
-    /// cloud in front of it.
-    fn select_at(&mut self, pos: egui::Pos2) {
+    /// What is under `pos`, and where it was hit: the hit node of the hit
+    /// object, or a cloud in front of it.
+    fn node_at(&self, pos: egui::Pos2) -> Option<(Place, Vec3)> {
         let (c, d) = self.view_ray(pos);
         let cloud = crate::render::volume::pick(&self.scene, c.pos, d);
         match self.pick_at(pos) {
             Some(p) if cloud.is_none_or(|(t, _)| p.t < t) => {
                 let o = &self.seen().objects[p.object as usize];
                 let (top, path): (usize, Vec<usize>) = (o.doc_index, o.path.iter().copied().chain(o.node_path(p.node as usize)).collect());
-                self.sel = match self.emitters.find(top) {
+                let place = match self.emitters.find(top) {
                     // an emitted copy: what its emitter sends out
-                    Some(c) if self.doc.node(c.emitter, &[0]).is_some() => Selection::Node { top: c.emitter, sub: vec![0] },
-                    Some(c) if c.emitter < self.doc.objects().len() => Selection::Node { top: c.emitter, sub: vec![] },
-                    Some(_) => Selection::None,
+                    Some(c) if self.doc.node(c.emitter, &[0]).is_some() => (c.emitter, vec![0]),
+                    Some(c) if c.emitter < self.doc.objects().len() => (c.emitter, vec![]),
+                    Some(_) => return None,
                     // (a group's member: its path in the group, then the part hit)
-                    None => Selection::Node { top, sub: path },
+                    None => (top, path),
                 };
+                Some((place, p.point))
             }
-            _ => self.sel = cloud.map_or(Selection::None, |(_, top)| Selection::Node { top, sub: vec![] }),
+            _ => cloud.map(|(t, top)| ((top, vec![]), c.pos + d * t)),
         }
+    }
+
+    /// Selects what is under `pos`, or nothing.
+    fn select_at(&mut self, pos: egui::Pos2) {
+        self.clicked = self.node_at(pos);
+        self.sel = Selection::of(self.clicked.iter().map(|c| c.0.clone()).collect());
     }
 
     /// A body for compiled object `o` (None when it cannot move).
@@ -3245,7 +3301,12 @@ impl App {
             eprintln!("test: carry: object {top} was picked, the body in hand is object {}'s", body.top);
         }
         self.doc.checkpoint(true);
-        self.sel = Selection::Node { top, sub: vec![] };
+        // (one of several selected, or a click to select one more that
+        // slipped, leaves them selected)
+        let more = self.ctx.input(|i| i.modifiers.shift || i.modifiers.command);
+        if !(self.sel.several() && (more || self.sel.places().iter().any(|p| p.0 == top))) {
+            self.sel = Selection::Node { top, sub: vec![] };
+        }
         self.gesture = Some(Gesture::Carry { top, dist: p.t, offset });
         self.charge = None;
         true
@@ -3340,9 +3401,9 @@ impl App {
             self.placed = (Default::default(), n);
         }
         // what a handle is dragging stays out of the physics
-        let hold = self.gesture.and_then(|g| g.handle_target());
-        if let Some(i) = hold.and_then(|t| self.world.find(t)) {
-            self.world.bodies.swap_remove(i);
+        let hold = self.hold.as_ref().map(|(h, _)| h.tops()).unwrap_or_default();
+        if !hold.is_empty() {
+            self.world.bodies.retain(|b| !hold.contains(&b.top));
         }
         // moving waves carry everything floating in them along, except what
         // was placed by hand
@@ -3355,7 +3416,7 @@ impl App {
                     || ob.aabb.max.y < level - reach
                     || self.world.find(ob.doc_index).is_some()
                     || self.placed.0.contains(&ob.doc_index)
-                    || hold == Some(ob.doc_index)
+                    || hold.contains(&ob.doc_index)
                 {
                     continue;
                 }
@@ -3393,7 +3454,7 @@ impl App {
         // a hit sets an object moving (a placed one too, which is then dropped)
         world.step(&scene, settings, dt, &mut |o| {
             let top = scene.objects.get(o as usize)?.doc_index;
-            if hold == Some(top) {
+            if hold.contains(&top) {
                 return None;
             }
             if top >= emitter::BASE {
@@ -3464,7 +3525,13 @@ impl App {
             && let Some(p) = resp.interact_pointer_pos()
             && on_handle(p).is_none()
         {
-            self.select_at(p);
+            // Shift or Ctrl: one more, or one less (Shift is also how one
+            // flies fast: a click on the way selects as ever)
+            if ctx.input(|i| (i.modifiers.shift || i.modifiers.command) && !i.modifiers.alt && !FLY_KEYS.iter().any(|k| i.key_down(*k))) {
+                self.select_more_at(p);
+            } else {
+                self.select_at(p);
+            }
         }
         if self.gesture.is_none() {
             let origin = ctx.input(|i| i.pointer.press_origin());
@@ -3479,6 +3546,9 @@ impl App {
             if self.gesture.is_none() && resp.drag_started_by(B::Primary) && ctx.input(|i| i.modifiers.alt) {
                 // Alt: about the point under the cursor
                 self.gesture = Some(Gesture::Orbit(self.orbit_pivot(origin.unwrap_or(self.view_rect.center()))));
+            } else if self.gesture.is_none() && resp.drag_started_by(B::Primary) && ctx.input(|i| i.modifiers.command) {
+                // Ctrl: a box round what is to be selected
+                self.gesture = origin.map(Gesture::Box);
             } else if self.gesture.is_none() && resp.drag_started_by(B::Primary) {
                 let carried = origin.is_some_and(|o| self.carry(o));
                 if !carried {
@@ -3500,8 +3570,9 @@ impl App {
             ctx.input(|i| (i.pointer.button_down(B::Primary), i.pointer.button_down(B::Secondary), i.pointer.any_down()));
         let (mut shift, mut ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.command));
         let (mut latest, mut motion) = (latest, motion);
+        self.still_held();
         if let Some(t) = &mut self.test_drag
-            && self.gesture.is_some_and(|g| g.handle_target().is_some())
+            && self.hold.is_some()
         {
             motion = t.pos - t.prev;
             t.prev = t.pos;
@@ -3551,83 +3622,21 @@ impl App {
                     self.gesture = None;
                 }
             }
-            Some(Gesture::Axis { top, axis, start, grab }) => {
-                let pos = latest.unwrap_or(self.view_rect.center());
-                let (c, d) = self.view_ray(pos);
-                if let Some(s) = closest_on_axis(start, AXES[axis], c.pos, d) {
-                    let mut p = start + AXES[axis] * (s - grab);
-                    // Ctrl: on a 10 cm grid
-                    if ctrl {
-                        p = Vec3::new((p.x * 10.0).round() / 10.0, (p.y * 10.0).round() / 10.0, (p.z * 10.0).round() / 10.0);
-                    }
-                    if let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) {
-                        n.insert("position".into(), doc::vec3([p.x, p.y, p.z].map(|v| (v as f64 * 1000.0).round() / 1000.0)));
-                    }
-                    self.doc.touch();
+            Some(Gesture::Box(from)) => {
+                let to = latest.unwrap_or(from);
+                if !primary {
+                    self.gesture = None;
+                    self.select_box(egui::Rect::from_two_pos(from, to));
                 }
             }
-            Some(Gesture::Turn { top, axis, mut rot, angle, mut about }) => {
-                let pos = latest.unwrap_or(self.view_rect.center());
-                let (c, _) = self.view_ray(pos);
-                let centre = self.to_screen(self.position_of(top));
-                let now = centre.map_or(angle, |o| screen_angle(o, pos));
-                if shift || ctrl {
-                    // Shift: about the grabbed ring's axis, as the pointer
-                    // goes round the centre; Ctrl: so, in steps of 15
-                    // degrees from where it was as that began
-                    let da = (now - angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-                    let toward = AXES[axis].dot(c.f) < 0.0;
-                    let (start, turned) = about.unwrap_or((rot, 0.0));
-                    let turned = turned + if toward { da } else { -da };
-                    let step = 15f32.to_radians();
-                    rot = turn(AXES[axis], if ctrl { (turned / step).round() * step } else { turned }).mul(start);
-                    about = Some((start, turned));
-                } else {
-                    // a trackball: across turns it about the view's up, up and down about its right
-                    let k = 0.01;
-                    rot = turn(c.u, motion.x * k).mul(turn(c.r, motion.y * k)).mul(rot);
-                    about = None;
-                }
-                if let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) {
-                    n.insert("rotation".into(), doc::vec3(physics::euler_deg(rot).map(|v| (v as f64 * 100.0).round() / 100.0)));
-                }
-                self.doc.touch();
-                self.gesture = Some(Gesture::Turn { top, axis, rot, angle: now, about });
-            }
-            Some(Gesture::Size { top, axis, grab, origin, dir }) => {
-                let pos = latest.unwrap_or(self.view_rect.center());
-                let (c, d) = self.view_ray(pos);
-                if let Some(at) = closest_on_axis(origin, dir, c.pos, d)
-                    && let Some(mut node) = self.size_start.clone()
-                    && let Some(n) = node.as_object_mut()
-                {
-                    let f = (at / grab).clamp(0.05, 20.0) as f64;
-                    // Shift: along the grabbed axis only, where the shape has sizes per axis
-                    let one_axis = shift && stretch(n, axis, f);
-                    if !one_axis {
-                        let s0 = n.get("scale").and_then(serde_json::Value::as_f64).unwrap_or(1.0);
-                        n.insert("scale".into(), ((s0 * f * 1000.0).round() / 1000.0).into());
-                    }
-                    if shift && !one_axis {
-                        let ty = n.get("type").and_then(serde_json::Value::as_str).unwrap_or("this shape").to_string();
-                        self.say(format!("a {ty} scales evenly only (boxes, ellipsoids, clouds, cylinders, cones and spheres stretch)"));
-                    }
-                    if let Some(slot) = self.doc.node_mut(top, &[]) {
-                        *slot = node;
-                    }
-                    self.doc.touch();
-                }
-            }
+            Some(g) => self.drag_handle(g, latest.unwrap_or(self.view_rect.center()), motion, (shift, ctrl)),
             None => {}
         }
         // letting go of a handle leaves the object where it is, floating or not,
         // until it is dropped
-        if let Some(top) = self.gesture.and_then(|g| g.handle_target())
-            && !primary
-        {
-            self.placed.0.insert(top);
+        if !primary && let Some((hold, _)) = self.hold.take() {
+            self.placed.0.extend(hold.tops());
             self.gesture = None;
-            self.size_start = None;
         }
         // letting go of the left button drops what is carried
         if let Some(Gesture::Carry { top, .. }) = self.gesture
@@ -3713,19 +3722,46 @@ impl App {
         Some(egui::pos2(r.left() + col, r.top() + row))
     }
 
-    /// The selected top-level object's move handles: arrows along x, y and z
-    /// from its position, about 80 points long however far away it is.
-    /// Terrain, water and planes have none.
+    /// Where the node at `at` was last clicked in the view, or another that
+    /// is selected with it.
+    fn near(&self) -> Option<Vec3> {
+        self.clicked.as_ref().filter(|c| self.sel.has(c.0.0, &c.0.1)).map(|c| c.1)
+    }
+
+    /// What the handles have hold of with several selected.
+    fn grip(&self) -> Option<std::rc::Rc<Grip>> {
+        let Selection::Several(places) = &self.sel else { return None };
+        let near = self.near();
+        let mut last = self.gripped.borrow_mut();
+        match &*last {
+            Some(g) if g.version == self.doc.version && g.near == near && g.sel == self.sel => g.grip.clone(),
+            _ => {
+                let grip = Grip::of(self.doc.objects(), places, near).map(std::rc::Rc::new);
+                *last = Some(Gripped { version: self.doc.version, sel: self.sel.clone(), near, grip: grip.clone() });
+                grip
+            }
+        }
+    }
+
+    /// The selection's handles: arrows along x, y and z from its position (of
+    /// several, from the middle of theirs), about 80 points long however far
+    /// away it is. A part has them along the axes of what it is in. Terrain,
+    /// water and planes have none, nor what is inside a twist or a bend
+    /// (`no_handles` says so).
     fn handles(&self) -> Option<Handles> {
-        let Selection::Node { top, sub } = &self.sel else { return None };
-        if !sub.is_empty() {
-            return None;
-        }
-        let node = self.doc.node(*top, &[])?;
-        if matches!(node.get("type").and_then(serde_json::Value::as_str), Some("terrain" | "water" | "plane")) {
-            return None;
-        }
-        let origin = self.position_of(*top);
+        let (origin, axes, rot) = match &self.sel {
+            Selection::None => return None,
+            Selection::Node { top, sub } => {
+                let (at, stand) = several::grabbed(self.doc.objects(), &(*top, sub.clone()), self.near())?.ok()?;
+                let r = stand.frame.turned();
+                (stand.frame.point(self.position_of(&at)), r, r.mul(self.rotation_of(&at)))
+            }
+            Selection::Several(_) => {
+                let g = self.grip()?;
+                (g.middle(), g.frame.turned(), g.frame.turned())
+            }
+        };
+        let axes = AXES.map(|e| axes.apply(e));
         let depth = (origin - self.cam.pos).dot(self.view_ray(self.view_rect.center()).0.f);
         if depth < 0.1 {
             return None;
@@ -3734,12 +3770,11 @@ impl App {
         let len = 80.0 * per_point * depth;
         let a = self.to_screen(origin)?;
         // scale handles follow the object's own axes (its sizes are along them)
-        let rot = self.rotation_of(*top);
-        let dirs = if self.tool == Tool::Scale { AXES.map(|e| rot.apply(e)) } else { AXES };
+        let dirs = if self.tool == Tool::Scale { AXES.map(|e| rot.apply(e)) } else { axes };
         let arrows = dirs.map(|e| (a, self.to_screen(origin + e * len).unwrap_or(a)));
         let rings = if self.tool == Tool::Rotate {
             std::array::from_fn(|i| {
-                let (u, v) = (AXES[(i + 1) % 3], AXES[(i + 2) % 3]);
+                let (u, v) = (axes[(i + 1) % 3], axes[(i + 2) % 3]);
                 (0..=64)
                     .filter_map(|k| {
                         let t = k as f32 * std::f32::consts::TAU / 64.0;
@@ -3750,28 +3785,209 @@ impl App {
         } else {
             Default::default()
         };
-        Some(Handles { top: *top, origin, dirs, arrows, rings })
+        Some(Handles { origin, axes, rot, dirs, arrows, rings })
     }
 
-    /// Starts dragging handle `axis` of `h`'s object, grabbed at screen point `o`.
+    /// Why the part selected has no handles; none when it has, and for the
+    /// ground, which never does.
+    fn no_handles(&self) -> Option<String> {
+        let Selection::Node { top, sub } = &self.sel else { return None };
+        match several::grabbed(self.doc.objects(), &(*top, sub.clone()), None)?.err()? {
+            Fixed::Bent(ty) => Some(format!("No handles inside a {ty}: its numbers move this part, and ↑ Parent selects what can be dragged.")),
+            Fixed::SentOut => Some("No handles: what an emitter sends out starts at its nozzle, and ↑ Parent selects that.".into()),
+        }
+    }
+
+    /// Starts dragging handle `axis` of `h`, grabbed at screen point `o`.
     fn grab_handle(&mut self, h: &Handles, axis: usize, o: egui::Pos2) {
         let (c, d) = self.view_ray(o);
-        let top = h.top;
         let gesture = match self.tool {
-            Tool::Move => closest_on_axis(h.origin, AXES[axis], c.pos, d).map(|grab| Gesture::Axis { top, axis, start: h.origin, grab }),
-            Tool::Rotate => Some(Gesture::Turn { top, axis, rot: self.rotation_of(top), angle: screen_angle(h.arrows[0].0, o), about: None }),
+            Tool::Move => closest_on_axis(h.origin, h.axes[axis], c.pos, d).map(|grab| Gesture::Axis { axis, start: h.origin, grab }),
+            // (several have no rotation of their own: how far they are turned)
+            Tool::Rotate => Some(Gesture::Turn { axis, rot: if self.sel.several() { Mat3::IDENTITY } else { h.rot }, angle: screen_angle(h.arrows[0].0, o), about: None }),
             Tool::Scale => closest_on_axis(h.origin, h.dirs[axis], c.pos, d)
                 .filter(|&g| g > 1e-3)
-                .map(|grab| Gesture::Size { top, axis, grab, origin: h.origin, dir: h.dirs[axis] }),
+                .map(|grab| Gesture::Size { axis, grab, origin: h.origin, dir: h.dirs[axis] }),
         };
-        if let Some(g) = gesture {
-            // it stops moving on its own while it is placed by hand
-            if let Some(i) = self.world.find(top) {
-                self.world.bodies.swap_remove(i);
+        let Some(gesture) = gesture else { return };
+        let objects = self.doc.objects();
+        let (hold, note) = match &self.sel {
+            Selection::None => return,
+            Selection::Node { top, sub } => {
+                let Some(Ok((at, stand))) = several::grabbed(objects, &(*top, sub.clone()), self.near()) else { return };
+                let Some(node) = self.doc.node(at.0, &at.1).cloned() else { return };
+                let note = stand.copies.map(|c| if c == "repeat" { "every copy of the repeat goes with this one" } else { "its image in the mirror goes with it" }.to_string());
+                (Hold::One { at, frame: stand.frame, node }, note)
             }
+            Selection::Several(places) => {
+                let Some(g) = Grip::of(objects, places, self.near()) else { return };
+                let note = (g.left > 0).then(|| format!("{} of them stay: the ground, and what is inside a twist or a bend, has no handles", g.left));
+                (Hold::Several(g), note)
+            }
+        };
+        // it stops moving on its own while it is placed by hand
+        let tops = hold.tops();
+        self.world.bodies.retain(|b| !tops.contains(&b.top));
+        self.gesture = Some(gesture);
+        self.take_hold(hold);
+        if let Some(note) = note {
+            self.say(note);
+        }
+    }
+
+    /// What the drag does from here on is a step of its own.
+    fn take_hold(&mut self, hold: Hold) {
+        if let Hold::Several(g) = &hold {
+            let verb = match self.gesture {
+                Some(Gesture::Turn { .. }) => "turn",
+                Some(Gesture::Size { .. }) => "scale",
+                _ => "move",
+            };
+            let name = format!("{verb} {}", several::said(self.doc.objects(), &g.places()));
+            self.doc.step_of(name, &self.sel);
+        } else {
             self.doc.checkpoint(true);
-            self.size_start = self.doc.node(top, &[]).cloned();
-            self.gesture = Some(g);
+        }
+        self.hold = Some((hold, self.doc.edits()));
+    }
+
+    /// The handle being dragged is let go, with what it has done so far (the
+    /// document changed under it: its place in the list may be another
+    /// object's).
+    fn let_go(&mut self) {
+        if let Some((hold, _)) = self.hold.take() {
+            self.placed.0.extend(hold.tops());
+            self.gesture = None;
+        }
+    }
+
+    /// Someone may have edited the scene while a handle is dragged: a
+    /// command's key, an assistant over the control socket. If that changed
+    /// what is held, it is let go: the drag goes by what it was as it was
+    /// grabbed, and wrote that back over the edit. If not the drag goes on, as
+    /// another step: undone, that edit takes nothing of the drag with it.
+    fn still_held(&mut self) {
+        let Some((hold, edits)) = &self.hold else { return };
+        if self.doc.edits() == *edits {
+            return;
+        }
+        let since = self.doc.edits().wrapping_sub(*edits);
+        let (now, was) = (self.doc.objects(), self.doc.before(since).and_then(|v| v.get("objects")).and_then(serde_json::Value::as_array));
+        let same = was.is_some_and(|was| was.len() == now.len() && hold.tops().iter().all(|&t| was.get(t).is_some() && was.get(t) == now.get(t)));
+        if !same {
+            self.let_go();
+        } else if let Some((hold, _)) = self.hold.take() {
+            self.take_hold(hold);
+        }
+    }
+
+    /// A frame of a handle's drag: the pointer at `pos`, moved by `motion`,
+    /// with Shift and Ctrl. What is held goes where that leads from where it
+    /// was grabbed (one free turn after another adds up).
+    fn drag_handle(&mut self, g: Gesture, pos: egui::Pos2, motion: egui::Vec2, (shift, ctrl): (bool, bool)) {
+        let (c, d) = self.view_ray(pos);
+        let App { doc, hold, .. } = self;
+        let Some((hold, _)) = hold else { return };
+        if hold.places().iter().any(|p| doc.node(p.0, &p.1).is_none_or(|n| !n.is_object())) {
+            return self.let_go();
+        }
+        let mut say = None;
+        match g {
+            Gesture::Axis { axis, start, grab } => {
+                let along = |e: Vec3| closest_on_axis(start, e, c.pos, d).map(|s| s - grab);
+                match hold {
+                    Hold::One { at, frame, node } => {
+                        let Some(s) = along(frame.turned().apply(AXES[axis])) else { return };
+                        // (in the numbers it is placed by: those of what it is in)
+                        let mut p = vec3_of(node, "position") + AXES[axis] * (s / frame.scale());
+                        // Ctrl: on a 10 cm grid
+                        if ctrl {
+                            p = Vec3::new((p.x * 10.0).round() / 10.0, (p.y * 10.0).round() / 10.0, (p.z * 10.0).round() / 10.0);
+                        }
+                        let p = several::millimetre(p, frame.scale());
+                        if let Some(n) = doc.node_mut(at.0, &at.1).and_then(|n| n.as_object_mut()) {
+                            n.insert("position".into(), p);
+                        }
+                    }
+                    Hold::Several(g) => {
+                        let e = g.axis(axis).map(|v| v as f32);
+                        let Some(s) = along(Vec3::from_array(e)) else { return };
+                        // (Ctrl: by steps of 10 cm, each from where it was;
+                        // a grid would take them out of their arrangement)
+                        let k = if ctrl { 10.0 } else { 1000.0 };
+                        g.slide(doc.array_mut("objects"), axis, (s as f64 * k).round() / k);
+                    }
+                }
+            }
+            Gesture::Turn { axis, mut rot, angle, mut about } => {
+                let (centre, e) = match &*hold {
+                    Hold::One { at, frame, .. } => (frame.point(position_in(doc, at)), frame.turned().apply(AXES[axis])),
+                    Hold::Several(g) => (g.middle(), Vec3::from_array(g.axis(axis).map(|v| v as f32))),
+                };
+                let now = self.to_screen(centre).map_or(angle, |o| screen_angle(o, pos));
+                if shift || ctrl {
+                    // Shift: about the grabbed ring's axis, as the pointer
+                    // goes round the centre; Ctrl: so, in steps of 15
+                    // degrees from where it was as that began
+                    let da = (now - angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+                    let toward = e.dot(c.f) < 0.0;
+                    let (start, turned) = about.unwrap_or((rot, 0.0));
+                    let turned = turned + if toward { da } else { -da };
+                    let step = 15f32.to_radians();
+                    rot = turn(e, if ctrl { (turned / step).round() * step } else { turned }).mul(start);
+                    about = Some((start, turned));
+                } else {
+                    // a trackball: across turns it about the view's up, up and down about its right
+                    let k = 0.01;
+                    rot = turn(c.u, motion.x * k).mul(turn(c.r, motion.y * k)).mul(rot);
+                    about = None;
+                }
+                let App { doc, hold: Some((hold, _)), gesture, .. } = self else { return };
+                match hold {
+                    Hold::One { at, frame, .. } => {
+                        let local = frame.turned().transpose().mul(rot);
+                        if let Some(n) = doc.node_mut(at.0, &at.1).and_then(|n| n.as_object_mut()) {
+                            n.insert("rotation".into(), doc::vec3(physics::euler_deg(local).map(|v| (v as f64 * 100.0).round() / 100.0)));
+                        }
+                    }
+                    Hold::Several(g) => g.turn(doc.array_mut("objects"), &several::squared(rot)),
+                }
+                *gesture = Some(Gesture::Turn { axis, rot, angle: now, about });
+            }
+            Gesture::Size { axis, grab, origin, dir } => {
+                let Some(at) = closest_on_axis(origin, dir, c.pos, d) else { return };
+                let f = (at / grab).clamp(0.05, 20.0) as f64;
+                match hold {
+                    Hold::One { at, node, .. } => {
+                        let mut node = node.clone();
+                        let Some(n) = node.as_object_mut() else { return };
+                        // Shift: along the grabbed axis only, where the shape has sizes per axis
+                        let one_axis = shift && stretch(n, axis, f);
+                        if !one_axis {
+                            let s0 = n.get("scale").and_then(serde_json::Value::as_f64).unwrap_or(1.0);
+                            n.insert("scale".into(), ((s0 * f * 1000.0).round() / 1000.0).into());
+                        }
+                        if shift && !one_axis {
+                            let ty = n.get("type").and_then(serde_json::Value::as_str).unwrap_or("this shape").to_string();
+                            say = Some(format!("a {ty} scales evenly only (boxes, ellipsoids, clouds, cylinders, cones and spheres stretch)"));
+                        }
+                        if let Some(slot) = doc.node_mut(at.0, &at.1) {
+                            *slot = node;
+                        }
+                    }
+                    Hold::Several(g) => {
+                        g.resize(doc.array_mut("objects"), (f * 1000.0).round() / 1000.0);
+                        if shift {
+                            say = Some("several are resized evenly only: Shift stretches one at a time".into());
+                        }
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.doc.touch();
+        if let Some(say) = say {
+            self.say(say);
         }
     }
 
@@ -3803,30 +4019,31 @@ impl App {
             _ => return,
         }
         if matches!(f, 40 | 55 | 90 | 150) {
-            let Selection::Node { top, .. } = self.sel.clone() else { return };
-            let node = self.doc.node(top, &[]).cloned().unwrap_or_default();
-            let keep = ["type", "position", "rotation", "scale", "size", "radius", "radii", "height", "stretch", "profile"];
-            let shown: serde_json::Map<_, _> = node.as_object().into_iter().flatten().filter(|(k, _)| keep.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
-            let compiled = self.scene.objects.iter().find(|o| o.doc_index == top).map(|o| o.aabb.center());
-            eprintln!(
-                "test: drag frame {f}: node {}, compiled centre {compiled:?}, gesture {}, body {}, placed {}",
-                serde_json::Value::Object(shown),
-                self.gesture.is_some(),
-                self.world.find(top).is_some(),
-                self.placed.0.contains(&top)
-            );
+            // (a line for each that is selected)
+            for (top, sub) in self.sel.places() {
+                let node = self.doc.node(top, &sub).cloned().unwrap_or_default();
+                let keep = ["type", "position", "rotation", "scale", "size", "radius", "radii", "height", "stretch", "profile"];
+                let shown: serde_json::Map<_, _> = node.as_object().into_iter().flatten().filter(|(k, _)| keep.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
+                let compiled = self.scene.objects.iter().find(|o| o.doc_index == top).map(|o| o.aabb.center());
+                eprintln!(
+                    "test: drag frame {f}: node {}, compiled centre {compiled:?}, gesture {}, body {}, placed {}",
+                    serde_json::Value::Object(shown),
+                    self.gesture.is_some(),
+                    self.world.find(top).is_some(),
+                    self.placed.0.contains(&top)
+                );
+            }
         }
     }
 
-    /// A top-level object's position in the document.
-    fn position_of(&self, top: usize) -> Vec3 {
-        let p = self.doc.node(top, &[]).and_then(|n| n.get("position")).and_then(doc::as_vec3).unwrap_or([0.0; 3]);
-        Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32)
+    /// A node's position in the document (in the frame it stands in).
+    fn position_of(&self, at: &Place) -> Vec3 {
+        position_in(&self.doc, at)
     }
 
-    /// A top-level object's rotation in the document.
-    fn rotation_of(&self, top: usize) -> Mat3 {
-        self.doc.node(top, &[]).and_then(|n| n.get("rotation")).and_then(doc::as_vec3).map_or(Mat3::IDENTITY, |r| Mat3::euler_deg(r.map(|v| v as f32)))
+    /// A node's rotation in the document.
+    fn rotation_of(&self, at: &Place) -> Mat3 {
+        self.doc.node(at.0, &at.1).and_then(|n| n.get("rotation")).and_then(doc::as_vec3).map_or(Mat3::IDENTITY, |r| Mat3::euler_deg(r.map(|v| v as f32)))
     }
 
     /// The handle (axis) under screen point `p`, if any.
@@ -3843,14 +4060,26 @@ impl App {
     /// hovered one brighter) and the tool bar, and while one is dragged the
     /// position, rotation or size.
     fn draw_handles(&mut self, ui: &egui::Ui) {
-        let Some(h) = self.handles() else { return };
+        self.draw_box(ui);
+        let Some(h) = self.handles() else {
+            if let Some(why) = self.no_handles() {
+                self.tool_note(ui, &why);
+            }
+            return;
+        };
         self.tool_bar(ui);
         let active = match self.gesture {
-            Some(g) if g.handle_target().is_some() => g.handle_axis(),
             None => ui.ctx().pointer_hover_pos().and_then(|p| Self::handle_at(&h, self.tool, p)),
-            _ => None,
+            Some(g) => g.handle_axis(),
         };
         let painter = ui.painter_at(self.view_rect);
+        // several: a dot at each, so that what is hidden behind another, or
+        // too small for its outline, shows as one of them
+        if let Some(g) = self.grip() {
+            for p in g.points().into_iter().filter_map(|p| self.to_screen(p)) {
+                painter.circle(p, 3.0, style::ACCENT, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(160)));
+            }
+        }
         let shadow = |w: f32| egui::Stroke::new(w + 2.0, egui::Color32::from_black_alpha(140));
         for i in 0..3 {
             let hot = active == Some(i);
@@ -3888,10 +4117,14 @@ impl App {
             painter.text(tip + dir * 9.0, egui::Align2::CENTER_CENTER, AXIS_NAMES[i], egui::FontId::proportional(14.0), c);
         }
         painter.circle(h.arrows[0].0, 4.0, egui::Color32::WHITE, egui::Stroke::new(1.0, egui::Color32::BLACK));
-        let Some(g) = self.gesture.filter(|g| g.handle_target().is_some()) else { return };
-        let node = self.doc.node(h.top, &[]);
+        let (Some(g), Some((hold, _))) = (self.gesture, &self.hold) else { return };
+        let node = match hold {
+            Hold::One { at, .. } => self.doc.node(at.0, &at.1),
+            Hold::Several(_) => None,
+        };
         let get = |k: &str| node.and_then(|n| n.get(k));
         let text = match g {
+            _ if self.sel.several() => self.readout().unwrap_or_default(),
             Gesture::Turn { .. } => {
                 let r = get("rotation").and_then(doc::as_vec3).unwrap_or([0.0; 3]);
                 format!("rotation x {:.1}°   y {:.1}°   z {:.1}°", r[0], r[1], r[2])
@@ -3905,7 +4138,8 @@ impl App {
                 }
             }
             _ => {
-                let o = h.origin;
+                // (a part's: the numbers the inspector has)
+                let o = node.map_or(h.origin, |n| vec3_of(n, "position"));
                 format!("x {:.2}   y {:.2}   z {:.2}", o.x, o.y, o.z)
             }
         };
@@ -3978,14 +4212,7 @@ impl App {
         if self.game.is_some() {
             return;
         }
-        let selected = match (&self.sel, self.selected_objects()) {
-            (Selection::Node { top, .. }, Some((a, b))) => {
-                let objects = self.scene.objects[a as usize..b as usize].iter().map(|o| o.aabb);
-                let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == *top).map(|v| v.aabb);
-                objects.chain(clouds).reduce(|a, b| a.union(b)).filter(|b| b.is_finite()).map(|b| b.center())
-            }
-            _ => None,
-        };
+        let selected = self.selected_bounds().filter(|b| b.is_finite()).map(|b| b.center());
         let pivot = match selected {
             Some(c) => [c.x as f64, c.y as f64, c.z as f64],
             None => self.orbit_pivot(self.view_rect.center()),
@@ -4008,9 +4235,21 @@ impl App {
     }
 
     /// Move / Rotate / Scale buttons in the view's corner, while an object
-    /// with handles is selected.
+    /// with handles is selected. For a part they say whose handles these
+    /// are, with the way to those of what it is in: a click in the view
+    /// selects the part under the cursor, and a wheel would be dragged off
+    /// by one who means the car.
     fn tool_bar(&mut self, ui: &egui::Ui) {
         let at = self.view_rect.left_top() + egui::vec2(10.0, 10.0);
+        let short = |at: &Place| {
+            let name = self.doc.node(at.0, &at.1).map(history::name_of).unwrap_or_default();
+            if name.chars().count() > 24 { name.chars().take(23).chain(['…']).collect() } else { name }
+        };
+        let part = match &self.sel {
+            Selection::Node { top, sub } if !sub.is_empty() => several::grabbed(self.doc.objects(), &(*top, sub.clone()), self.near()).and_then(Result::ok).map(|(at, _)| (short(&at), at.1.split_last().map(|(_, up)| short(&(at.0, up.to_vec()))))),
+            _ => None,
+        };
+        let mut go_up = false;
         egui::Area::new(egui::Id::new("handle tools")).fixed_pos(at).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
             style::floating(ui).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -4020,9 +4259,22 @@ impl App {
                             self.tool = t;
                         }
                     }
+                    if let Some((name, up)) = &part {
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(name).color(egui::Color32::from_gray(0xe0)));
+                        if let Some(up) = up {
+                            let r = ui.button(format!("in {up}")).on_hover_text(format!("Select {up}: the handles are then its own (Backspace)."));
+                            script::mark(ui.ctx(), "select what it is in", r.rect);
+                            go_up = r.clicked();
+                        }
+                        ui.add_space(4.0);
+                    }
                 });
             });
         });
+        if go_up {
+            self.run_act(Act::Up);
+        }
     }
 
     /// The throw gauge at the pointer: a ring that fills (and brightens) as the
@@ -4086,6 +4338,9 @@ impl App {
         // the desktop's, for its workspaces.)
         // (with Shift first: a press with it would pass for one without,
         // as egui matches keys)
+        // (none of what changes the scene while a window to read or to fill
+        // in is open: End is pressed there to come to the end of the text)
+        let reading = self.help || self.file_dialog.is_some() || self.show_prefs;
         for (extra, step) in [(egui::Modifiers::SHIFT, 0.01f32), (egui::Modifiers::NONE, 0.1)] {
             let m = egui::Modifiers::COMMAND | extra;
             let count = |key: egui::Key| ctx.input_mut(|i| i.count_and_consume_key(m, key)) as i32;
@@ -4094,14 +4349,14 @@ impl App {
                 count(egui::Key::ArrowUp) - count(egui::Key::ArrowDown),
                 count(egui::Key::PageUp) - count(egui::Key::PageDown),
             );
-            if (right, away, up) != (0, 0, 0) {
+            if (right, away, up) != (0, 0, 0) && !reading {
                 self.nudge(right, away, up, step);
             }
         }
         // the clipboard (egui hands Ctrl+C, Ctrl+X and Ctrl+V on as events of
         // their own, the last with the clipboard's text)
         let clips: Vec<egui::Event> = ctx.input(|i| i.events.iter().filter(|e| matches!(e, egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_))).cloned().collect());
-        for e in clips {
+        for e in clips.into_iter().filter(|_| !reading) {
             match e {
                 egui::Event::Copy => self.run_act(Act::Copy),
                 egui::Event::Cut => self.run_act(Act::Cut),
@@ -4158,7 +4413,7 @@ impl App {
             let turn = 1.6 * dt;
             self.cam.look(look.0 * turn, look.1 * turn);
         }
-        for act in actions::pressed(ctx) {
+        for act in actions::pressed(ctx).into_iter().filter(|a| !(reading && a.edits())) {
             self.run_act(act);
         }
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key) && !i.modifiers.command);
@@ -4169,6 +4424,8 @@ impl App {
             if self.pick_focus {
                 self.pick_focus = false;
                 self.say("the lens stays as it was");
+            } else if matches!(self.gesture, Some(Gesture::Box(_))) {
+                self.gesture = None;
             } else if self.help {
                 self.help = false;
             } else if self.file_dialog.is_some() {
@@ -4180,6 +4437,8 @@ impl App {
             } else if self.show_library || self.show_modifiers {
                 self.show_library = false;
                 self.show_modifiers = false;
+            } else if self.repeat.is_some() {
+                self.repeat = None;
             } else {
                 self.sel = Selection::None;
             }
@@ -4197,7 +4456,10 @@ impl App {
         let digits = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8, egui::Key::Num9];
         for (slot, key) in digits.into_iter().enumerate() {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, key)) {
-                self.save_view(slot, None);
+                // (a saved view is the scene's)
+                if !reading {
+                    self.save_view(slot, None);
+                }
             } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
                 self.go_to_view(slot);
             }
@@ -4270,17 +4532,34 @@ impl App {
             Act::Next => self.sel = self.doc.along(&self.sel, 1),
             Act::Previous => self.sel = self.doc.along(&self.sel, -1),
             Act::Isolate => {
-                self.isolate = match (&self.isolate, &self.sel) {
-                    (None, Selection::Node { top, .. }) => Some((*top, self.doc.objects().len())),
-                    _ => None,
-                };
+                let mut tops: Vec<usize> = self.sel.places().into_iter().map(|p| p.0).collect();
+                tops.sort_unstable();
+                tops.dedup();
+                self.isolate = if self.isolate.is_none() && !tops.is_empty() { Some((tops, self.doc.objects().len())) } else { None };
                 // (compiled anew, which the renderer takes as another scene)
                 self.compiled = 0;
-                match self.isolate {
-                    Some((top, _)) => self.say(format!("only {} shows, under the headlight (I: everything again)", self.doc.objects().get(top).map(doc::label).unwrap_or_default())),
-                    None => self.say("everything shows again"),
-                }
+                let shown = match &self.isolate {
+                    Some((tops, _)) if tops.len() > 1 => format!("only these {} objects show, under the headlight (I: everything again)", tops.len()),
+                    Some((tops, _)) => format!("only {} shows, under the headlight (I: everything again)", self.doc.objects().get(tops[0]).map(doc::label).unwrap_or_default()),
+                    None => "everything shows again".into(),
+                };
+                self.say(shown);
             }
+            Act::SelectAll => {
+                self.sel = Selection::of(several::all(self.doc.objects()));
+                self.say(format!("{} selected", several::said(self.doc.objects(), &self.sel.places())));
+            }
+            Act::Up => {
+                let up = |(top, sub): Place| (top, sub.split_last().map_or(vec![], |(_, up)| up.to_vec()));
+                self.sel = Selection::of(self.sel.places().into_iter().map(up).collect());
+            }
+            Act::Group => self.group(),
+            Act::TakeApart => self.take_apart(),
+            Act::Hide => self.hide_selected(),
+            Act::Lock => self.lock_selected(),
+            Act::Drop => self.drop_selected(),
+            Act::SetDown => self.set_down(),
+            Act::Repeat => self.repeat = if self.repeat.is_some() { None } else { Some(self.repeat_of()) },
             Act::Outline => {
                 self.config.show_outline = !self.config.show_outline;
                 self.say(if self.config.show_outline { "the selection's outline shows" } else { "the selection's outline is hidden (U shows it again)" });
@@ -4357,7 +4636,9 @@ impl App {
             Act::Pause if self.paused.is_some() => "Resume".into(),
             Act::Undo => self.doc.undo_name().map_or("Undo".into(), |n| format!("Undo {n}")),
             Act::Redo => self.doc.redo_name().map_or("Redo".into(), |n| format!("Redo {n}")),
-            Act::Frame if !matches!(self.sel, Selection::Node { .. }) => "Frame everything".into(),
+            Act::Frame if self.sel == Selection::None => "Frame everything".into(),
+            Act::Hide if several::all_hidden(self.doc.objects(), &self.sel.places()) => "Show selection".into(),
+            Act::Lock if several::all_locked(self.doc.objects(), &self.sel.places()) => "Unlock selection".into(),
             Act::Recover => match &self.recovery {
                 Some((_, when)) => format!("Recover unsaved edits ({})", recover::ago(*when)),
                 None => actions::get(act).name.into(),
@@ -4392,16 +4673,21 @@ impl App {
             Act::Sound => self.config.sound,
             Act::Record => self.recorder.is_some(),
             Act::Pause => self.paused.is_some(),
+            Act::Repeat => self.repeat.is_some(),
             _ => false,
         }
     }
 
     fn can(&self, act: Act) -> bool {
-        let node = matches!(self.sel, Selection::Node { .. });
+        let node = self.sel != Selection::None;
         match act {
             Act::Undo => self.doc.can_undo(),
             Act::Redo => self.doc.can_redo(),
             Act::Duplicate | Act::Delete | Act::Copy | Act::Cut | Act::Deselect => node,
+            Act::Group | Act::Hide | Act::Lock | Act::Drop | Act::SetDown | Act::Repeat => node,
+            Act::TakeApart => self.sel.places().iter().any(|(top, sub)| self.doc.node(*top, sub).and_then(|n| n.get("type")).and_then(serde_json::Value::as_str) == Some("group")),
+            Act::Up => self.sel.places().iter().any(|(_, sub)| !sub.is_empty()),
+            Act::SelectAll => !self.doc.objects().is_empty(),
             Act::Isolate => node || self.isolate.is_some(),
             Act::QuickLoad => self.quick_save_path().exists(),
             Act::Recover => self.recovery.is_some(),
@@ -4460,7 +4746,7 @@ impl App {
         self.physics_behind = 0.0;
         (self.isolate, self.isolated) = (None, None);
         self.placed.0.clear();
-        self.gesture = None;
+        (self.gesture, self.hold) = (None, None);
         self.charge = None;
         self.sel = Selection::None;
         // the start view of the scene as it was opened
@@ -4473,16 +4759,15 @@ impl App {
     /// The document changed under the physics (undo, redo, a deletion, a
     /// reload): its bodies go (the emitters' copies keep theirs, from where
     /// they are), and a selection of what is no longer there.
+    /// A handle being dragged is let go: it went on writing to what stood in
+    /// that place of the list then.
     fn lost_bodies(&mut self) {
+        self.let_go();
         self.world.bodies.clear();
         self.forget_walker();
         let copies = self.emitters.bodies_again(&self.doc.v);
         self.world.bodies.extend(copies);
-        if let Selection::Node { top, sub } = &self.sel
-            && self.doc.node(*top, sub).is_none()
-        {
-            self.sel = Selection::None;
-        }
+        self.sel = self.sel.there(&self.doc.v);
     }
 
     fn undo(&mut self) {
@@ -4542,6 +4827,10 @@ impl App {
     }
 
     fn delete(&mut self) {
+        if self.sel.several() {
+            self.delete_several();
+            return;
+        }
         let sel = self.sel.clone();
         let next = self.doc.delete(&sel);
         if next != sel {
@@ -4554,39 +4843,91 @@ impl App {
     /// world's horizontal axis nearest the view's right, `away` along the
     /// one nearest the way the view looks, `up` straight up (Ctrl + arrows,
     /// Page Up / Down; with Shift a centimetre). It stays where it is put,
-    /// as after a handle's drag.
+    /// as after a handle's drag. A part goes along the axes of what it is
+    /// in, as its handles do, and several go together.
     fn nudge(&mut self, right: i32, away: i32, up: i32, step: f32) {
-        let Selection::Node { top, .. } = self.sel else { return };
-        if self.doc.node(top, &[]).and_then(|n| n.get("locked")).and_then(serde_json::Value::as_bool) == Some(true) {
-            self.say("this object is locked (its inspector unlocks it)");
-            return;
-        }
+        let Some((top, sub)) = self.sel.last() else { return };
+        let locked = |at: &Place| several::held(self.doc.objects(), at);
         let [f, r, _] = self.cam.basis();
-        // (the world's x or z, whichever the direction is nearer)
-        let axis = |v: Vec3| if v.x.abs() >= v.z.abs() { Vec3::new(v.x.signum(), 0.0, 0.0) } else { Vec3::new(0.0, 0.0, v.z.signum()) };
-        let d = (axis(r) * right as f32 + axis(f) * away as f32 + Vec3::Y * up as f32) * step;
-        let p = self.position_of(top) + d;
-        self.doc.again(format!("move {}", self.doc.node(top, &[]).map(history::name_of).unwrap_or_default()));
-        let Some(n) = self.doc.node_mut(top, &[]).and_then(|n| n.as_object_mut()) else { return };
-        n.insert("position".into(), doc::vec3([p.x, p.y, p.z].map(|v| (v as f64 * 1000.0).round() / 1000.0)));
-        self.doc.touch();
+        // the frame's axes nearest up, right and away (the world's: y, and
+        // of x and z whichever the direction is nearer)
+        let by = |axes: [Vec3; 3]| {
+            let nearest = |v: Vec3, not: usize| (0..3).filter(|&i| i != not).max_by(|&a, &b| axes[a].dot(v).abs().total_cmp(&axes[b].dot(v).abs()).then(b.cmp(&a))).unwrap_or(0);
+            let u = nearest(Vec3::Y, 3);
+            let along = |v: Vec3, i: usize| axes[i] * axes[i].dot(v).signum();
+            (along(r, nearest(r, u)) * right as f32 + along(f, nearest(f, u)) * away as f32 + along(Vec3::Y, u) * up as f32) * step
+        };
+        let (tops, d, stayed) = if let Selection::Several(places) = &self.sel {
+            let Some(g) = Grip::of(self.doc.objects(), places, None) else { return self.say("nothing of what is selected can be moved") };
+            let all = g.places();
+            let free: Vec<Place> = all.iter().filter(|p| !locked(p)).cloned().collect();
+            if free.is_empty() {
+                return self.say("what is selected is locked (Ctrl+L unlocks it)");
+            }
+            let d = by(AXES.map(|e| g.frame.turned().apply(e)));
+            let stayed = all.len() - free.len() + g.left;
+            let moves: Vec<_> = free.iter().map(|p| (p.clone(), d.to_array().map(f64::from))).collect();
+            let name = format!("move {}", several::said(self.doc.objects(), &free));
+            self.doc.again_of(name, &self.sel);
+            several::shift_each(self.doc.array_mut("objects"), &moves);
+            self.doc.touch();
+            (free.into_iter().map(|p| p.0).collect::<Vec<_>>(), d, stayed)
+        } else {
+            let at = (top, sub);
+            let (at, frame) = if at.1.is_empty() {
+                (at, Frame::WORLD)
+            } else {
+                match several::grabbed(self.doc.objects(), &at, None) {
+                    Some(Ok((at, stand))) => (at, stand.frame),
+                    _ => return self.say(self.no_handles().unwrap_or_else(|| "this part cannot be moved so".into())),
+                }
+            };
+            if locked(&at) {
+                self.say(if at.1.is_empty() { "this object is locked (its inspector unlocks it)" } else { "this part is held in place: what it is in is locked (Ctrl+L unlocks that)" });
+                return;
+            }
+            let turned = frame.turned();
+            let d = by(AXES.map(|e| turned.apply(e)));
+            let p = self.position_of(&at) + turned.transpose().apply(d) / frame.scale();
+            self.doc.again(format!("move {}", self.doc.node(at.0, &at.1).map(history::name_of).unwrap_or_default()));
+            let Some(n) = self.doc.node_mut(at.0, &at.1).and_then(|n| n.as_object_mut()) else { return };
+            n.insert("position".into(), several::millimetre(p, frame.scale()));
+            self.doc.touch();
+            (vec![at.0], d, 0)
+        };
         // (left where it is put, not falling from there)
-        if let Some(i) = self.world.find(top) {
-            self.world.bodies.swap_remove(i);
-        }
-        self.placed.0.insert(top);
-        let along: Vec<String> = [("x", d.x), ("y", d.y), ("z", d.z)].iter().filter(|a| a.1 != 0.0).map(|(n, v)| format!("{v:+.2} m in {n}")).collect();
-        self.say(format!("moved {} (Ctrl + arrows, Page Up / Down; with Shift a centimetre)", along.join(", ")));
+        self.world.bodies.retain(|b| !tops.contains(&b.top));
+        self.placed.0.extend(tops);
+        let along: Vec<String> = [("x", d.x), ("y", d.y), ("z", d.z)].iter().filter(|a| a.1.abs() > 1e-4).map(|(n, v)| format!("{v:+.2} m in {n}")).collect();
+        let stayed = if stayed > 0 { format!("; {stayed} stayed: locked, or without handles") } else { String::new() };
+        self.say(format!("moved {}{stayed} (Ctrl + arrows, Page Up / Down; with Shift a centimetre)", along.join(", ")));
     }
 
     fn duplicate(&mut self) {
+        if self.sel.several() {
+            return self.duplicate_several();
+        }
         let sel = self.sel.clone();
+        let n = self.doc.objects().len();
         self.sel = self.doc.duplicate(&sel, [0.6, 0.0, 0.6]);
+        // (what is falling further down the list has moved on by one: it
+        // wrote its place into the object before it)
+        if let Selection::Node { top, .. } = self.sel
+            && self.doc.objects().len() > n
+        {
+            self.relisted(&(0..n).map(|i| Some(i + (i >= top) as usize)).collect::<Vec<_>>());
+            // (compiled now: the physics drops bodies whose object it cannot
+            // find)
+            self.compile();
+        }
     }
 
     /// Copies the selected object (or part) to the clipboard, as its JSON;
     /// `cut`: and takes it out of the scene.
     fn copy_selection(&mut self, cut: bool) {
+        if self.sel.several() {
+            return self.copy_several(cut);
+        }
         let Selection::Node { top, sub } = self.sel.clone() else { return };
         let Some(node) = self.doc.node(top, &sub) else { return };
         let name = doc::label(node);
@@ -4603,15 +4944,11 @@ impl App {
     /// Points the camera at the selected object from a distance that fits it.
     fn frame_selected(&mut self) {
         let b = match self.sel {
-            Selection::Node { top, .. } => {
-                let objects = self.selected_objects().map_or(&[][..], |(a, b)| &self.scene.objects[a as usize..b as usize]);
-                let clouds = self.scene.volumes.iter().filter(|v| v.doc_index == top).map(|v| v.aabb);
-                objects.iter().map(|o| o.aabb).chain(clouds).reduce(|a, b| a.union(b))
-            }
+            Selection::Node { .. } | Selection::Several(_) => self.selected_bounds(),
             // nothing selected: everything, the ground apart (a plane has
             // no end, and a terrain or a sea would make the rest a dot),
             // unless the ground is all there is
-            _ => {
+            Selection::None => {
                 let ground = |top: usize| matches!(self.doc.objects().get(top).and_then(|n| n.get("type")).and_then(serde_json::Value::as_str), Some("plane" | "terrain" | "water"));
                 let all = |with_ground: bool| {
                     let objects = self.scene.objects.iter().filter(|o| with_ground || !ground(o.doc_index)).map(|o| o.aabb);
@@ -4799,10 +5136,26 @@ impl App {
                 self.item(ui, Act::Copy);
                 self.item(ui, Act::Cut);
                 self.item(ui, Act::Paste);
+                ui.separator();
+                self.item(ui, Act::SelectAll);
+                self.item(ui, Act::Up);
                 self.item(ui, Act::Next);
                 self.item(ui, Act::Previous);
                 self.item(ui, Act::Deselect);
                 ui.separator();
+                self.item(ui, Act::Group);
+                self.item(ui, Act::TakeApart);
+                self.item(ui, Act::Hide);
+                self.item(ui, Act::Lock);
+                let arrange = ui.menu_button("Arrange", |ui| {
+                    self.item(ui, Act::Repeat);
+                    self.item(ui, Act::SetDown);
+                    ui.separator();
+                    self.line_up_menu(ui);
+                });
+                script::mark(ui.ctx(), "Arrange", arrange.response.rect);
+                ui.separator();
+                self.item(ui, Act::Drop);
                 self.item(ui, Act::DropAll);
                 self.item(ui, Act::Reset);
                 self.item(ui, Act::Pause);
@@ -5106,6 +5459,7 @@ impl App {
                 // lay over what one walked up to. Nor where it is switched
                 // off: View > Selection outline)
                 selected: self.selected_in(self.seen()).filter(|_| self.outline_shows()),
+                each: self.each_selected(self.seen()).filter(|_| self.outline_shows()),
                 heat: self.heat,
                 profile: self.profile,
                 twinkle: self.twinkling().then(|| self.now() as f32),
@@ -5816,9 +6170,9 @@ impl eframe::App for App {
         if let Ok(v) = std::env::var("RAY_TEST_NUDGE") {
             let n: Vec<i32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             if self.frames == 24
-                && let Selection::Node { top, .. } = self.sel
+                && let Some((top, _)) = self.sel.last()
             {
-                eprintln!("test: nudge: the object is at {:?}, unsaved edits {}", self.position_of(top).to_array(), self.doc.dirty);
+                eprintln!("test: nudge: the object is at {:?}, unsaved edits {}", self.position_of(&(top, vec![])).to_array(), self.doc.dirty);
             }
             let _ = n;
         }
@@ -5960,6 +6314,7 @@ impl eframe::App for App {
         {
             let text = match (&self.sel, text.as_str()) {
                 (Selection::Node { top, sub }, "selection") => self.doc.node(*top, sub).and_then(|n| serde_json::to_string_pretty(n).ok()).unwrap_or_default(),
+                (Selection::Several(_), "selection") => self.several_text(),
                 _ => text,
             };
             self.paste(&text);
@@ -6224,6 +6579,7 @@ impl App {
         self.preferences_window(ctx);
         self.library_window(ctx);
         self.modifier_window(ctx);
+        self.repeat_window(ctx);
         if self.show_env {
             let mut open = true;
             // beside the render panel (the view's edge; before the first frame

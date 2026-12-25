@@ -3,7 +3,7 @@
 
 use super::actions::{self, Act};
 use super::doc::Selection;
-use super::{App, looks, schema, style, why_not};
+use super::{App, arrange, looks, schema, style, why_not};
 use crate::settings::Mode;
 use eframe::egui;
 
@@ -33,6 +33,7 @@ enum Do {
     Add(&'static str),
     Light,
     Environment,
+    Line(arrange::Line),
     /// an object of the scene, by its place in the list
     Select(usize),
     /// a new scene left unsaved, by its place among them
@@ -82,6 +83,8 @@ impl App {
             .collect();
         let entry = |does, name: String, side: &str, tip| Entry { does, name, side: side.to_string(), tip, can: true };
         all.push(entry(Do::Environment, "Environment".into(), "window", "The scene's sun, sky, time of day, fog, colours and gravity."));
+        let picked = self.in_line().len();
+        all.extend(arrange::LINES.iter().map(|(line, name, tip)| Entry { can: picked >= line.least(), ..entry(Do::Line(*line), format!("Line up: {}", name.to_lowercase()), "line up", *tip) }));
         all.extend(Mode::ALL.iter().enumerate().map(|(i, m)| entry(Do::Mode(*m), format!("Render mode: {}", m.label()), &format!("{}", i + 1), "How the image is computed.")));
         all.extend(looks::LOOKS.iter().enumerate().map(|(i, l)| entry(Do::Look(i), format!("Look: {}", l.name), "look", l.tip)));
         all.push(entry(Do::Light, "Add light".into(), "add", "A small glowing sphere that floats in front of the camera."));
@@ -155,6 +158,7 @@ impl App {
                 ui.add_space(6.0);
                 let why = match e.does {
                     Do::Act(a) if !e.can => why_not(a),
+                    Do::Line(line) if !e.can => line.why_not(),
                     _ => "",
                 };
                 let text = if why.is_empty() { e.tip } else { why };
@@ -187,6 +191,7 @@ impl App {
             Do::Add(ty) => self.add_object(ty),
             Do::Light => self.add_light(),
             Do::Environment => self.show_env = true,
+            Do::Line(line) => self.line_up(line),
             Do::Select(top) => self.sel = Selection::Node { top, sub: vec![] },
             Do::Recover(i) => {
                 if let Some(l) = self.desk.left.get(i) {

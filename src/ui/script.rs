@@ -6,6 +6,11 @@
 //!   =words                       those words typed
 //!   @name                        a click on the thing of that name
 //!   @@name                       a double click on it
+//!   %x,y                         a click in the view, at these shares of its
+//!                                width and height
+//!   %x,y>x,y                     a drag there with the left button, from the
+//!                                first to the second
+//! and before a click or a drag, Shift+, Ctrl+ or both: those keys held.
 //! The things with names are those that call `mark` as they are drawn. A
 //! step begins at its frame, or at the first after it that takes input (egui
 //! may draw a frame in two passes, and each counts), and takes up to four;
@@ -47,14 +52,41 @@ fn key(text: &str) -> Option<(Modifiers, Key)> {
     let mut parts: Vec<&str> = text.split('+').collect();
     let key = Key::from_name(parts.pop()?)?;
     for p in parts {
-        m |= match p {
-            "Ctrl" => Modifiers::CTRL | Modifiers::COMMAND,
-            "Shift" => Modifiers::SHIFT,
-            "Alt" => Modifiers::ALT,
-            _ => return None,
-        };
+        m |= modifier(p)?;
     }
     Some((m, key))
+}
+
+fn modifier(name: &str) -> Option<Modifiers> {
+    Some(match name {
+        "Ctrl" => Modifiers::CTRL | Modifiers::COMMAND,
+        "Shift" => Modifiers::SHIFT,
+        "Alt" => Modifiers::ALT,
+        _ => return None,
+    })
+}
+
+/// The keys held for a click or a drag (`Shift+@name`), and what that is.
+fn held(what: &str) -> (Modifiers, &str) {
+    let (mut m, mut rest) = (Modifiers::NONE, what);
+    while let Some((k, more)) = rest.split_once('+')
+        && let Some(k) = modifier(k)
+    {
+        (m, rest) = (m | k, more);
+    }
+    (m, rest)
+}
+
+/// Where in the view a click is, or a drag from and to, as shares of it.
+fn shares(text: &str) -> Option<(egui::Vec2, Option<egui::Vec2>)> {
+    let point = |t: &str| -> Option<egui::Vec2> {
+        let (x, y) = t.split_once(',')?;
+        Some(egui::vec2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+    };
+    match text.split_once('>') {
+        Some((a, b)) => Some((point(a)?, Some(point(b)?))),
+        None => Some((point(text)?, None)),
+    }
 }
 
 /// Where the thing `name` is drawn (nothing is kept unless a script runs).
@@ -239,7 +271,23 @@ impl App {
             }
             let t = *stage;
             *stage += 1;
-            if let Some(name) = what.strip_prefix('@') {
+            let (modifiers, thing) = held(what);
+            let at = |s: egui::Vec2| self.view_rect.min + s * self.view_rect.size();
+            if let Some((from, to)) = thing.strip_prefix('%').and_then(shares) {
+                raw.modifiers = modifiers;
+                let from = at(from);
+                let to = to.map(at);
+                let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
+                match (t, to) {
+                    (0, _) => raw.events.push(Event::PointerMoved(from)),
+                    (1, None) => raw.events.extend([button(from, true), button(from, false)]),
+                    (1, Some(_)) => raw.events.push(button(from, true)),
+                    (2 | 3, Some(to)) => raw.events.push(Event::PointerMoved(from + (to - from) * (t - 1) as f32 * 0.5)),
+                    (5, Some(to)) => raw.events.push(button(to, false)),
+                    _ => {}
+                }
+            } else if let Some(name) = thing.strip_prefix('@') {
+                raw.modifiers = modifiers;
                 let (name, double) = name.strip_prefix('@').map_or((name, false), |n| (n, true));
                 let Some(rect) = ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::new(("script", name)))) else {
                     if t == 0 {
@@ -248,7 +296,7 @@ impl App {
                     continue;
                 };
                 let pos = rect.center();
-                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
                 match t {
                     0 => raw.events.push(Event::PointerMoved(pos)),
                     // (at once: two clicks further apart than 0.3 s are no
@@ -285,7 +333,7 @@ impl App {
                 let own = self.own_settings();
                 let look = looks::LOOKS.iter().find(|l| l.is_on(&own, &self.settings)).map_or("by hand", |l| l.name);
                 eprintln!(
-                    "test: after {what}: scene {}, {} objects, mode {}, look {look}, browser {}, palette {}, unsaved {}, view {:.0}x{:.0}, focus {keys}",
+                    "test: after {what}: scene {}, {} objects, mode {}, look {look}, browser {}, palette {}, unsaved {}, view {:.0}x{:.0}, focus {keys}, selected {}, document {:08x}",
                     self.path.file_name().unwrap_or_default().to_string_lossy(),
                     self.doc.objects().len(),
                     self.settings.mode.label(),
@@ -293,11 +341,25 @@ impl App {
                     self.desk.palette.as_ref().map_or("closed".into(), |p| p.state()),
                     self.doc.dirty,
                     self.view_rect.width(),
-                    self.view_rect.height()
+                    self.view_rect.height(),
+                    selected(&self.sel),
+                    self.doc.v.get("objects").map_or(0, |o| document(&o.to_string()))
                 );
             }
         }
     }
+}
+
+/// The nodes selected as RAY_TEST_SELECT has them: `1+3/0`.
+fn selected(sel: &super::Selection) -> String {
+    let places: Vec<String> = sel.places().iter().map(|(top, sub)| std::iter::once(top).chain(sub).map(usize::to_string).collect::<Vec<_>>().join("/")).collect();
+    if places.is_empty() { "nothing".into() } else { places.join("+") }
+}
+
+/// What the objects are, in a word to compare (FNV-1a): undone, a scene is
+/// the very one it was.
+fn document(text: &str) -> u32 {
+    text.bytes().fold(0x811c_9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193))
 }
 
 #[cfg(test)]
@@ -310,6 +372,11 @@ mod tests {
         assert_eq!(key("Ctrl+Shift+K"), Some((Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT, Key::K)));
         assert_eq!(key("ArrowDown"), Some((Modifiers::NONE, Key::ArrowDown)));
         assert_eq!(key("Hyper+K"), None);
+        assert_eq!(held("Shift+@row lamp + shade"), (Modifiers::SHIFT, "@row lamp + shade"));
+        assert_eq!(held("%0.5,0.25"), (Modifiers::NONE, "%0.5,0.25"));
+        assert_eq!(shares("0.5,0.25"), Some((egui::vec2(0.5, 0.25), None)));
+        assert_eq!(shares("0,0>1,0.5"), Some((egui::vec2(0.0, 0.0), Some(egui::vec2(1.0, 0.5)))));
+        assert_eq!(shares("here"), None);
     }
 
     #[test]

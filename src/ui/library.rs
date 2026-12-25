@@ -69,6 +69,9 @@ pub(super) fn tile(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, name: &
 impl App {
     /// Gives the selected node `material` (a definition, or a scene name).
     fn give_material(&mut self, material: Value) {
+        if self.sel.several() {
+            return self.give_several(&material);
+        }
         let Selection::Node { top, sub } = self.sel.clone() else {
             self.say("select an object first, then click a material");
             return;
@@ -95,7 +98,8 @@ impl App {
         let mut open = true;
         let selected = match &self.sel {
             Selection::Node { top, sub } => self.doc.node(*top, sub).map(doc::label),
-            _ => None,
+            Selection::Several(places) => Some(super::several::said(self.doc.objects(), places)),
+            Selection::None => None,
         };
         let current = match &self.sel {
             Selection::Node { top, sub } => self.doc.node(*top, sub).and_then(|n| n.get("material").cloned()),
@@ -340,6 +344,7 @@ impl App {
                     ui,
                     match &target {
                         Some((name, _)) => format!("Click a modifier to apply it to {name} (it wraps it: the modifier's settings then show in the inspector, and Ctrl+Z takes it off)."),
+                        None if self.sel.several() => "A modifier is put on one object at a time: select one of these (several go under one modifier as the parts of a union).".to_string(),
                         None => "Select an object (or a part of one), then click a modifier to apply it.".to_string(),
                     },
                 );
@@ -369,6 +374,7 @@ impl App {
                                 }
                             }
                         }
+                        _ if self.sel.several() => self.say("a modifier is put on one object at a time"),
                         _ => self.say("select an object first, then click a modifier"),
                     }
                 }

@@ -499,11 +499,15 @@ impl App {
         // off)
         status["selected"] = match &self.sel {
             Selection::Node { top, .. } => self.doc.objects().get(*top).map_or(Value::Null, |o| json!(doc::label(o))),
+            // (several: a list of them)
+            Selection::Several(places) => places.iter().filter_map(|(top, sub)| self.doc.node(*top, sub)).map(|n| json!(doc::label(n))).collect(),
             Selection::None => Value::Null,
         };
         status["selection_outline"] = json!(self.outline_shows());
         // the object shown alone (View > Isolate selection), null: all of it
-        status["isolated"] = self.isolate.and_then(|(top, _)| self.doc.objects().get(top).map(|o| json!(doc::label(o)))).unwrap_or(Value::Null);
+        // (several: a list)
+        let alone: Vec<Value> = self.isolate.iter().flat_map(|(tops, _)| tops).filter_map(|&t| self.doc.objects().get(t)).map(|o| json!(doc::label(o))).collect();
+        status["isolated"] = if alone.len() > 1 { alone.into() } else { alone.into_iter().next().unwrap_or(Value::Null) };
         status
     }
 
@@ -596,10 +600,11 @@ impl App {
         self.say(said);
     }
 
-    /// The objects in `text` as new top-level objects, the first selected.
-    /// One that would stand where an object already stands (a copy pasted
-    /// into its own scene) goes a little aside, as Duplicate puts it, and is
-    /// named a copy. Refused whole when one of them does not compile.
+    /// The objects in `text` as new top-level objects, which are selected.
+    /// Where one would stand where an object already stands (copies pasted
+    /// into their own scene) they go a little aside, as Duplicate puts them,
+    /// all by the same way, and are named copies. Refused whole when one of
+    /// them does not compile.
     fn paste_nodes(&mut self, text: &str) -> Result<String, String> {
         let not_one = "the clipboard holds no scene object (an object's JSON, as Ctrl+C copies one)";
         let mut nodes = match serde_json::from_str::<Value>(text.trim()) {
@@ -610,26 +615,7 @@ impl App {
         if nodes.is_empty() || nodes.iter().any(|n| n.get("type").and_then(Value::as_str).is_none()) {
             return Err(not_one.into());
         }
-        let place = |n: &Value| -> [f64; 3] {
-            let p = n.get("position").and_then(Value::as_array);
-            std::array::from_fn(|i| p.and_then(|p| p.get(i)).and_then(Value::as_f64).unwrap_or(0.0))
-        };
-        let mut taken: Vec<[f64; 3]> = self.doc.objects().iter().map(place).collect();
-        for n in &mut nodes {
-            let mut p = place(n);
-            let mut aside = false;
-            while taken.contains(&p) {
-                p = [p[0] + 0.6, p[1], p[2] + 0.6];
-                aside = true;
-            }
-            taken.push(p);
-            if aside && let Some(o) = n.as_object_mut() {
-                o.insert("position".into(), doc::vec3(p));
-                if let Some(Value::String(name)) = o.get("name").cloned() {
-                    o.insert("name".into(), Value::String(format!("{name} copy")));
-                }
-            }
-        }
+        super::several::aside(&mut nodes, self.doc.objects());
         let (first, count) = (self.doc.objects().len(), nodes.len());
         let name = doc::label(&nodes[0]);
         self.edit(|v| {
@@ -638,7 +624,7 @@ impl App {
             Ok(())
         })
         .map_err(|e| format!("not pasted: {e}"))?;
-        self.sel = Selection::Node { top: first, sub: vec![] };
+        self.sel = Selection::of((first..first + count).map(|top| (top, vec![])).collect());
         Ok(if count == 1 { format!("pasted {name}") } else { format!("pasted {count} objects") })
     }
 

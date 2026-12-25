@@ -455,18 +455,27 @@ pub(crate) fn heat(frame: &mut Frame, max: f32) {
     });
 }
 
-/// Outlines objects `first..end`: their pixels that border other objects or the sky.
-pub(crate) fn outline(frame: &mut Frame, first: i32, end: i32) {
+/// Outlines each of `ranges` of the objects (first, one past the last): their
+/// pixels that border others or the sky.
+pub(crate) fn outline(frame: &mut Frame, ranges: &[(u32, u32)]) {
     let (w, h) = (frame.pw, frame.ph);
     let Frame { ids, out, .. } = frame;
     const COLOR: u32 = 0xffff_a020;
+    // which of them each object is of (from 1; 0: none, as the sky)
+    let mut of = vec![0u32; ranges.iter().map(|r| r.1).max().unwrap_or(0) as usize];
+    for (k, &(a, b)) in ranges.iter().enumerate() {
+        if a < b {
+            of[a as usize..b as usize].fill(k as u32 + 1);
+        }
+    }
     out.par_chunks_mut(w).enumerate().for_each(|(row, dst)| {
-        let sel = |x: usize, y: usize| (first..end).contains(&ids[y * w + x]);
+        let sel = |x: usize, y: usize| of.get(ids[y * w + x] as u32 as usize).copied().unwrap_or(0);
         for x in 0..w {
-            if !sel(x, row) {
+            let me = sel(x, row);
+            if me == 0 {
                 continue;
             }
-            let edge = x == 0 || x + 1 == w || row == 0 || row + 1 == h || !sel(x - 1, row) || !sel(x + 1, row) || !sel(x, row - 1) || !sel(x, row + 1);
+            let edge = x == 0 || x + 1 == w || row == 0 || row + 1 == h || sel(x - 1, row) != me || sel(x + 1, row) != me || sel(x, row - 1) != me || sel(x, row + 1) != me;
             if edge {
                 dst[x] = COLOR;
             }
