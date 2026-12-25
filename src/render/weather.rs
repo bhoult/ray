@@ -451,6 +451,27 @@ mod tests {
         assert!(of(json!({ "preset": "golden" })) == of(json!({ "preset": "golden", "wetness": 0, "rain": 0.0 })));
     }
 
+    /// Rain wets the ground by itself, unless the scene says how wet it is;
+    /// and it shuts the sky: more cloud, less sun, a greyer sky, thicker air.
+    #[test]
+    fn rain_alone_wets_the_ground_and_shuts_the_sky() {
+        let of = |env: Value| yard(env).env;
+        let dry = of(json!({ "preset": "golden" }));
+        let (few, some, hard) = (of(json!({ "preset": "golden", "rain": 0.05 })), of(json!({ "preset": "golden", "rain": 0.4 })), of(json!({ "preset": "golden", "rain": 1 })));
+        assert!(dry.wet == 0.0 && dry.rain == 0.0);
+        assert!((few.wet - 0.2).abs() < 1e-6 && (some.wet - 0.7).abs() < 1e-6 && hard.wet == 1.0, "{} {} {}", few.wet, some.wet, hard.wet);
+        assert_eq!(of(json!({ "preset": "golden", "rain": 0.4, "wetness": 0.1 })).wet, 0.1);
+        let grey = |c: Vec3| c.x.min(c.y).min(c.z) / c.x.max(c.y).max(c.z);
+        for (a, b) in [(&dry, &few), (&few, &some), (&some, &hard)] {
+            assert!(b.clouds > a.clouds && b.fog > a.fog && b.sun_col.x < a.sun_col.x, "{} {}", a.rain, b.rain);
+            assert!(grey(b.sky_hor) > grey(a.sky_hor), "{} {}", a.rain, b.rain);
+        }
+        assert!(hard.clouds == 1.0 && hard.sun_col.x < 0.06 * dry.sun_col.x);
+        // (after rain the sky is as it was)
+        let after = of(json!({ "preset": "golden", "wetness": 1 }));
+        assert!(after.wet == 1.0 && after.clouds == dry.clouds && after.fog == dry.fog && after.sun_col == dry.sun_col);
+    }
+
     /// The rain of a moment is that moment's whenever it is drawn (a still
     /// view gathers its samples), and it falls from one to the next. It is
     /// drawn as upright streaks, not as dots; and there is none under a roof.
