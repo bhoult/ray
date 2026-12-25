@@ -409,14 +409,32 @@ impl<'a, M: MaterialSource> Compiler<'a, M> {
         self.leaf_bounds.push((tag, b));
     }
 
+    /// The leaves noted from `from` on reach no farther than `body` does (a
+    /// lengthened cutter's: a lamp that lines a cut is as large as the cut).
+    fn note_within(&mut self, from: usize, body: Aabb) {
+        let body = self.xf.iter().rev().fold(body, |b, &(r, s, t)| b.transform(r, s, t));
+        for (_, b) in &mut self.leaf_bounds[from..] {
+            let within = b.intersect(body);
+            if !within.is_empty() {
+                *b = within;
+            }
+        }
+    }
+
     fn children(&mut self, kids: &[NodeDef], p: u8, mat: u16, kind: u8, k: f32) -> Result<(u8, Aabb), String> {
         let kids: Vec<(usize, &NodeDef)> = kids.iter().enumerate().filter(|(_, c)| !c.disabled).collect();
         let Some((&(i0, first), rest)) = kids.split_first() else {
             return Err("a union / intersection / difference needs children".into());
         };
         let (a, mut bound) = self.child(i0, first, p, mat)?;
+        let body = bound;
         for &(i, c) in rest {
-            let (b, cb) = self.child(i, c, p, mat)?;
+            let long = if kind == 2 { lengthened(c, body) } else { None };
+            let noted = self.leaf_bounds.len();
+            let (b, cb) = self.child(i, long.as_ref().unwrap_or(c), p, mat)?;
+            if long.is_some() {
+                self.note_within(noted, body);
+            }
             let op = match (kind, k > 0.0) {
                 (0, false) => Op::Union { a, b },
                 (0, true) => Op::SmoothUnion { a, b, k },
@@ -721,6 +739,110 @@ impl<'a, M: MaterialSource> Compiler<'a, M> {
 }
 
 /// The tag of a leaf op.
+/// A cutter with the ends that stick out of what it cuts (`body`: the box
+/// round that, in the metres the cutter stands in) made long; None where none
+/// does. It cuts away the same. What changes is the distance over the opening:
+/// a difference's is the larger of "how far from the body" and "how deep in
+/// the cutter", so over a cutter that sticks out by 3 cm there is a place
+/// 1.5 cm from both, and nothing there. Rays took it for a surface once a
+/// pixel was as wide as that (a film of specks over a boat's inside, a lid
+/// from farther off), occlusion darkened the rim, and a walker stood on it.
+/// An end level with the body's face counts as sticking out: a cut that
+/// deep is open.
+fn lengthened(node: &NodeDef, body: Aabb) -> Option<NodeDef> {
+    use ShapeDef as S;
+    let rot = node.rotation.map_or(Mat3::IDENTITY, Mat3::euler_deg);
+    let s = node.scale.unwrap_or(1.0);
+    let t = node.position.map_or(Vec3::ZERO, Vec3::from_array);
+    if node.disabled || !(s > 0.0) || body.is_empty() {
+        return None;
+    }
+    // the body in the cutter's own metres, and how much longer an end gets
+    let b = Aabb::new(body.min - t, body.max - t).transform(rot.transpose(), 1.0 / s, Vec3::ZERO);
+    let longer = |own: f32| {
+        let of_body = (0..3).map(|a| b.max.get(a) - b.min.get(a)).filter(|v| v.is_finite()).fold(0.0, f32::max);
+        own.max(of_body) * 2.0
+    };
+    // whether an end `h` from the middle of an axis is out of the body there:
+    // (below, above)
+    let out = |axis: usize, h: f32| {
+        let level = h.abs() * 1e-5;
+        (-h <= b.min.get(axis) + level, h >= b.max.get(axis) - level)
+    };
+    let mut at = Vec3::ZERO;
+    let shape = match node.shape {
+        S::Box { size, rounding } => {
+            let r = rounding.min(size[0].min(size[1]).min(size[2]) * 0.5).max(0.0);
+            let (mut long, mut moved) = (size, [0.0; 3]);
+            for a in (0..3).filter(|&a| size[a] > 0.0) {
+                // (its rounded edge too has to be out)
+                let (lo, hi) = out(a, size[a] * 0.5 - r);
+                let more = longer(size[a]);
+                long[a] += more * (lo as u8 + hi as u8) as f32;
+                moved[a] = more * 0.5 * (hi as i8 - lo as i8) as f32;
+            }
+            at = Vec3::from_array(moved);
+            (long != size).then_some(S::Box { size: long, rounding: r })
+        }
+        S::Cylinder { radius, height } if height > 0.0 => {
+            let (lo, hi) = out(1, height * 0.5);
+            let more = longer(height);
+            at.y = more * 0.5 * (hi as i8 - lo as i8) as f32;
+            (lo || hi).then_some(S::Cylinder { radius, height: height + more * (lo as u8 + hi as u8) as f32 })
+        }
+        S::Cone { radius, top_radius, height } if height > 0.0 && radius >= 0.0 && top_radius >= 0.0 => {
+            let (lo, hi) = out(1, height * 0.5);
+            // (as steep as it is, and no farther than its tip)
+            let slope = (top_radius - radius) / height;
+            let more = |end: bool, r: f32, slope: f32| match end {
+                false => 0.0,
+                true if slope < 0.0 => longer(height).min(-r / slope),
+                true => longer(height),
+            };
+            let (down, up) = (more(lo, radius, -slope), more(hi, top_radius, slope));
+            at.y = (up - down) * 0.5;
+            (down + up > 0.0).then(|| S::Cone {
+                radius: (radius - slope * down).max(0.0),
+                top_radius: (top_radius + slope * up).max(0.0),
+                height: height + down + up,
+            })
+        }
+        // (blended children feel each other's faces: left as they are)
+        S::Intersection { ref children, smooth } if !(smooth > 0.0) => each_lengthened(children, b).map(|children| S::Intersection { children, smooth }),
+        S::Union { ref children, smooth } if !(smooth > 0.0) => each_lengthened(children, b).map(|children| S::Union { children, smooth }),
+        S::Mirror { ref axes, ref child } => {
+            let mut half = b;
+            for (axis, name) in ['x', 'y', 'z'].into_iter().enumerate() {
+                if axes.to_ascii_lowercase().contains(name) {
+                    let (lo, hi) = (b.min.get(axis), b.max.get(axis));
+                    let near = if lo <= 0.0 && hi >= 0.0 { 0.0 } else { lo.abs().min(hi.abs()) };
+                    set_axis(&mut half, axis, near, lo.abs().max(hi.abs()));
+                }
+            }
+            lengthened(child, half).map(|c| S::Mirror { axes: axes.clone(), child: Box::new(c) })
+        }
+        S::Repeat { period, count, ref child } => {
+            // (never along a period: the next copy is there)
+            let mut cell = b;
+            for a in (0..3).filter(|&a| period[a] != 0.0) {
+                set_axis(&mut cell, a, f32::NEG_INFINITY, f32::INFINITY);
+            }
+            lengthened(child, cell).map(|c| S::Repeat { period, count, child: Box::new(c) })
+        }
+        _ => None,
+    }?;
+    let at = rot.apply(at * s) + t;
+    if !at.is_finite() {
+        return None;
+    }
+    Some(NodeDef { shape, position: (at != Vec3::ZERO || node.position.is_some()).then(|| at.to_array()), ..node.clone() })
+}
+
+fn each_lengthened(children: &[NodeDef], body: Aabb) -> Option<Vec<NodeDef>> {
+    let long: Vec<_> = children.iter().map(|c| lengthened(c, body)).collect();
+    long.iter().any(Option::is_some).then(|| long.into_iter().zip(children).map(|(l, c)| l.unwrap_or_else(|| c.clone())).collect())
+}
+
 fn leaf_tag(op: &Op) -> Option<u32> {
     match *op {
         Op::Sphere { mat, .. }
@@ -775,4 +897,124 @@ fn plane_bound(n: Vec3, h: f32) -> Aabb {
         }
     }
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::vm::{Regs, eval};
+    use crate::simd::V8;
+    use serde_json::{Value, json};
+
+    struct NoMaterials;
+
+    impl MaterialSource for NoMaterials {
+        fn resolve(&mut self, _: &crate::scene::json::MatRef) -> Result<u16, String> {
+            Ok(0)
+        }
+    }
+
+    fn program(v: &Value) -> Program {
+        let node: NodeDef = serde_json::from_value(v.clone()).unwrap();
+        let mut none = NoMaterials;
+        let mut c = Compiler::new(&mut none);
+        c.node(&node, 0, 0).unwrap();
+        c.finish()
+    }
+
+    fn dist(prog: &Program, p: [f32; 3]) -> f32 {
+        eval(prog, V8::splat(Vec3::from_array(p)), &mut Regs::new(), false).0.lane(0)
+    }
+
+    /// Over an opening there is nothing: a cutter that sticks out by a
+    /// little, or not at all, leaves no film where neither it nor the body
+    /// is far.
+    #[test]
+    fn there_is_no_film_over_a_cut() {
+        let bowl = |cutter: Value| json!({ "type": "difference", "children": [{ "type": "box", "size": [2, 0.4, 2] }, cutter] });
+        let cutters = [
+            ("box", json!({ "type": "box", "size": [1.6, 0.4, 1.6], "position": [0, 0.03, 0] })),
+            ("level box", json!({ "type": "box", "size": [1.6, 0.3, 1.6], "position": [0, 0.05, 0] })),
+            ("rounded box", json!({ "type": "box", "size": [1.6, 0.4, 1.6], "rounding": 0.02, "position": [0, 0.04, 0] })),
+            ("lying box", json!({ "type": "box", "size": [1.6, 1.6, 0.4], "rotation": [90, 0, 0], "position": [0, 0.03, 0] })),
+            ("cylinder", json!({ "type": "cylinder", "radius": 0.8, "height": 0.2, "scale": 2, "position": [0, 0.03, 0] })),
+            ("cone", json!({ "type": "cone", "radius": 0.6, "top_radius": 0.8, "height": 0.4, "position": [0, 0.03, 0] })),
+            ("narrowing cone", json!({ "type": "cone", "radius": 0.9, "top_radius": 0.8, "height": 0.4, "position": [0, 0.03, 0] })),
+            ("intersection", json!({ "type": "intersection", "position": [0, 0.03, 0], "children": [{ "type": "cylinder", "radius": 1, "height": 0.4 }, { "type": "box", "size": [1.6, 0.4, 1.6] }] })),
+            ("union", json!({ "type": "union", "children": [{ "type": "box", "size": [1.6, 0.4, 1.6], "position": [0, 0.03, 0] }, { "type": "sphere", "radius": 0.1 }] })),
+            ("mirrored", json!({ "type": "mirror", "axes": "x", "child": { "type": "box", "size": [0.8, 0.4, 1.6], "position": [0.4, 0.03, 0] } })),
+            ("repeated", json!({ "type": "repeat", "period": [0, 0, 5], "count": [0, 0, 1], "child": { "type": "box", "size": [1.6, 0.4, 1.6], "position": [0, 0.03, 0] } })),
+        ];
+        for (name, cutter) in cutters {
+            let prog = program(&bowl(cutter));
+            for i in 0..80 {
+                let y = 0.2 + i as f32 * 0.002;
+                let d = dist(&prog, [0.05, y, 0.0]);
+                assert!(d > 0.25, "{name}: {d} from nothing, {y} up");
+            }
+        }
+    }
+
+    /// A lengthened cutter cuts away what it did: the same side of the
+    /// surface everywhere, and never farther from it than it is.
+    #[test]
+    fn a_lengthened_cutter_cuts_the_same() {
+        let body = json!({ "type": "box", "size": [2, 1, 2], "rotation": [0, 20, 0] });
+        let cutters = [
+            json!({ "type": "box", "size": [0.6, 1.3, 0.8], "position": [0.2, 0.05, 0.1], "rotation": [0, 35, 0] }),
+            json!({ "type": "box", "size": [0.6, 0.8, 3.5], "position": [0.2, 0.3, 0.1], "rounding": 0.1 }),
+            json!({ "type": "box", "size": [0.6, 1.8, 0.8], "rotation": [25, 0, 10], "scale": 1.2 }),
+            json!({ "type": "cylinder", "radius": 0.3, "height": 3, "rotation": [0, 0, 90], "position": [0.4, 0.2, 0] }),
+            json!({ "type": "cone", "radius": 0.5, "top_radius": 0.1, "height": 1.1, "position": [0, 0.02, 0] }),
+            json!({ "type": "cone", "radius": 0.5, "top_radius": 0, "height": 0.9, "position": [0, -0.2, 0] }),
+            json!({ "type": "intersection", "children": [{ "type": "cylinder", "radius": 0.5, "height": 1.02 }, { "type": "box", "size": [0.7, 1.4, 4] }] }),
+            json!({ "type": "mirror", "axes": "xz", "child": { "type": "box", "size": [0.3, 1.1, 0.3], "position": [0.5, 0, 0.5] } }),
+            json!({ "type": "repeat", "period": [0.5, 0, 0], "count": [1, 0, 0], "child": { "type": "box", "size": [0.2, 0.3, 3] } }),
+        ];
+        let mut long = 0;
+        for cutter in cutters {
+            let whole = program(&json!({ "type": "difference", "children": [body, cutter] }));
+            let (b, c) = (program(&body), program(&cutter));
+            long += lengthened(&serde_json::from_value(cutter.clone()).unwrap(), Aabb::half(Vec3::new(1.3, 0.5, 1.3))).is_some() as u32;
+            let mut seed = 5u32;
+            let mut rnd = |r: f32| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                r * ((seed >> 8) as f32 / (1 << 23) as f32 - 1.0)
+            };
+            for _ in 0..4000 {
+                let p = [rnd(1.6), rnd(0.8), rnd(1.6)];
+                let (d, was) = (dist(&whole, p), dist(&b, p).max(-dist(&c, p)));
+                // (a hair of rounding aside)
+                assert!((d > 0.0) == (was > 0.0) || d.abs().max(was.abs()) < 1e-5, "{cutter} at {p:?}: {d}, was {was}");
+                assert!(d >= was - 1e-5, "{cutter} at {p:?}: {d}, nearer than {was}");
+                // (as far as it says there is nothing: the next point along any
+                // way is no nearer to it than by the way gone)
+                let q = [p[0] + rnd(0.2), p[1] + rnd(0.2), p[2] + rnd(0.2)];
+                let gone = (Vec3::from_array(p) - Vec3::from_array(q)).length();
+                assert!((d - dist(&whole, q)).abs() <= gone * 1.0001 + 1e-5, "{cutter} at {p:?}");
+            }
+        }
+        assert!(long >= 8, "only {long} of them lengthened");
+    }
+
+    /// What does not stick out is left as it is: a pocket stays closed.
+    #[test]
+    fn a_cut_from_within_stays_closed() {
+        let body = Aabb::half(Vec3::new(1.0, 0.5, 1.0));
+        for v in [
+            json!({ "type": "box", "size": [0.5, 0.5, 0.5] }),
+            json!({ "type": "box", "size": [0.5, 1.02, 0.5], "rounding": 0.1 }),
+            json!({ "type": "cylinder", "radius": 0.2, "height": 0.9 }),
+            json!({ "type": "cone", "radius": 0.5, "height": 0.9 }),
+            json!({ "type": "sphere", "radius": 2 }),
+            json!({ "type": "union", "smooth": 0.1, "children": [{ "type": "box", "size": [0.5, 2, 0.5] }] }),
+            json!({ "type": "box", "size": [0.5, 2, 0.5], "disabled": true }),
+        ] {
+            assert!(lengthened(&serde_json::from_value(v.clone()).unwrap(), body).is_none(), "{v}");
+        }
+        // open above, closed below
+        let v = json!({ "type": "box", "size": [0.5, 1, 0.5], "position": [0, 0.3, 0] });
+        let cut = program(&json!({ "type": "difference", "children": [{ "type": "box", "size": [2, 1, 2] }, v] }));
+        assert!(dist(&cut, [0.0, -0.3, 0.0]) < -0.09 && dist(&cut, [0.0, 0.5, 0.0]) > 0.24);
+    }
 }

@@ -483,7 +483,7 @@ Fields for top-level objects only:
 | `julia` | `c` ([-0.2, 0.6, 0.2, 0.2], a quaternion), `iterations` (10) |
 | `sierpinski` | `iterations` (8) |
 | `metaballs` | `balls` ([{`center`, `radius`}]), `blend` (0.5) |
-| `union`, `intersection`, `difference` | `children`, `smooth` (0 = sharp; otherwise the blend radius). `difference` is the first child minus the rest. |
+| `union`, `intersection`, `difference` | `children`, `smooth` (0 = sharp; otherwise the blend radius). `difference` is the first child minus the rest; what cuts has to reach the face it opens, and need not stick out of it. |
 | `repeat` | `period` ([x, y, z]; 0 = not repeated on that axis), `count` (optional [x, y, z]: limited to +-count cells, otherwise infinite), `child` |
 | `mirror` | `axes` ("x", "xz", ...), `child` |
 | `twist` | `amount` (radians per unit of height), `child` |

@@ -1776,6 +1776,28 @@ mod tests {
         assert!(g.feet[2] > -6.0 + RADIUS * g.height - 0.05, "climbed the 1.5 m wall: {:?}", g.feet);
     }
 
+    /// A hole in a floor is a hole, however little the cutter sticks out of
+    /// it: the walker stood on the air over it.
+    #[test]
+    fn it_falls_through_a_hole_in_a_floor() {
+        for tall in [0.16, 1.0, 5.0] {
+            let sc = scene(serde_json::json!([
+                { "type": "plane" },
+                { "type": "difference", "position": [0, 3, 0], "children": [{ "type": "box", "size": [8, 0.14, 8] }, { "type": "box", "size": [2, tall, 2] }] }
+            ]));
+            let mut g = spawn(&sc, [0.0, 4.75, 3.0]);
+            assert!((g.feet[1] - 3.07).abs() < 0.05, "not on the floor: {:?}", g.feet);
+            for _ in 0..40 {
+                run(&sc, &mut g, 0.0, Input { forward: 1.0, ..IDLE }, 0.1);
+                if g.feet[2] < 0.3 {
+                    break;
+                }
+            }
+            run(&sc, &mut g, 0.0, IDLE, 1.5);
+            assert!(g.feet[1] < 0.05, "a cutter {tall} m tall: it stands at {:?}", g.feet);
+        }
+    }
+
     /// Frames of a walk: feet, eye height and speed across, at each.
     fn frames(sc: &Scene, g: &mut Game, yaw: f32, input: Input, n: usize, hz: f64) -> Vec<(D3, f64, f64, bool)> {
         let s = Settings::default();
