@@ -218,7 +218,7 @@ rainy() { printf '{ "camera": { "position": [0, 1.7, 5], "look_at": [0, 1, 0] },
 rainy false rain
 rainy true pours
 prefs "$tmp/rain"
-run rain "$tmp/rain.json" 200 RAY_TEST_CONFIG="$tmp/rain" RAY_TEST_HOLD=d:40-90 RAY_TEST_WAIT="199:passes=14" RAY_TEST_TIMEOUT=120
+run rain "$tmp/rain.json" 200 RAY_TEST_CONFIG="$tmp/rain" RAY_TEST_HOLD=d:40-90 RAY_TEST_WAIT="120:passes=1;199:passes=14" RAY_TEST_TIMEOUT=120
 prefs "$tmp/pours"
 run pours "$tmp/pours.json" 120 RAY_TEST_CONFIG="$tmp/pours" RAY_TEST_TIMEOUT=120
 judge "rain falls while the view moves, hangs once it stands still, and the picture settles" "$tmp/rain.log" "$tmp/pours.log" <<'PY'

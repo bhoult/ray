@@ -88,7 +88,7 @@ pub fn soak(ctx: &Ctx, regs: &mut Regs, lanes: M8, g: &Ground, albedo: &mut V8, 
     let (_, bx, bz) = noised8(x * 11.0 + 0.5, z * 11.0 + 0.5, seed);
     let to = V8::new(ax * 0.05 + bx * 0.035 - SLANT.0, F8::one(), az * 0.05 + bz * 0.035 - SLANT.1).normalize();
     let off = F8::select(g.terrain, F8::splat(0.02), g.t.mul_add(F8::splat(2.0e-5), F8::splat(1.0e-3)));
-    let open = trace::solid_shadow(ctx, regs, g.up.mul_add(off, g.p), g.up.mul_add(off, g.dp), to, F8::splat(BIG), lanes, false, 1.0, -1);
+    let open = trace::solid_shadow(ctx, regs, g.up.mul_add(off, g.p), g.up.mul_add(off, g.dp), to, F8::splat(BIG), lanes, false, 1.0, -1, false);
     let lanes = lanes & open.gt(F8::zero());
     if lanes.none() {
         return;
@@ -247,6 +247,7 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
     let tiny = F8::splat(1e-6);
     let (idx, idz) = (F8::one() / F8::select(dx.abs().lt(tiny), tiny, dx), F8::one() / F8::select(dz.abs().lt(tiny), tiny, dz));
     let (px, pz) = (dx.ge(F8::zero()), dz.ge(F8::zero()));
+    let often = env.rain.sqrt() * 0.9;
     let mut hidden = F8::zero();
     let (mut most, mut most_at) = (F8::zero(), F8::zero());
     for (g, (size, length, from, to, radius)) in GRIDS.into_iter().enumerate() {
@@ -281,16 +282,17 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
                 (h, x, z, x.mul_add(dx, z * dz) * inv2)
             };
             let first = line((enter + leave) * 0.5).floor();
-            let (_, _, _, at) = pass(first);
-            let nth = line(at).floor();
-            let (h, x, z, at) = pass(nth);
-            let falls = on & unit(h).lt(F8::splat(env.rain.sqrt() * 0.9)) & at.gt(a) & at.lt(b);
+            let mut drop = pass(first);
+            let nth = line(drop.3).floor();
+            if !nth.eq(first).all() {
+                drop = pass(nth);
+            }
+            let (h, x, z, at) = drop;
+            // (a pixel's width there, along the ray's way so far too)
+            let wide = ((ray.run + at) * cone * 0.62).max(F8::splat(radius));
+            let u = (x * dz - z * dx).abs() * across / wide;
+            let falls = on & unit(h).lt(F8::splat(often)) & at.gt(a) & at.lt(b) & u.lt(F8::splat(3.4));
             if falls.any() {
-                let far = (x * dz - z * dx).abs() * across;
-                // (a pixel's width there, along the ray's way so far too)
-                let pixel = (ray.run + at) * cone;
-                let wide = (pixel * 0.62).max(F8::splat(radius));
-                let u = far / wide;
                 let streak = STREAK * if g == 0 { 1.0 } else { 1.15 + 0.35 * g as f32 };
                 let along = (line(at) - nth - 0.5) * (length / streak);
                 let ends = (F8::splat(1.0) - (along * 2.0).abs()).max(F8::zero());
@@ -321,7 +323,7 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
     }
     let q = V8::at(ray.o, ray.d, most_at);
     let up = V8::splat(Vec3::new(-SLANT.0, 1.0, -SLANT.1).normalize());
-    let open = trace::solid_shadow(ctx, regs, q, V8::at(ray.od, ray.d, most_at), up, F8::splat(BIG), some, false, 1.0, -1);
+    let open = trace::solid_shadow(ctx, regs, q, V8::at(ray.od, ray.d, most_at), up, F8::splat(BIG), some, false, 1.0, -1, false);
     let some = some & open.gt(F8::zero());
     if some.none() {
         return (V8::zero(), F8::one());

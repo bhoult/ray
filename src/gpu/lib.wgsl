@@ -1464,7 +1464,7 @@ fn shadow_object(i: u32, r: Ray, limit: f32, soft: bool, k: f32, vis: ptr<functi
 
 /// Visibility 0..1 along a ray up to `tmax`; `skip` is an object to ignore.
 fn shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i32) -> f32 {
-    let v = solid_shadow(o, od, d, tmax, soft, k, skip);
+    let v = solid_shadow(o, od, d, tmax, soft, k, skip, true);
     // clouds on the way dim it
     if (F.n_volumes == 0u || v <= 0.0) {
         return v;
@@ -1472,8 +1472,9 @@ fn shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i3
     return v * cloud_transmittance(o, d, tmax);
 }
 
-/// `shadow` but for the clouds on the way (no shelter from the rain).
-fn solid_shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i32) -> f32 {
+/// `shadow` but for the clouds on the way (no shelter from the rain), and
+/// without `ground` for terrain too (render/trace.rs solid_shadow).
+fn solid_shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i32, ground: bool) -> f32 {
     let r = make_ray(o, od, d, -1);
     var vis = 1.0;
     for (var q = 0u; q < F.n_unbounded; q++) {
@@ -2740,11 +2741,13 @@ struct Surf {
     fine: bool,
     /// how much it curves, where that is known (render/shade.rs Surf.curve)
     curve: f32,
-    /// the normal without a pattern's relief or terrain's grit, and how much
-    /// rain can wet it, 0 to 1, were it open to the sky (`soak`)
-    plain: vec3f,
-    wets: f32,
 }
+
+/// For `soak`, of the last surface: its normal without a pattern's relief or
+/// terrain's grit, and how much rain can wet it, 0 to 1, were it open to the
+/// sky (not in Surf: a dry scene's shader is as it was).
+var<private> PLAIN: vec3f = vec3f(0.0);
+var<private> WETS: f32 = 0.0;
 
 fn smoothk(x: f32, a: f32, k: f32) -> f32 {
     let t = clamp((x - a) * k, 0.0, 1.0);
@@ -2971,8 +2974,6 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     var dp = r.od + r.d * hit.t;
     var fine = false;
     var n = vec3f(0.0, 1.0, 0.0);
-    // (the normal before any pattern's relief, or terrain's grit)
-    var plain = n;
     var mat = u(b + 1u);
     var node = 0u;
     var trap = 0.0;
@@ -3035,10 +3036,12 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
         } else {
             n = tn.xyz;
         }
-        plain = tn.xyz;
+        if (HAS_WET) {
+            PLAIN = tn.xyz;
+        }
     }
-    if (!terrain) {
-        plain = n;
+    if (HAS_WET && !terrain) {
+        PLAIN = n;
     }
     let mb = mat_base(mat);
     var albedo = v3(mb);
@@ -3141,10 +3144,9 @@ fn surface(r: Ray, hit: Hit, cone: f32) -> Surf {
     if (kind == K_SPHERE) {
         sf.curve = 1.0 / S[b + 19u];
     }
-    sf.plain = plain;
-    sf.wets = 0.0;
-    if (HAS_WET && F.wet > 0.0 && !water && trans < 0.5 && !(on(F_WATER) && p.y <= F.water_level)) {
-        sf.wets = ease((plain.y - 0.15) * 2.2);
+    if (HAS_WET) {
+        let dry = F.wet <= 0.0 || water || trans >= 0.5 || (on(F_WATER) && p.y <= F.water_level);
+        WETS = select(ease((PLAIN.y - 0.15) * 2.2), 0.0, dry);
     }
     return sf;
 }
@@ -3188,10 +3190,10 @@ fn wet_noise(x: f32, z: f32) -> vec4f {
 /// metres off along `d` in pixels `foot` metres wide: its colour, roughness
 /// and normal (weather.rs soak; render_sample sends the ray up).
 fn soak(sf: ptr<function, Surf>, noise: vec4f, open: f32, d: vec3f, foot: f32) {
-    let plain = (*sf).plain;
+    let plain = PLAIN;
     let x = (*sf).p.x;
     let z = (*sf).p.z;
-    let w = (*sf).wets * open * F.wet;
+    let w = WETS * open * F.wet;
     // where the water stands
     let n1 = noised(x * 0.23, z * 0.23, PUDDLE_SEED).x;
     let n2 = noised((x + z * 0.6) * 0.61 + 3.1, (z - x * 0.6) * 0.61 + 7.7, PUDDLE_SEED).x;
@@ -3301,6 +3303,7 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
     let across = sqrt(inv2);
     let id = 1.0 / select(d, vec2f(1e-6), abs(d) < vec2f(1e-6));
     let ahead = d >= vec2f(0.0);
+    let often = sqrt(F.rain) * 0.9;
     var hidden = 0.0;
     var most = 0.0;
     var most_at = 0.0;
@@ -3328,13 +3331,16 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
             var nth = floor(rain_line(r, (enter + leave) * 0.5, length, h0));
             var hn = lowbias(h ^ (fi(nth) * 0x2c1b3c6du));
             var x = (c + vec2f(unit(lowbias(hn ^ 1u)), unit(lowbias(hn ^ 2u)))) * size - o;
-            nth = floor(rain_line(r, dot(x, d) * inv2, length, h0));
-            hn = lowbias(h ^ (fi(nth) * 0x2c1b3c6du));
-            x = (c + vec2f(unit(lowbias(hn ^ 1u)), unit(lowbias(hn ^ 2u)))) * size - o;
+            let level = floor(rain_line(r, dot(x, d) * inv2, length, h0));
+            if (level != nth) {
+                nth = level;
+                hn = lowbias(h ^ (fi(nth) * 0x2c1b3c6du));
+                x = (c + vec2f(unit(lowbias(hn ^ 1u)), unit(lowbias(hn ^ 2u)))) * size - o;
+            }
             let at = dot(x, d) * inv2;
-            if (unit(hn) < sqrt(F.rain) * 0.9 && at > a && at < b) {
-                let wide = max(at * cone * 0.62, radius);
-                let u = abs(x.x * d.y - x.y * d.x) * across / wide;
+            let wide = max(at * cone * 0.62, radius);
+            let u = abs(x.x * d.y - x.y * d.x) * across / wide;
+            if (u < 3.4 && unit(hn) < often && at > a && at < b) {
                 let along = (rain_line(r, at, length, h0) - nth - 0.5) * (length / streak);
                 let ends = max(1.0 - abs(along * 2.0), 0.0);
                 var near = ease((at - grid.z) * (3.0 / grid.z));
@@ -3897,7 +3903,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             if (HAS_RAIN && F.rain > 0.0 && !dbg && !simple_ray && bounce == 0u && !path.medium) {
                 fall = falling(ray, hit.t, cone);
             }
-            let wets = HAS_WET && need_surface && sf.wets > 0.0;
+            let wets = HAS_WET && need_surface && WETS > 0.0;
             var noise = vec4f(0.0);
             for (var k = 0u; k < 2u; k++) {
                 var from_o = ray.o + ray.d * fall.y;
@@ -3909,14 +3915,14 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                     }
                     noise = wet_noise(sf.p.x, sf.p.z);
                     lean = noise.xy * 0.05 + noise.zw * 0.035;
-                    let off = sf.plain * select(hit.t * 2.0e-5 + 1.0e-3, 0.02, sf.terrain);
+                    let off = PLAIN * select(hit.t * 2.0e-5 + 1.0e-3, 0.02, sf.terrain);
                     from_o = sf.p + off;
                     from_d = sf.dp + off;
                 } else if (fall.x <= 0.0) {
                     continue;
                 }
                 let up = normalize(vec3f(lean.x - SLANT.x, 1.0, lean.y - SLANT.y));
-                let open = solid_shadow(from_o, from_d, up, BIG, false, 1.0, -1);
+                let open = solid_shadow(from_o, from_d, up, BIG, false, 1.0, -1, false);
                 if (k == 1u) {
                     fall.x = select(0.0, fall.x, open > 0.0);
                 } else if (open > 0.0) {
