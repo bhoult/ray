@@ -207,6 +207,45 @@ Off by default (`motion_gather`; Render > *moving: gather frames*). It costs 2 t
 
 `gathered_quality` (`cargo test --release gathered_quality -- --ignored --nocapture`) measures the error against the still view and writes the pictures side by side (`RAY_GATHER_SHARE`: the frames' width as a share of the picture's; `RAY_GATHER_LONE`: that of the frame alone; `RAY_GATHER_VIEW`: how many times wider the view is than the gathered picture).
 
+## 8. Patterns filtered, and work whose result was thrown away (done; no gain shown for the second)
+
+Patterns are filtered by the pixel's footprint (README, Materials), and two pieces of work are left out where nothing came of them: the whole sky (clouds, stars, Milky Way) for a ray that leaves through the water, which takes the water's own colour, and the finer noises of the foam and of the ground far off, where they fade to a weight of 0. Leaving those out changes no byte of the picture on the processor (eight views, two from under water).
+
+Measured on a machine whose GPU other programs held near 100%, so absolute times mean little: 1280 x 720, 12 frames a run, the programs in a random order each round, ratios taken within a round, and the first program run twice a round to show what is noise. The median, and in brackets the interval 95% of resampled medians fall in:
+
+| all of it, against 38f4f34 (42 to 45 rounds) | 38f4f34 again | with the filter and without the thrown-away work | 02bb052, before the new sky, clouds, foam and water |
+| --- | --- | --- | --- |
+| showcase | -2.6% [-5.5, +1.0] | -2.7% [-5.5, +2.5] | -7.5% [-11.3, -3.3] |
+| night | -2.7% [-9.2, +4.2] | -8.2% [-12.1, -3.4] | -11.6% [-16.7, -8.4] |
+| night-city | 0.0% [-5.2, +3.2] | -2.4% [-7.4, -0.1] | -5.9% [-8.7, +0.9] |
+| island | -2.6% [-10.7, +6.2] | -3.5% [-8.5, +4.8] | -3.3% [-7.0, -0.7] |
+| clouds | -4.4% [-13.0, -1.4] | -10.0% [-17.1, -7.3] | -15.4% [-21.0, -10.1] |
+
+The same build against itself is off by up to 4.4%. So this shows that the new build is not slower by more than about 5% anywhere, and probably quicker in night and clouds; not that it is level with 02bb052. Why those two would gain was not looked into. In night the filter may be it (its ground is noise, colour and bumps, and the filter works out no octaves a pixel cannot show); the thrown-away work alone gave night nothing, and clouds was not timed that way:
+
+| the thrown-away work alone (27 or 28 rounds) | the same build again | without it |
+| --- | --- | --- |
+| water | -1.4% [-12.1, +6.6] | +3.7% [-4.9, +9.3] |
+| water, from below | -8.4% [-18.7, +12.0] | -2.2% [-12.7, +5.4] |
+| island | -6.3% [-12.0, +2.6] | -6.9% [-11.9, -3.7] |
+| night | -2.9% [-9.3, +6.1] | +2.3% [-3.6, +5.6] |
+
+In the moving view (`gathered_quality`, 640 x 360 from frames of 256 x 144) the filter brings the picture nearer the still view. The root mean square error against it, of 255, before and after:
+
+| | a frame alone | gathered |
+| --- | --- | --- |
+| playground, still | 13.41 → 11.01 | 7.89 → 7.16 |
+| playground, turning | 13.23 → 11.40 | 8.68 → 7.80 |
+| playground, sliding | 13.79 → 11.07 | 9.37 → 8.45 |
+| showcase, still | 16.28 → 15.99 | 8.13 → 7.73 |
+| showcase, turning | 15.82 → 15.50 | 9.02 → 8.62 |
+| showcase, sliding | 16.44 → 16.14 | 9.02 → 8.66 |
+| island, all three | within 0.02 | within 0.01 |
+
+The differences between neighbouring pixels fall with it (playground gathered, turning: 0.74 → 0.56 of the still view's). Most of that was specks over the far floor and lines broken into dashes; some of it is real: the bright edges of tiles in the middle distance go too.
+
+On the processor (user time at 640 x 360, seven pairs) all of it together costs a frame from 2.2% less to 2.8% more: playground -2.2%, materials 0.0%, island +0.3%, showcase +0.4%, night-city +1.2%, physics +2.8%; the materials' averages take less than 10 ms, once. The thrown-away work's part in that is within 1% either way. It is kept for being less work for the same picture, not for a measured gain. What the new sky, clouds, foam and water cost is still to be won back, and wants a GPU that nothing else is using to measure it by.
+
 ## The ray-tracing hardware and CUDA
 
 Neither is planned. What each would give, and the route that doesn't need CUDA:
