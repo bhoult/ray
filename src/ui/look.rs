@@ -615,13 +615,14 @@ mod tests {
     fn a_short_look_at_a_tree() {
         let mut v: Value = serde_json::from_str(&std::fs::read_to_string("saves/bonsai.json").unwrap()).unwrap();
         crate::scene::json::migrate(&mut v);
-        let of: Vec<usize> = (0..count(&v)).filter(|&i| name_in(&v, i).to_lowercase().contains("tree") || v["objects"][i].get("children").is_some()).collect();
-        assert!(!of.is_empty());
+        let of: Vec<usize> = (0..count(&v)).filter(|&i| name_in(&v, i) == "tree").collect();
+        assert_eq!(of.len(), 1);
         let scene = Arc::new(Scene::from_value(&v, &mut TerrainCache::default()).unwrap());
         let now = Now { scene, doc: v, flames: Vec::new(), copies: Vec::new(), settings: Settings::default() };
         let t = Instant::now();
-        look(&now, &Look { within: Duration::from_secs(1), ..ask(sides(&["front"]), of) }, &mut TerrainCache::default()).unwrap();
-        println!("a look at the bonsai, 1 s given: {:.2} s", t.elapsed().as_secs_f32());
-        assert!(t.elapsed().as_secs_f32() < 4.0, "{:?}", t.elapsed());
+        look(&now, &Look { within: Duration::from_secs(1), ..ask(sides(&SHEET), of) }, &mut TerrainCache::default()).unwrap();
+        println!("four sides of the bonsai, 1 s given: {:.2} s", t.elapsed().as_secs_f32());
+        // (0.3 s; 3.7 where the measuring has no end to it)
+        assert!(t.elapsed().as_secs_f32() < 2.0, "{:?}", t.elapsed());
     }
 }
