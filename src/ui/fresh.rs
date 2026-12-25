@@ -96,7 +96,7 @@ impl App {
             self.say("unsaved edits: New scene again to leave them");
             return;
         }
-        match self.open_doc(path(&folder(&self.path)), recover::Held::new(&recover::dir()), scene(), None) {
+        match self.open_doc(path(&folder(&self.path)), None, recover::Held::new(&recover::dir()), scene(), None) {
             Ok(()) => self.file_dialog = None,
             Err(e) => self.say(format!("new scene failed: {e}")),
         }

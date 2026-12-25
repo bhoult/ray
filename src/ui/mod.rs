@@ -230,11 +230,15 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
     let none = browse && !path.exists();
     let new = fresh::path(&fresh::folder(std::path::Path::new("")));
     let path = if none { new.as_path() } else { path };
+    // (its time is read before it is: written meanwhile, it is seen to be
+    // another than the one that shows)
+    let read_at = mtime(path);
     let (mut v, moment) = if none { (fresh::scene(), None) } else { crate::scene::read_doc(path).map_err(|e| format!("ray: {}: {e}", path.display()))? };
     crate::scene::json::migrate(&mut v);
     // (a screenshot: the file it came from is the one edited)
     let shot = moment.as_ref().map(|m| (path.to_path_buf(), m.clone()));
     let (path, its_file) = moment.as_ref().map_or_else(|| (path.to_path_buf(), !none), |m| still_home(path, m, &v));
+    let read_at = if moment.is_some() { mtime(&path) } else { read_at };
     // the scene is compiled while the window is made, on a thread of its
     // own: most compile in a few milliseconds, but a scene of fractal
     // flames takes half a second (and the bonsai's surfaces 60 ms), which
@@ -315,6 +319,7 @@ fn launch(path: &std::path::Path, browse: bool, backends: wgpu::Backends, config
             window_up.store(true, std::sync::atomic::Ordering::Relaxed);
             let (v, scene, cache, settings, full) = compiled.join().unwrap_or_else(|_| Err("ray: the scene could not be compiled".into()))?;
             let mut app = App::new(cc.egui_ctx.clone(), path, v, scene, cache, settings, config);
+            app.mtime = read_at;
             let kept = recover::dir();
             app.desk.held = if its_file { recover::Held::of(&kept, &app.path) } else { recover::Held::new(&kept) };
             app.offer_kept();
@@ -1287,7 +1292,8 @@ impl App {
         let cam = crate::start_camera(&scene);
         let speed = scene.camera.speed;
         let mut app = App {
-            mtime: mtime(&path),
+            // (`launch` has it from before the file was read)
+            mtime: None,
             path,
             original: v.clone(),
             original_on_disk: true,
@@ -1837,11 +1843,11 @@ impl App {
         // the look saved out of the file's picture of them)
         self.doc.everywhere(&["camera", "render"]);
         match self.doc.save(&path) {
-            Ok(()) => {
+            Ok(at) => {
                 looks::remember(&looks::file(), &path, under);
                 self.desk.under = under;
                 self.path = path;
-                self.mtime = mtime(&self.path);
+                self.mtime = at;
                 self.changed_on_disk = false;
                 self.original_on_disk = false;
                 // (saved as it is: nothing is kept of its edits, an earlier
@@ -1889,9 +1895,9 @@ impl App {
             .map_or(Ok(()), std::fs::create_dir_all)
             .map_err(|e| e.to_string())
             .and_then(|_| serde_json::to_string_pretty(&v).map_err(|e| e.to_string()))
-            .and_then(|t| std::fs::write(&path, t + "\n").map_err(|e| e.to_string()));
+            .and_then(|t| doc::write_whole(&path, &(t + "\n")).map_err(|e| e.to_string()));
         match r {
-            Ok(()) => {
+            Ok(_) => {
                 looks::remember(&looks::file(), &path, self.under_look());
                 self.say(said(&path));
                 Ok(())
@@ -1942,18 +1948,22 @@ impl App {
     /// the physics reset. A file that does not load leaves the current scene as it is.
     /// A screenshot opens as the moment it was taken (take_moment).
     pub(super) fn open(&mut self, path: PathBuf) -> Result<(), String> {
+        // (its time first: written while it is read, it is another file than
+        // the one that shows, and is loaded again)
+        let read_at = mtime(&path);
         let (mut v, moment) = crate::scene::read_doc(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         crate::scene::json::migrate(&mut v);
         let (scene, its_file) = moment.as_ref().map_or_else(|| (path.clone(), true), |m| still_home(&path, m, &v));
+        let read_at = if moment.is_some() { mtime(&scene) } else { read_at };
         let kept = recover::dir();
         let held = if its_file { recover::Held::of(&kept, &scene) } else { recover::Held::new(&kept) };
-        self.open_doc(scene, held, v, moment.as_ref().map(|m| (&*path, m)))
+        self.open_doc(scene, read_at, held, v, moment.as_ref().map(|m| (&*path, m)))
     }
 
-    /// The scene `v` in place of the one in hand, as `path`: its file, or
-    /// where it is `held` as a scene that has none, the name it shows. With
-    /// a screenshot's `moment`, and that picture.
-    fn open_doc(&mut self, path: PathBuf, held: recover::Held, mut v: serde_json::Value, moment: Option<(&std::path::Path, &serde_json::Value)>) -> Result<(), String> {
+    /// The scene `v` in place of the one in hand, as `path`: its file, last
+    /// written at `at`, or where it is `held` as a scene that has none, the
+    /// name it shows. With a screenshot's `moment`, and that picture.
+    fn open_doc(&mut self, path: PathBuf, at: Option<SystemTime>, held: recover::Held, mut v: serde_json::Value, moment: Option<(&std::path::Path, &serde_json::Value)>) -> Result<(), String> {
         crate::scene::json::migrate(&mut v);
         // (its flames show as quick drafts first, a picture at once, and
         // are drawn in full on a thread as after a drag: the flames scene's
@@ -1983,7 +1993,7 @@ impl App {
         // (by the scene's own path: a screenshot opened is of the scene it was
         // taken of)
         self.desk.under = looks::recall(&looks::file(), &self.path);
-        self.mtime = mtime(&self.path);
+        self.mtime = at;
         self.changed_on_disk = false;
         self.original = v.clone();
         self.original_on_disk = true;
@@ -2155,7 +2165,8 @@ impl App {
         let r = self.desk.held.take_up(&kept).and_then(|(held, kept)| {
             let (v, _) = crate::scene::read_doc(&kept)?;
             let scene = if had_file && held.unnamed() { fresh::path(&fresh::folder(&self.path)) } else { self.path.clone() };
-            self.open_doc(scene, held, v, None).map(|_| kept)
+            let at = mtime(&scene);
+            self.open_doc(scene, at, held, v, None).map(|_| kept)
         });
         let kept = r.inspect_err(|e| self.say(format!("recover failed: {e}")))?;
         self.take_aside(looks::Aside::read(&kept));

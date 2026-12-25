@@ -6,7 +6,12 @@ use super::history::{change, name_of};
 use crate::math::{Mat3, Vec3};
 use crate::settings::Settings;
 use serde_json::{Map, Value};
-use std::time::Instant;
+use std::fs::{File, Metadata};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Instant, SystemTime};
 
 /// What the inspector shows.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -548,12 +553,12 @@ impl Doc {
         }
     }
 
-    /// Saves to `path` (pretty JSON).
-    pub fn save(&mut self, path: &std::path::Path) -> Result<(), String> {
+    /// Saves to `path` (pretty JSON). The time the file has then.
+    pub fn save(&mut self, path: &Path) -> Result<Option<SystemTime>, String> {
         let text = serde_json::to_string_pretty(&self.v).map_err(|e| e.to_string())?;
-        std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+        let at = write_whole(path, &(text + "\n")).map_err(|e| format!("{}: {e}", path.display()))?;
         self.set_unsaved(false);
-        Ok(())
+        Ok(at)
     }
 
     /// Saving wrote `keys` (the camera, the render settings): no edit of the
@@ -567,6 +572,79 @@ impl Doc {
             }
         }
     }
+}
+
+/// Writes `text` as the file `path`, whole or not at all: beside it, on the
+/// disk, and only then in its place. (Written over from its beginning, a
+/// scene saved to a full disk was an empty file.) The time the file has
+/// then: this one's, though another program writes it the next moment.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<Option<SystemTime>> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    // (through a link, to what it points at)
+    let to = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // (a file that may not be written is not replaced either, as its folder
+    // alone would allow)
+    let there = match File::options().write(true).open(&to) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        f => Some(f?.metadata()?),
+    };
+    // (it stays the file it is where it has other names as well, or is a
+    // device; and a link to nothing yet is the system's to follow)
+    if to.is_symlink() || there.as_ref().is_some_and(|m| !m.is_file() || m.nlink() > 1) {
+        return write_over(&to, text);
+    }
+    let part = to.with_file_name(format!(".ray-part-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let whole = || -> std::io::Result<Option<SystemTime>> {
+        let mut f = File::create_new(&part)?;
+        if let Some(was) = &there {
+            // (another's file in a folder shared: it would become ours)
+            let whose = |m: &Metadata| (m.uid(), m.gid());
+            let now = f.metadata()?;
+            if whose(&now) != whose(was) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if now.mode() != was.mode() {
+                f.set_permissions(was.permissions())?;
+            }
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&part, &to)?;
+        // (and that it is there now, too)
+        let _ = to.parent().map(File::open).and_then(Result::ok).map(|d| d.sync_all());
+        Ok(f.metadata()?.modified().ok())
+    };
+    match whole() {
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            // (the folder may not be written, but the file may)
+            match e.kind() {
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::ResourceBusy if there.is_some() => write_over(&to, text),
+                _ => Err(e),
+            }
+        }
+        done => done,
+    }
+}
+
+/// `write_whole` where the file is to be written in place: what it held is
+/// put back if that fails.
+fn write_over(to: &Path, text: &str) -> std::io::Result<Option<SystemTime>> {
+    let was = if to.is_file() { std::fs::read(to).ok() } else { None };
+    let write = |bytes: &[u8]| {
+        let mut f = File::create(to)?;
+        f.write_all(bytes)?;
+        let m = f.metadata()?;
+        if m.is_file() {
+            f.sync_all()?;
+        }
+        Ok(m.modified().ok())
+    };
+    write(text.as_bytes()).inspect_err(|_| {
+        if let Some(was) = &was {
+            let _ = write(was);
+        }
+    })
 }
 
 /// The node of scene `d` at `sub` of its object `top`.
@@ -656,6 +734,81 @@ pub fn label(n: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A folder for the test `what`, with one in it that may not be written.
+    fn folders(what: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ray-write-{}-{what}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shut")).unwrap();
+        (dir.clone(), dir.join("shut"))
+    }
+
+    fn may(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A save that fails half way (a full disk: here a program that may write
+    /// files of 8 KB at most) leaves the file with what it held.
+    #[test]
+    fn a_save_that_fails_leaves_the_file() {
+        const IN: &str = "RAY_TEST_FULL_DISK";
+        if let Some(dir) = std::env::var_os(IN).map(std::path::PathBuf::from) {
+            // (this test again, as that program)
+            for f in ["scene.json", "shut/scene.json", "new.json"] {
+                assert!(write_whole(&dir.join(f), &"x".repeat(100_000)).is_err(), "{f}");
+            }
+            return;
+        }
+        let (dir, shut) = folders("full");
+        for d in [&dir, &shut] {
+            std::fs::write(d.join("scene.json"), "as it was").unwrap();
+        }
+        may(&shut, 0o555);
+        let limited = "trap '' XFSZ; ulimit -f 8; exec \"$0\" --exact ui::doc::tests::a_save_that_fails_leaves_the_file";
+        let out = std::process::Command::new("bash").args(["-c", limited]).arg(std::env::current_exe().unwrap()).env(IN, &dir).output().unwrap();
+        may(&shut, 0o755);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        for d in [&dir, &shut] {
+            assert_eq!(std::fs::read_to_string(d.join("scene.json")).unwrap(), "as it was", "{}", d.display());
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["scene.json", "shut"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a file is stays as it is when it is saved: who may read it, a
+    /// link to it, its other names; one that may not be written is not.
+    #[test]
+    fn a_file_saved_is_the_file_it_was() {
+        let (dir, shut) = folders("same");
+        let at = |n: &str| dir.join(n);
+        let read = |n: &str| std::fs::read_to_string(at(n)).unwrap();
+        for f in ["own.json", "linked.json", "two.json", "locked.json", "shut/in.json"] {
+            std::fs::write(at(f), "before").unwrap();
+        }
+        may(&at("own.json"), 0o600);
+        may(&at("locked.json"), 0o444);
+        std::os::unix::fs::symlink("linked.json", at("link.json")).unwrap();
+        std::os::unix::fs::symlink("not yet.json", at("to nothing.json")).unwrap();
+        std::fs::hard_link(at("two.json"), at("two again.json")).unwrap();
+        may(&shut, 0o555);
+        let root = std::fs::write(shut.join("root"), "").is_ok();
+        for f in ["own.json", "link.json", "to nothing.json", "two.json", "shut/in.json", "new.json"] {
+            let time = write_whole(&at(f), "after").unwrap();
+            assert_eq!(read(f), "after", "{f}");
+            assert_eq!(time, std::fs::metadata(at(f)).unwrap().modified().ok(), "{f}");
+        }
+        assert_eq!(std::fs::metadata(at("own.json")).unwrap().mode() & 0o777, 0o600);
+        assert!(at("link.json").is_symlink() && read("linked.json") == "after");
+        assert!(at("to nothing.json").is_symlink() && read("not yet.json") == "after");
+        assert_eq!(read("two again.json"), "after");
+        assert!(root || (write_whole(&at("locked.json"), "after").is_err() && read("locked.json") == "before"));
+        may(&shut, 0o755);
+        assert!(std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(&shut).unwrap()).flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')), "no parts left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Every change gives the document a new version, and no two documents
     /// ever share one (a scene opened after another at version 1 was taken
