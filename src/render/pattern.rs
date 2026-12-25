@@ -547,22 +547,43 @@ pub fn seen(kind: i32, q: V8, n: V8, warp: F8, sharp: F8, foot: &Foot, mean: (F8
             (to_mean(t * t * (F8::splat(3.0) - t - t), k), one)
         }
         tex::STRIPES | tex::WAVES | tex::RIPPLES => {
-            // (how many cycles a pixel spans)
-            let (cycles, bend) = match kind {
-                tex::STRIPES => (w.y, warp * 0.5),
-                tex::WAVES => ((w.x * w.x * 0.45 + w.y * w.y + w.z * w.z * 0.33).sqrt(), warp * 0.8),
+            // A sine: how many cycles of it a pixel spans, by its own run and
+            // by what bends it (noise, and the waves' two gentle ones).
+            // `turn`: where in its cycle it is by what of that a pixel shows.
+            // `lost`: how far the rest swings it, a variance in radians.
+            let sq = |x: F8| x * x;
+            let warp = warp.max(F8::zero());
+            let gain = sharp * if kind == tex::STRIPES { 2.0 } else { 0.5 };
+            let (turn, cycles, bend, lost) = match kind {
+                tex::STRIPES => (q.y, w.y, warp * 0.5 * foot.round, sq(warp * 0.62)),
+                tex::WAVES => {
+                    let (kx, kz) = (shown(w.x, 0.5), shown(w.z, 0.65));
+                    let turn = q.y + (q.x * core::f32::consts::PI).sin() * kx * 0.3 + (q.z * (core::f32::consts::PI * 1.3)).sin() * kz * 0.2;
+                    let bend = (sq(warp * 0.8 * foot.round) + w.x * w.x * 0.45 + w.z * w.z * 0.33).sqrt();
+                    (turn, w.y, bend, sq(warp * 1.95) + (one - kx * kx) * 2.47 + (one - kz * kz) * 0.89)
+                }
                 _ => {
-                    let out = F8::one() / len2(q.x, q.z).max(F8::splat(1e-6));
-                    (foot.along(V8::new(q.x * out, F8::zero(), q.z * out)), warp * 0.4)
+                    let r = len2(q.x, q.z);
+                    let out = one / r.max(F8::splat(1e-6));
+                    (r, foot.along(V8::new(q.x * out, F8::zero(), q.z * out)), warp * 0.4 * foot.round, sq(warp * 0.49))
                 }
             };
-            let bend = bend * foot.round;
             let k = shown(bend.mul_add(bend, cycles * cycles).sqrt(), 1.0);
-            if !k.gt(F8::zero()).any() {
-                return (F8::splat(0.5), one);
+            if k.ge(one).all() {
+                return eval(kind, q, n, warp, sharp);
             }
-            let (t, shade) = eval(kind, q, n, warp, sharp);
-            (over(F8::splat(0.5), t, k), shade)
+            // What bends the sine only swings it so far, and a face it does
+            // not run along (a box's top, a post about its axis) has its mean
+            // at that place in the cycle: the same sine, clamped less steeply
+            // the farther it swings (within 0.06 of its points). To 0.5
+            // only where the pixel spans its own cycles.
+            let still = shown(cycles, 1.0);
+            let slope = one / (((one / (gain * gain)) + lost.min(one) * 6.28) * (lost - 1.0).max(F8::zero()).exp()).sqrt();
+            let mean = over(F8::splat(0.5), (turn * core::f32::consts::TAU).sin().mul_add(slope, F8::splat(0.5)).saturate(), still);
+            if !k.gt(F8::zero()).any() {
+                return (mean, one);
+            }
+            (over(mean, eval(kind, q, n, warp, sharp).0, k), one)
         }
         tex::BRICKS => {
             let (u, v) = plane_uv(q, n);
@@ -918,6 +939,48 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// The mean of `kind` over a face, seen by pixels `size` wide (0: of its
+    /// points): of a level one at a height of `at`, or, for patterns around
+    /// the y axis, of a cylinder that wide (`round`).
+    fn face_mean(kind: i32, warp: f32, sharp: f32, at: f32, round: bool, size: f32) -> f32 {
+        let (mut sum, mut count) = (0.0f64, 0.0);
+        for p in strewn(3000) {
+            let (n, q) = if round {
+                let a = p.x * (core::f32::consts::TAU / 64.0);
+                let n = V8::new((a + core::f32::consts::FRAC_PI_2).sin(), F8::zero(), a.sin());
+                (n, V8::new(n.x * at, p.y, n.z * at))
+            } else {
+                (V8::splat(UP), V8::new(p.x, F8::splat(at), p.z))
+            };
+            let (warp, sharp_) = (F8::splat(warp), F8::splat(sharp));
+            let t = if size > 0.0 { seen(kind, q, n, warp, sharp_, &Foot::new(F8::splat(size), n, -n), averages(kind, sharp)).0 } else { eval(kind, q, n, warp, sharp_).0 };
+            (sum, count) = (sum + t.hsum() as f64, count + 8.0);
+        }
+        (sum / count) as f32
+    }
+
+    /// A face a pattern does not run through whole keeps the mean it has from
+    /// near by: stripes and waves on a level one, rings on a cylinder about
+    /// their axis. (They went to the pattern's own, 0.5: the top of a box
+    /// changed colour with the distance.)
+    #[test]
+    fn a_face_keeps_its_own_average() {
+        let mut wrong = Vec::new();
+        for (kind, round) in [(tex::STRIPES, false), (tex::WAVES, false), (tex::RIPPLES, true)] {
+            for (warp, sharp) in [(0.0, 1.0), (0.15, 1.0), (0.5, 0.4), (0.5, 1.0), (0.5, 4.0), (1.0, 1.0), (2.0, 1.0)] {
+                for at in [0.05, 0.25, 0.33, 0.5, 0.6, 1.4, 5.25] {
+                    let points = face_mean(kind, warp, sharp, at, round, 0.0);
+                    let far = [0.3, 1.0, 5.0, 40.0].map(|size| face_mean(kind, warp, sharp, at, round, size));
+                    println!("{:9} warp {warp} sharp {sharp} at {at}: {points:.3}, by pixels {far:.3?}", name(kind));
+                    if far.iter().any(|f| (f - points).abs() > 0.06) {
+                        wrong.push(format!("{} warp {warp} sharp {sharp} at {at}: {points:.3}, by pixels of 0.3 to 40 {far:.3?}", name(kind)));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} faces: {wrong:#?}", wrong.len());
+    }
+
     /// Up close a pattern is what it was, to the bit: its points.
     #[test]
     fn a_narrow_pixel_sees_the_points() {
@@ -962,7 +1025,8 @@ mod tests {
     /// points changed all over from one frame to the next.
     #[test]
     fn a_distant_floor_holds_still() {
-        for (kind, warp, sharp) in ALL.into_iter().filter(|p| face(p.0) == UP) {
+        // (all but the windows, which a floor has none of)
+        for (kind, warp, sharp) in ALL.into_iter().filter(|p| p.0 != tex::WINDOWS) {
             let change = |filtered: bool| {
                 let (a, b) = (floor(kind, warp, sharp, 0.0, filtered), floor(kind, warp, sharp, 0.4, filtered));
                 a.iter().zip(&b).map(|(a, b)| (a - b).abs()).sum::<f32>() / a.len() as f32

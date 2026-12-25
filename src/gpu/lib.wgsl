@@ -2484,22 +2484,41 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             return vec2f(over(mean.x, t * t * (3.0 - t - t), keep), 1.0);
         }
         case 11u, 14u, 15u: {
-            // stripes, waves, ripples: a sine, faded by the cycles a pixel spans
+            // stripes, waves, ripples: a sine, faded by the cycles a pixel
+            // spans to its mean where it is in its cycle (render/pattern.rs)
             var k = 1.0;
+            var mean_t = 0.5;
             if (far) {
+                let wp = max(warp, 0.0);
+                var gain = sharp * 0.5;
+                var turn = q.y;
                 var cycles = wa.y;
-                var bend = warp * 0.5;
-                if (kind == 14u) {
-                    cycles = sqrt(wa.x * wa.x * 0.45 + wa.y * wa.y + wa.z * wa.z * 0.33);
-                    bend = warp * 0.8;
-                } else if (kind == 15u) {
-                    let out = 1.0 / max(length(q.xz), 1e-6);
+                var bend = wp * ft.round;
+                var lost = 0.0;
+                if (kind == 11u) {
+                    gain = sharp * 2.0;
+                    bend *= 0.5;
+                    lost = wp * wp * (0.62 * 0.62);
+                } else if (kind == 14u) {
+                    let kx = shown(wa.x, 0.5);
+                    let kz = shown(wa.z, 0.65);
+                    turn += sin(q.x * PI) * kx * 0.3 + sin(q.z * (PI * 1.3)) * kz * 0.2;
+                    bend = sqrt(bend * bend * 0.64 + wa.x * wa.x * 0.45 + wa.z * wa.z * 0.33);
+                    lost = wp * wp * (1.95 * 1.95) + (1.0 - kx * kx) * 2.47 + (1.0 - kz * kz) * 0.89;
+                } else {
+                    turn = length(q.xz);
+                    let out = 1.0 / max(turn, 1e-6);
                     cycles = along(ft, vec3f(q.x * out, 0.0, q.z * out));
-                    bend = warp * 0.4;
+                    bend *= 0.4;
+                    lost = wp * wp * (0.49 * 0.49);
                 }
-                k = shown(length(vec2f(cycles, bend * ft.round)), 1.0);
-                if (k <= 0.0) {
-                    return vec2f(0.5, 1.0);
+                k = shown(length(vec2f(cycles, bend)), 1.0);
+                if (k < 1.0) {
+                    let slope = 1.0 / sqrt((1.0 / (gain * gain) + min(lost, 1.0) * 6.28) * exp(max(lost - 1.0, 0.0)));
+                    mean_t = over(0.5, clamp(sin(turn * TAU) * slope + 0.5, 0.0, 1.0), shown(cycles, 1.0));
+                    if (k <= 0.0) {
+                        return vec2f(mean_t, 1.0);
+                    }
                 }
             }
             var f = 0.0;
@@ -2515,7 +2534,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             } else {
                 t = clamp((sin((f * (warp * 0.5) + length(q.xz)) * TAU) * sharp) * 0.5 + 0.5, 0.0, 1.0);
             }
-            return vec2f(over(0.5, t, k), 1.0);
+            return vec2f(over(mean_t, t, k), 1.0);
         }
         case 12u: {
             let uv = plane_uv(q, n) * vec2f(1.0, 2.0);
