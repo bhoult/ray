@@ -891,7 +891,7 @@ pub fn build(
             Shape::Terrain(_) => 4,
             Shape::Nurbs { .. } => 5,
         };
-        let flags = o.shadow as u32 | (scene.emitter_flags.get(i).copied().unwrap_or(0) as u32) << 1;
+        let flags = o.shadow as u32 | (scene.emitter_flags.get(i).copied().unwrap_or(0) as u32) << 1 | (scene.shelters(i) as u32) << 2;
         s[at..at + 8].copy_from_slice(&[kind, o.material as u32, flags, *prog, base, f(o.step), ter_of[i], 0]);
         put3(&mut s, at + 8, o.aabb.min, 0);
         put3(&mut s, at + 12, o.aabb.max, 0);

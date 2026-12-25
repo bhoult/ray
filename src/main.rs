@@ -508,7 +508,7 @@ fn run_args() -> Result<(), String> {
     if std::env::var_os("RAY_BENCH_SLICED").is_some() {
         r.stop = Some(Default::default());
     }
-    let mut waves = render::Waves { time: args.time, wave_time: args.time * scene.wave_speed, ripples: Vec::new() };
+    let mut waves = render::Waves { time: args.time, wave_time: args.time * scene.wave_speed, ripples: Vec::new(), rain: render::weather::Clock::at(args.time as f64) };
     if let Ok(v) = std::env::var("RAY_TEST_RIPPLES") {
         for r in v.split(';') {
             let c: Vec<f32> = r.split(',').filter_map(|c| c.trim().parse().ok()).collect();

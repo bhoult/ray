@@ -287,18 +287,19 @@ fn menger_entry(xf: &crate::scene::sdf::Xf, k: [f64; 3], e: &mut [f32]) {
     }
 }
 
-/// The water's motion at a moment: the clock its ripples are timed by (and
-/// the rain, weather.rs), the clock its waves drift by (0 holds them still),
-/// and the ripples spreading from where things moved through the surface.
+/// The water's motion at a moment: the clock its ripples are timed by, the
+/// clock its waves drift by (0 holds them still), and the ripples spreading
+/// from where things moved through the surface; and the rain's clock.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Waves {
     pub time: f32,
     pub wave_time: f32,
     pub ripples: Vec<Ripple>,
+    pub rain: weather::Clock,
 }
 
 /// Still water.
-pub const STILL: &Waves = &Waves { time: 0.0, wave_time: 0.0, ripples: Vec::new() };
+pub const STILL: &Waves = &Waves { time: 0.0, wave_time: 0.0, ripples: Vec::new(), rain: weather::Clock { t: 0.0, round: 0 } };
 
 /// A ring spreading over the water from (`x`, `z`), started at time `t0`,
 /// `amp` metres high at first.
@@ -830,7 +831,7 @@ fn gpu_params(ctx: &Ctx, lay: &gpu::codegen::Layout, tables: &[u32], base: u32, 
     // (the haze as the render settings make it)
     w.extend([e.haze_col.x.to_bits(), e.haze_col.y.to_bits(), e.haze_col.z.to_bits(), (e.haze * s.haze_strength.max(0.0)).to_bits()]);
     w.extend([e.haze_top.to_bits(), s.haze_detail.clamp(1, shade::HAZE_DETAIL_MAX), s.haze_contrast.to_bits(), ctx.scene.water_mat.map_or(u32::MAX, u32::from)]);
-    w.extend([e.wet.to_bits(), e.rain.to_bits(), 0, 0]);
+    w.extend([e.wet.to_bits(), e.rain.to_bits(), wv.rain.t.to_bits(), wv.rain.round as u32]);
     // each fractal object's detail this frame (lib.wgsl obj_lod), and its
     // anchor table: the header (whether it has one now) and the table
     // (`patch`: a pass's later slices find them in the buffer already)

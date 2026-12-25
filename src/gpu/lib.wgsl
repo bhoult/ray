@@ -55,7 +55,7 @@ struct Frame {
     /// the material of the scene's own water (foam is only on it)
     water_mat: u32,
     /// how wet the ground is, how hard it rains (scene/mod.rs Env)
-    wet: f32, rain: f32, spare1: u32, spare2: u32,
+    wet: f32, rain: f32, rain_time: f32, rain_round: i32,
 }
 
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -1464,7 +1464,7 @@ fn shadow_object(i: u32, r: Ray, limit: f32, soft: bool, k: f32, vis: ptr<functi
 
 /// Visibility 0..1 along a ray up to `tmax`; `skip` is an object to ignore.
 fn shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i32) -> f32 {
-    let v = solid_shadow(o, od, d, tmax, soft, k, skip, true);
+    let v = solid_shadow(o, od, d, tmax, soft, k, skip, false);
     // clouds on the way dim it
     if (F.n_volumes == 0u || v <= 0.0) {
         return v;
@@ -1472,14 +1472,15 @@ fn shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i3
     return v * cloud_transmittance(o, d, tmax);
 }
 
-/// `shadow` but for the clouds on the way (no shelter from the rain), and
-/// without `ground` for terrain too (render/trace.rs solid_shadow).
-fn solid_shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i32, ground: bool) -> f32 {
+/// `shadow` but for the clouds on the way; with `roofs`, by what keeps the
+/// rain off (obj_flags 4) in place of what casts a shadow (render/trace.rs).
+fn solid_shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, skip: i32, roofs: bool) -> f32 {
+    let by = select(1u, 4u, roofs);
     let r = make_ray(o, od, d, -1);
     var vis = 1.0;
     for (var q = 0u; q < F.n_unbounded; q++) {
         let i = u(F.off_unbounded + q);
-        if ((obj_flags(i) & 1u) == 0u || i32(i) == skip) {
+        if ((obj_flags(i) & by) == 0u || i32(i) == skip) {
             continue;
         }
         if (shadow_object(i, r, tmax, soft, k, &vis)) {
@@ -1506,7 +1507,7 @@ fn solid_shadow(o: vec3f, od: vec3f, d: vec3f, tmax: f32, soft: bool, k: f32, sk
             if (count > 0u) {
                 for (var c = 0u; c < count; c++) {
                     let i = u(F.off_items + index + c);
-                    if ((obj_flags(i) & 1u) == 0u || i32(i) == skip) {
+                    if ((obj_flags(i) & by) == 0u || i32(i) == skip) {
                         continue;
                     }
                     if (shadow_object(i, r, tmax, soft, k, &vis)) {
@@ -2063,6 +2064,10 @@ fn sky(d: vec3f, disk: bool) -> vec3f {
         return vec3f(0.0);
     }
     if (on(F_STARS)) {
+        if (HAS_RAIN) {
+            // (behind the rain's clouds: scene/mod.rs Env::shut)
+            return mix(stars(d), NIGHT_HOR, ease(F.rain * (1.0 / 0.55)));
+        }
         return stars(d);
     }
     // with the sun low, the horizon keeps its colour on the sun's side and
@@ -3159,6 +3164,8 @@ const DROP_SEED: u32 = 0x7ed55d16u;
 /// how far a drop drifts along x and z for each metre it falls
 const SLANT = vec2f(0.07, 0.03);
 const FALL = 8.0;
+/// Seconds in a round of the rain's clock (weather.rs Clock).
+const ROUND = 3060.0;
 const STREAK = 0.17;
 /// cycles a metre of the film's coarsest unevenness
 const FILM = 2.0;
@@ -3257,10 +3264,14 @@ fn rings(x: f32, z: f32, foot: f32) -> vec3f {
         let c = floor(q - 0.5) + vec2f(f32(k & 1u), f32((k >> 1u) & 1u));
         var h = rain_cell(c.x, c.y, RING_SEED + layer);
         let period = unit(h) * 0.5 + 0.5;
-        let at = F.time / period + unit(lowbias(h ^ 1u));
+        // (the rounds of the clock before this one: weather.rs rings)
+        let each = ROUND / period;
+        let over = fract(each) * f32(F.rain_round);
+        let past = u32(each) * bitcast<u32>(F.rain_round) + fi(floor(over));
+        let at = F.rain_time / period + (unit(lowbias(h ^ 1u)) + fract(over));
         let nth = floor(at);
         let age = (at - nth) * period;
-        h = lowbias(h ^ (fi(nth) * 0x2c1b3c6du));
+        h = lowbias(h ^ ((fi(nth) + past) * 0x2c1b3c6du));
         if (unit(h) >= 0.12 + 0.88 * F.rain || age >= 0.42) {
             continue;
         }
@@ -3284,7 +3295,7 @@ const CELLS = 16u;
 
 /// The length of its line (in drops) the ray is at after `t` metres.
 fn rain_line(r: Ray, t: f32, length: f32, h0: f32) -> f32 {
-    return (r.d.y * t + r.o.y + FALL * F.time) * (1.0 / length) + h0 * 64.0;
+    return (r.d.y * t + r.o.y + FALL * F.rain_time) * (1.0 / length) + h0 * 64.0;
 }
 
 /// How a drop scatters light by the cosine to it (lamps are far brighter
@@ -3293,10 +3304,14 @@ fn drop_lobe(c: f32) -> f32 {
     return (hg(0.6, c) * 0.7 + hg(-0.3, c) * 0.3) * 0.75;
 }
 
-/// The rain between the camera and what the ray meets after `t` metres: how
-/// much of what lies behind it hides, and how far off the strongest streak is
-/// (weather.rs falling; render_sample sends the ray up).
-fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
+/// Of each grid, the streaks on the ray: how much they hide, how strong the
+/// strongest is and how far off (all 0: none to see).
+var<private> BANDS: array<vec3f, 4>;
+
+/// The rain on the ray up to what it meets after `t` metres, into BANDS; the
+/// path is `run` long before it, and spread by `spread` (weather.rs falling;
+/// render_sample sends the rays up).
+fn falling(r: Ray, t: f32, cone: f32, run: f32, spread: f32) {
     let o = r.o.xz + r.o.y * SLANT;
     let d = r.d.xz + r.d.y * SLANT;
     let inv2 = 1.0 / max(dot(d, d), 1e-6);
@@ -3304,18 +3319,20 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
     let id = 1.0 / select(d, vec2f(1e-6), abs(d) < vec2f(1e-6));
     let ahead = d >= vec2f(0.0);
     let often = sqrt(F.rain) * 0.9;
-    var hidden = 0.0;
-    var most = 0.0;
-    var most_at = 0.0;
     for (var g = 0u; g < 4u; g++) {
+        BANDS[g] = vec3f(0.0);
+        var hidden = 0.0;
+        var most = 0.0;
+        var most_at = 0.0;
         let grid = GRIDS[g];
         let size = grid.x;
         let length = grid.y;
         let radius = DROPS[g];
-        let a = max(grid.z, 0.0);
-        let b = min(grid.w, t);
+        let past = u32(round(FALL * ROUND / length)) * bitcast<u32>(F.rain_round);
+        let a = max(grid.z - run, 0.0);
+        let b = min(grid.w - run, t);
         if (b <= a) {
-            break;
+            continue;
         }
         var c = floor((d * a + o) * (1.0 / size));
         var next = ((c + select(vec2f(0.0), vec2f(1.0), ahead)) * size - o) * id;
@@ -3329,23 +3346,23 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
             // the drop the ray is level with in the middle of the cell, then
             // the one where it passes that one's line
             var nth = floor(rain_line(r, (enter + leave) * 0.5, length, h0));
-            var hn = lowbias(h ^ (fi(nth) * 0x2c1b3c6du));
+            var hn = lowbias(h ^ ((fi(nth) + past) * 0x2c1b3c6du));
             var x = (c + vec2f(unit(lowbias(hn ^ 1u)), unit(lowbias(hn ^ 2u)))) * size - o;
             let level = floor(rain_line(r, dot(x, d) * inv2, length, h0));
             if (level != nth) {
                 nth = level;
-                hn = lowbias(h ^ (fi(nth) * 0x2c1b3c6du));
+                hn = lowbias(h ^ ((fi(nth) + past) * 0x2c1b3c6du));
                 x = (c + vec2f(unit(lowbias(hn ^ 1u)), unit(lowbias(hn ^ 2u)))) * size - o;
             }
             let at = dot(x, d) * inv2;
-            let wide = max(at * cone * 0.62, radius);
+            let wide = max(((run + at) * cone + spread * at) * 0.62, radius);
             let u = abs(x.x * d.y - x.y * d.x) * across / wide;
             if (u < 3.4 && unit(hn) < often && at > a && at < b) {
                 let along = (rain_line(r, at, length, h0) - nth - 0.5) * (length / streak);
                 let ends = max(1.0 - abs(along * 2.0), 0.0);
-                var near = ease((at - grid.z) * (3.0 / grid.z));
+                var near = ease((run + at - grid.z) * (3.0 / grid.z));
                 if (g == 3u) {
-                    near *= ease((grid.w - at) * (2.0 / grid.w));
+                    near *= ease((grid.w - run - at) * (2.0 / grid.w));
                 }
                 let v = exp2(u * u * -1.2) * select(1.0, 0.6, g == 0u) * (radius / wide) * min(ends * 2.2, 1.0) * near;
                 hidden += v * (1.0 - hidden);
@@ -3366,8 +3383,10 @@ fn falling(r: Ray, t: f32, cone: f32) -> vec2f {
                 next.y += by.y;
             }
         }
+        if (most > 0.004) {
+            BANDS[g] = vec3f(hidden, most, most_at);
+        }
     }
-    return select(vec2f(hidden * 0.45, most_at), vec2f(0.0), most <= 0.004);
 }
 
 /// The light the drops at `q` send back along `d` (weather.rs falling).
@@ -3862,6 +3881,8 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
     var wide = 0.0;
     var pend_run = 0.0;
     var pend_wide = 0.0;
+    // the path only went through things so far (render/shade.rs Path.straight)
+    var straight = true;
     let pt = mode() == M_PATH;
     let dbg = mode() >= M_NORMALS;
     // what the path had gathered before this bounce, and whether it had
@@ -3896,19 +3917,22 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             sf = surface(ray, hit, cone);
         }
         // the weather: a ray up from what rain can wet, and from the rain a
-        // pixel shows (in a loop: each call of a shadow is the whole scene's
-        // distance once more, and the shader's build as much longer)
-        var fall = vec2f(0.0);
+        // pixel shows, one for each grid of it (in a loop: each call of a
+        // shadow is the whole scene's distance once more, and the shader's
+        // build as much longer)
+        var fall = vec3f(0.0);
         if (HAS_WET || HAS_RAIN) {
-            if (HAS_RAIN && F.rain > 0.0 && !dbg && !simple_ray && bounce == 0u && !path.medium) {
-                fall = falling(ray, hit.t, cone);
+            let rains = HAS_RAIN && F.rain > 0.0 && !dbg && !simple_ray && straight && !path.medium;
+            if (rains) {
+                falling(ray, hit.t, cone, run, wide);
             }
             let wets = HAS_WET && need_surface && WETS > 0.0;
             var noise = vec4f(0.0);
-            for (var k = 0u; k < 2u; k++) {
-                var from_o = ray.o + ray.d * fall.y;
-                var from_d = ray.od + ray.d * fall.y;
+            for (var k = 0u; k < select(1u, 5u, rains); k++) {
+                var from_o = ray.o;
+                var from_d = ray.od;
                 var lean = vec2f(0.0);
+                var band = vec3f(0.0);
                 if (k == 0u) {
                     if (!wets) {
                         continue;
@@ -3918,14 +3942,26 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                     let off = PLAIN * select(hit.t * 2.0e-5 + 1.0e-3, 0.02, sf.terrain);
                     from_o = sf.p + off;
                     from_d = sf.dp + off;
-                } else if (fall.x <= 0.0) {
-                    continue;
+                } else {
+                    band = BANDS[k - 1u];
+                    if (band.y <= 0.0) {
+                        continue;
+                    }
+                    from_o += ray.d * band.z;
+                    from_d += ray.d * band.z;
                 }
                 let up = normalize(vec3f(lean.x - SLANT.x, 1.0, lean.y - SLANT.y));
-                let open = solid_shadow(from_o, from_d, up, BIG, false, 1.0, -1, false);
-                if (k == 1u) {
-                    fall.x = select(0.0, fall.x, open > 0.0);
-                } else if (open > 0.0) {
+                let open = solid_shadow(from_o, from_d, up, BIG, false, 1.0, -1, true);
+                if (open <= 0.0) {
+                    continue;
+                }
+                if (k > 0u) {
+                    fall.x += band.x * (1.0 - fall.x);
+                    if (band.y > fall.y) {
+                        fall.y = band.y;
+                        fall.z = band.z;
+                    }
+                } else {
                     soak(&sf, noise, open, ray.d, (RUN + hit.t) * cone);
                 }
             }
@@ -3974,10 +4010,11 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
             col += pend_w * c;
             continue;
         }
-        // the rain between the camera and what it sees
+        // the rain between the camera and what it sees, through glass too
         if (HAS_RAIN && fall.x > 0.0) {
-            col += path.thr * rain_light(path.ray.o + path.ray.d * fall.y, path.ray.d) * fall.x;
-            path.thr *= 1.0 - fall.x;
+            let hides = fall.x * 0.45;
+            col += path.thr * rain_light(path.ray.o + path.ray.d * fall.z, path.ray.d) * hides;
+            path.thr *= 1.0 - hides;
         }
         // the clouds between the ray's origin and what it hit
         if (F.n_volumes > 0u) {
@@ -4081,6 +4118,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
         var w = vec3f(0.0);
         var inside = path.ray.inside;
         var keep = false;
+        var passed = false;
         // a rough surface scatters the ray about the mirror (or refracted)
         // direction in both modes (render/shade.rs)
         let cdir = cosine_dir(nf, rnd(), rnd());
@@ -4108,6 +4146,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                     new_o = below;
                     new_od = below_d;
                     cross_medium(&path, entering, sf, hit.obj, &inside);
+                    passed = true;
                 }
                 reflected = reflected || mirror;
             }
@@ -4135,6 +4174,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
                 new_o = below;
                 new_od = below_d;
                 cross_medium(&path, entering, sf, hit.obj, &inside);
+                passed = true;
             }
             w = vec3f(select((1.0 - fr) * sf.trans, 1.0, tir));
             keep = true;
@@ -4160,6 +4200,7 @@ fn render_sample(o: vec3f, d: vec3f, cone: f32) -> Sample {
         bounce += 1u;
         path.alive = keep;
         path.ray = make_ray(new_o, new_od, new_d, inside);
+        straight = straight && passed;
         run = run_here;
         wide = scatter + spread * turn;
     }

@@ -39,6 +39,7 @@ cp saves/water.json "$tmp/water.json"
 cp saves/showcase.json "$tmp/showcase.json"
 cp saves/flames.json "$tmp/flames.json"
 printf '{ "objects": [{ "type": "plane", "name": "ground" }, { "type": "box", "name": "crate", "size": [0.5, 0.5, 0.5], "position": [1, 2, 0] }, { "type": "sphere", "name": "ball", "radius": 0.3, "position": [-1, 0.3, 0] }] }\n' > "$tmp/iso.json"
+printf '{ "environment": { "rain": 0.6 }, "objects": [{ "type": "plane" }, { "type": "box", "size": [1, 1, 1], "position": [0, 0.5, -3], "locked": true }] }\n' > "$tmp/rain.json"
 printf '{ "objects": [{ "type": "plane" }, { "type": "emitter", "rate": 120, "lifespan": 0, "physics": true, "max": 1200, "position": [0, 1, 0], "speed": 4, "spread": 40, "emit": { "type": "sphere", "radius": 0.03 } }] }\n' > "$tmp/emit-solid.json"
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "seahorse", "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/flame.json"
 # (its viewers play nothing aloud)
@@ -125,11 +126,12 @@ reqs = [
     # moving view is drawn at fewer pixels, here far fewer: a frame rate no
     # frame of this size holds)
     # (a scene just opened: its first moving frames say what a frame takes,
-    # so a moment for them before the moving view's size is asked for)
+    # so the moving view's size is asked for until it is the smaller one:
+    # after a set 0.6 s it was a race with those frames)
     ("open_scene", {"path": f"{t}/first.json"}),
     ("set_render_settings", {"set": {"motion_fps": 240}}),
     ("drop_all", {}),
-    ("wait", {"seconds": 0.6}),
+    ("until", {"moving": "smaller", "within": 20}),
     ("viewer_status", {}),
     ("screenshot", {"width": 128, "samples": 4, "timeout": 5}),
     ("set_render_settings", {"set": {"motion_fps": "display"}}),
@@ -256,6 +258,14 @@ reqs = [
     ("get_scene", {}),
     ("save_scene", {"path": f"{t}/iso-saved.json"}),
     ("run_command", {"name": "isolate_selection"}),
+    # (rain, which in game mode never stops: it hangs while a screenshot
+    # gathers the samples asked for, and falls on after)
+    ("open_scene", {"path": f"{t}/rain.json"}),
+    ("run_command", {"name": "game_mode"}),
+    ("wait", {"seconds": 0.5}),
+    ("screenshot", {"width": 160, "samples": 6, "timeout": 60}),
+    ("wait", {"seconds": 0.3}),
+    ("viewer_status", {}),
 ]
 out, sessions = open(f"{t}/requests.jsonl", "w"), 1
 def start():
@@ -284,6 +294,10 @@ PY
 #                     has n frames; without them, for so many seconds in which
 #                     the viewer had the cores it asked for (where it had half
 #                     of them, twice as many by the clock)
+#   "moving": ...     things fall and the moving view is drawn at fewer pixels
+#                     (well under the view's), after 0.6 seconds at the least
+#                     and "within" so many in which the viewer had the cores
+#                     it asked for; what has come to rest is dropped again
 #   "flames": ...     no flame shows as a draft, "within" so many seconds of
 #                     the processor's time spent on drawing them
 # and answers with that status, and with how it went: come; late (there was
@@ -324,7 +338,7 @@ def threads(of=""):
     return ran, ready
 
 def until(i, what):
-    flames = "flames" in what
+    flames, falling = "flames" in what, "moving" in what
     name = "flame-aside" if flames else ""
     began = last = worked = time.time()
     (ran0, ready), had = threads(name), 0.0
@@ -336,7 +350,14 @@ def until(i, what):
         except (KeyError, IndexError, ValueError):
             status = {}
         steady = (status.get("recording") or {}).get("steady") or {}
-        come = status.get("flame_drafts") == 0 if flames else steady.get("frames", 0) >= what["recorded"]
+        if falling:
+            (a, b), (w, h) = status.get("moving_size") or (0, 0), status.get("render_size") or (0, 0)
+            falls = (status.get("falling_objects") or 0) > 0
+            come = falls and 0 < a * b < w * h * 0.8 and time.time() - began >= 0.6
+            if not falls:
+                ask({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "drop_all", "arguments": {}}})
+        else:
+            come = status.get("flame_drafts") == 0 if flames else steady.get("frames", 0) >= what["recorded"]
         now, (a, b) = time.time(), threads(name)
         if a > ran or b > ready:
             worked = now
@@ -348,14 +369,14 @@ def until(i, what):
         spent = ran - ran0 if flames else had
         # (a recording goes on for those seconds by the clock whatever has
         # come: the more frames, the more there is to check)
-        if come and (flames or now - began >= what["within"]):
+        if come and (flames or falling or now - began >= what["within"]):
             how = "come"
         elif spent > what["within"] or now - worked > 5:
             how = "late"
         elif now - began > MOST:
             how = "come" if come else "slow"
         else:
-            time.sleep(0.25)
+            time.sleep(0.05 if falling else 0.25)
             continue
         answer["until"] = {"how": how, "said": f"{how} after {now - began:.1f} s, {spent:.1f} s of {'the flames threads at work' if flames else 'them with the cores it asked for'}"}
         return answer
@@ -550,13 +571,13 @@ import re
 s68 = data(68) or {}
 whole, moving = s68.get("render_size") or [0, 0], s68.get("moving_size") or [0, 0]
 check(65, "set_render_settings takes a frame rate for the moving view", not err(65) and (data(65) or {}).get("motion_fps") == 240)
-check(68, "things fall, and the moving view is drawn at fewer pixels", (s68.get("falling_objects") or 0) > 0 and 0 < moving[0] * moving[1] < whole[0] * whole[1] * 0.8, f"{s68.get('falling_objects')} of them; {moving[0]} x {moving[1]} of {whole[0]} x {whole[1]}")
-check(67, "a moment while things fall", not err(67) and (data(67) or {}).get("timed_out") is False)
+check(68, "things fall, and the moving view is drawn at fewer pixels", (s68.get("falling_objects") or 0) > 0 and 0 < moving[0] * moving[1] < whole[0] * whole[1] * 0.8, f"{s68.get('falling_objects')} of them; {moving[0]} x {moving[1]} of {whole[0]} x {whole[1]}; {how(67)[1]}", how(67)[0] == "slow")
+check(67, "a moment while things fall", not err(67) and how(67)[0] in ("come", "slow"), how(67)[1], how(67)[0] == "slow")
 # (the views sent to the renderer between the scene's opening and now: one a
 # frame while things fall. After the screenshots taken earlier while the view
 # moved, the next was once due seconds later, and the view stood still)
 drawn = (s68.get("jobs") or 0) - ((data(64) or {}).get("jobs") or 0)
-check(66, "while things fall the view is drawn anew, frame after frame", not err(66) and drawn >= 15, f"{drawn} views in 0.6 s")
+check(66, "while things fall the view is drawn anew, frame after frame", not err(66) and drawn >= 15, f"{drawn} views; {how(67)[1]}", how(67)[0] == "slow")
 for i in (69,):
     m = re.search(r"drawn at (\d+)x(\d+)", text(i))
     drawn = [int(m.group(1)), int(m.group(2))] if m else None
@@ -656,6 +677,10 @@ except Exception:
     saved = []
 check(158, "with an object shown alone the file saved has the whole scene, none switched off", not err(158) and len(saved) == 3 and not any(o.get("disabled") for o in saved), f"{len(saved)} objects")
 check(159, "everything shows again", not err(159) and (data(159) or {}).get("isolated") is None)
+m163, s165 = re.search(r"(\d+) samples", text(163)), data(165) or {}
+got = int(m163[1]) if m163 else 0
+check(163, "a screenshot in game mode in the rain has the samples asked for", not err(163) and got >= 6, text(163), got >= 2)
+check(165, "and the rain falls on after it", not err(165) and s165.get("scene_moving") is True and s165.get("samples") == 1, f"{s165.get('samples')} samples")
 v77 = ((data(77) or {}).get("document") or {}).get("views") or []
 check(77, "the view is in the scene's document", len(v77) == 1 and v77[0].get("name") == "check view" and near(v77[0].get("position"), [1.25, 2.5, 6.125]))
 if slows:

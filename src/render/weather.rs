@@ -30,6 +30,32 @@ const SLANT: (f32, f32) = (0.07, 0.03);
 const FALL: f32 = 8.0;
 const STREAK: f32 = 0.17;
 
+/// The way up the drops come down.
+pub const UP: Vec3 = Vec3::new(-SLANT.0, 1.0, -SLANT.1);
+
+/// Seconds in a round of the rain's clock: every grid's drops fall a whole
+/// number of their lines' lengths in it (GRIDS).
+const ROUND: f64 = 3060.0;
+
+/// The rain's clock: seconds into a round, and which round. An f32 of
+/// seconds steps by 8 ms (6 cm of a drop's fall) after a day and by 60 ms
+/// after a week; this one by a quarter of a millisecond at the most, and
+/// neither a drop nor a ring jumps from one round to the next (`falling`,
+/// `rings`: what they draw by chance goes by the drops counted over all the
+/// rounds).
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Clock {
+    pub t: f32,
+    pub round: i32,
+}
+
+impl Clock {
+    pub fn at(seconds: f64) -> Clock {
+        let round = (seconds / ROUND).floor().max(0.0);
+        Clock { t: (seconds - round * ROUND) as f32, round: round as i32 }
+    }
+}
+
 /// Cycles a metre of the film's coarsest unevenness.
 const FILM: f32 = 2.0;
 
@@ -88,7 +114,7 @@ pub fn soak(ctx: &Ctx, regs: &mut Regs, lanes: M8, g: &Ground, albedo: &mut V8, 
     let (_, bx, bz) = noised8(x * 11.0 + 0.5, z * 11.0 + 0.5, seed);
     let to = V8::new(ax * 0.05 + bx * 0.035 - SLANT.0, F8::one(), az * 0.05 + bz * 0.035 - SLANT.1).normalize();
     let off = F8::select(g.terrain, F8::splat(0.02), g.t.mul_add(F8::splat(2.0e-5), F8::splat(1.0e-3)));
-    let open = trace::solid_shadow(ctx, regs, g.up.mul_add(off, g.p), g.up.mul_add(off, g.dp), to, F8::splat(BIG), lanes, false, 1.0, -1, false);
+    let open = trace::solid_shadow(ctx, regs, g.up.mul_add(off, g.p), g.up.mul_add(off, g.dp), to, F8::splat(BIG), lanes, false, 1.0, -1, true);
     let lanes = lanes & open.gt(F8::zero());
     if lanes.none() {
         return;
@@ -149,7 +175,7 @@ pub fn soak(ctx: &Ctx, regs: &mut Regs, lanes: M8, g: &Ground, albedo: &mut V8, 
     let mut standing = F8::zero();
     let mut flat = V8::new(F8::zero(), F8::one(), F8::zero());
     if env.rain > 0.0 {
-        let (rx, rz, lost) = rings(ctx.waves.time, env.rain, x, z, g.foot, lanes);
+        let (rx, rz, lost) = rings(ctx.waves.rain, env.rain, x, z, g.foot, lanes);
         (sx, sz) = (sx - rx * damp * 0.35, sz - rz * damp * 0.35);
         flat = V8::new(-rx, F8::one(), -rz);
         // (rings too small to see: a mirror no more)
@@ -167,11 +193,11 @@ pub fn soak(ctx: &Ctx, regs: &mut Regs, lanes: M8, g: &Ground, albedo: &mut V8, 
 }
 
 /// The slope (dh/dx, dh/dz) of the rings drops leave at (x, z) on standing
-/// water at `time`, by how hard it rains; and how much of them is too small
+/// water at a time, by how hard it rains; and how much of them is too small
 /// for a pixel of `foot` metres (0 to 1). Two layers of cells, a drop in each
 /// now and then; a ring is gone before it is wider than the four cells about
 /// a point show.
-pub fn rings(time: f32, rain: f32, x: F8, z: F8, foot: F8, lanes: M8) -> (F8, F8, F8) {
+pub fn rings(time: Clock, rain: f32, x: F8, z: F8, foot: F8, lanes: M8) -> (F8, F8, F8) {
     let shown = (F8::splat(1.6) - foot * 70.0).clamp(0.0, 1.0);
     let lost = F8::one() - shown;
     let (mut sx, mut sz) = (F8::zero(), F8::zero());
@@ -188,10 +214,15 @@ pub fn rings(time: f32, rain: f32, x: F8, z: F8, foot: F8, lanes: M8) -> (F8, F8
             let (cx, cz) = (bx + (k & 1) as f32, bz + (k >> 1) as f32);
             let h = cell(cx, cz, RING_SEED + layer as i32);
             let period = unit(h).mul_add(F8::splat(0.5), F8::splat(0.5));
-            let at = F8::splat(time) / period + unit(lowbias(h ^ I8::splat(1)));
+            // (the rounds before this one: the drops that fell in them, and
+            // the part of the next one's time they ended in)
+            let each = F8::splat(ROUND as f32) / period;
+            let over = (each - each.floor()) * time.round as f32;
+            let before = each.floor().to_i8().mul_lo(I8::splat(time.round)) + over.floor().to_i8();
+            let at = F8::splat(time.t) / period + (unit(lowbias(h ^ I8::splat(1))) + (over - over.floor()));
             let nth = at.floor();
             let age = (at - nth) * period;
-            let h = lowbias(h ^ nth.to_i8().mul_lo(I8::splat(0x2c1b_3c6d)));
+            let h = lowbias(h ^ (nth.to_i8() + before).mul_lo(I8::splat(0x2c1b_3c6d)));
             let (h1, h2) = (lowbias(h ^ I8::splat(2)), lowbias(h ^ I8::splat(3)));
             let falls = unit(h).lt(F8::splat(0.12 + 0.88 * rain)) & age.lt(F8::splat(LIFE));
             if falls.none() {
@@ -233,11 +264,16 @@ const CELLS: usize = 16;
 /// Each drop is a line as long as it falls in a sixtieth of a second, in the
 /// world: it hangs there, near ones pass faster than far ones, and it is
 /// hidden by what is nearer. It is never thinner than a pixel, only fainter,
-/// so one sample a pixel draws whole lines. Under a roof there are none (one
-/// ray up from the strongest streak a pixel shows).
+/// so one sample a pixel draws whole lines. Under a roof there are none: a
+/// ray up from the strongest streak a pixel shows of each grid, so those
+/// under a porch go and leave the ones beyond it.
+///
+/// The ray may be one that glass or water let through: `Ray::run` is how far
+/// the path came before it, and the grids go by the whole way, so each of
+/// its parts has its own stretch of them.
 pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f32) -> (V8, F8) {
     let env = ctx.env;
-    let time = ctx.waves.time;
+    let time = ctx.waves.rain;
     // in coordinates that lean with the rain, the drops fall upright
     let (ox, oz) = (ray.o.y.mul_add(F8::splat(SLANT.0), ray.o.x), ray.o.y.mul_add(F8::splat(SLANT.1), ray.o.z));
     let (dx, dz) = (ray.d.y.mul_add(F8::splat(SLANT.0), ray.d.x), ray.d.y.mul_add(F8::splat(SLANT.1), ray.d.z));
@@ -248,10 +284,12 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
     let (idx, idz) = (F8::one() / F8::select(dx.abs().lt(tiny), tiny, dx), F8::one() / F8::select(dz.abs().lt(tiny), tiny, dz));
     let (px, pz) = (dx.ge(F8::zero()), dz.ge(F8::zero()));
     let often = env.rain.sqrt() * 0.9;
-    let mut hidden = F8::zero();
-    let (mut most, mut most_at) = (F8::zero(), F8::zero());
+    // of each grid: how much its streaks hide, the strongest and where it is
+    let mut bands = [(F8::zero(), F8::zero(), F8::zero()); GRIDS.len()];
     for (g, (size, length, from, to, radius)) in GRIDS.into_iter().enumerate() {
-        // (the ray may come from a window the camera looks through)
+        let (hidden, most, most_at) = &mut bands[g];
+        let fallen = (FALL as f64 * ROUND / length as f64).round() as i32;
+        let before = I8::splat(fallen.wrapping_mul(time.round));
         let a = (F8::splat(from) - ray.run).max(F8::zero());
         let b = (F8::splat(to) - ray.run).min(t);
         let mut on = lanes & b.gt(a);
@@ -274,9 +312,9 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
             let h0 = unit(h);
             // which of the line's drops: the one the ray is level with in the
             // middle of the cell, then where it passes that one's line
-            let line = |t: F8| (ray.d.y.mul_add(t, ray.o.y) + FALL * time) * (1.0 / length) + h0 * 64.0;
+            let line = |t: F8| (ray.d.y.mul_add(t, ray.o.y) + FALL * time.t) * (1.0 / length) + h0 * 64.0;
             let pass = |nth: F8| {
-                let h = lowbias(h ^ nth.to_i8().mul_lo(I8::splat(0x2c1b_3c6d)));
+                let h = lowbias(h ^ (nth.to_i8() + before).mul_lo(I8::splat(0x2c1b_3c6d)));
                 let x = (cx + unit(lowbias(h ^ I8::splat(1)))) * size - ox;
                 let z = (cz + unit(lowbias(h ^ I8::splat(2)))) * size - oz;
                 (h, x, z, x.mul_add(dx, z * dz) * inv2)
@@ -289,7 +327,7 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
             }
             let (h, x, z, at) = drop;
             // (a pixel's width there, along the ray's way so far too)
-            let wide = ((ray.run + at) * cone * 0.62).max(F8::splat(radius));
+            let wide = (((ray.run + at) * cone + ray.wide * at) * 0.62).max(F8::splat(radius));
             let u = (x * dz - z * dx).abs() * across / wide;
             let falls = on & unit(h).lt(F8::splat(often)) & at.gt(a) & at.lt(b) & u.lt(F8::splat(3.4));
             if falls.any() {
@@ -299,10 +337,10 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
                 let near = ease((ray.run + at - from) * (3.0 / from)) * if g == GRIDS.len() - 1 { ease((F8::splat(to) - ray.run - at) * (2.0 / to)) } else { F8::one() };
                 let v = (u * u * -1.2).exp2() * if g == 0 { 0.6 } else { 1.0 } * (F8::splat(radius) / wide) * (ends * 2.2).min(F8::one()) * near;
                 let v = v.and(falls);
-                hidden = hidden + v * (F8::one() - hidden);
-                let more = v.gt(most);
-                most = F8::select(more, v, most);
-                most_at = F8::select(more, at, most_at);
+                *hidden = *hidden + v * (F8::one() - *hidden);
+                let more = v.gt(*most);
+                *most = F8::select(more, v, *most);
+                *most_at = F8::select(more, at, *most_at);
             }
             // on to the next cell
             on &= leave.lt(b);
@@ -317,17 +355,26 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
             tz = F8::select(by_x, tz, tz + stz);
         }
     }
-    let some = lanes & most.gt(F8::splat(0.004));
+    let up = V8::splat(UP.normalize());
+    let mut hidden = F8::zero();
+    let (mut most, mut most_at) = (F8::zero(), F8::zero());
+    for (hides, strongest, at) in bands {
+        let some = lanes & strongest.gt(F8::splat(0.004));
+        if some.none() {
+            continue;
+        }
+        let open = trace::solid_shadow(ctx, regs, V8::at(ray.o, ray.d, at), V8::at(ray.od, ray.d, at), up, F8::splat(BIG), some, false, 1.0, -1, true);
+        let some = some & open.gt(F8::zero());
+        hidden += hides.and(some) * (F8::one() - hidden);
+        let more = some & strongest.gt(most);
+        most = F8::select(more, strongest, most);
+        most_at = F8::select(more, at, most_at);
+    }
+    let some = most.gt(F8::zero());
     if some.none() {
         return (V8::zero(), F8::one());
     }
     let q = V8::at(ray.o, ray.d, most_at);
-    let up = V8::splat(Vec3::new(-SLANT.0, 1.0, -SLANT.1).normalize());
-    let open = trace::solid_shadow(ctx, regs, q, V8::at(ray.od, ray.d, most_at), up, F8::splat(BIG), some, false, 1.0, -1, false);
-    let some = some & open.gt(F8::zero());
-    if some.none() {
-        return (V8::zero(), F8::one());
-    }
     // a drop shows what is about it, bent: the sky mostly; the sun and
     // lamps bright when they are behind it
     let sky = match env.sky {
@@ -362,6 +409,7 @@ pub fn falling(ctx: &Ctx, regs: &mut Regs, ray: &Ray, t: F8, lanes: M8, cone: f3
 
 #[cfg(test)]
 mod tests {
+    use super::Clock;
     use crate::camera::Camera;
     use crate::gpu::Gpu;
     use crate::math::Vec3;
@@ -392,15 +440,34 @@ mod tests {
         ] }))
     }
 
+    /// A room with an open doorway (x from -3 to -1) and a window beside it
+    /// (1 to 3), the yard before them, and a mirror on the wall behind.
+    fn room(env: Value) -> Scene {
+        let wall = |x: f32, w: f32, y: f32, h: f32| json!({ "type": "box", "size": [w, h, 0.2], "position": [x, y, 0], "material": { "color": [0.5, 0.5, 0.5] } });
+        compiled(json!({ "environment": env, "objects": [
+            { "type": "box", "size": [60, 1, 60], "position": [0, -0.5, 0], "material": { "color": [0.2, 0.15, 0.1], "roughness": 0.9 } },
+            { "type": "box", "size": [10, 0.2, 9], "position": [0, 3.1, 4], "material": { "color": [0.5, 0.5, 0.5] } },
+            { "type": "box", "size": [0.2, 3, 9], "position": [-5, 1.5, 4], "material": { "color": [0.5, 0.5, 0.5] } },
+            { "type": "box", "size": [0.2, 3, 9], "position": [5, 1.5, 4], "material": { "color": [0.5, 0.5, 0.5] } },
+            wall(-4.0, 2.0, 1.5, 3.0), wall(0.0, 2.0, 1.5, 3.0), wall(4.0, 2.0, 1.5, 3.0), wall(2.0, 2.0, 0.3, 0.6), wall(0.0, 6.0, 2.8, 0.4),
+            { "type": "box", "size": [2, 2, 0.03], "position": [2, 1.6, 0], "material": { "color": [1, 1, 1], "transmission": 1, "ior": 1.5, "roughness": 0 } },
+            { "type": "box", "size": [10, 3, 0.1], "position": [0, 1.5, 8.5], "material": { "color": [0.9, 0.9, 0.9], "metallic": 1, "roughness": 0 } }
+        ] }))
+    }
+
     fn eye() -> Camera {
         Camera::new(Vec3::new(0.0, 2.0, 7.0), 0.0, -0.2, 60.0)
     }
 
     fn draw(sc: &Scene, cam: &Camera, mode: Mode, time: f32, frames: usize) -> Vec<u8> {
+        drawn((W, H), sc, cam, mode, time, frames)
+    }
+
+    fn drawn((w, h): (usize, usize), sc: &Scene, cam: &Camera, mode: Mode, time: f32, frames: usize) -> Vec<u8> {
         let mut r = Renderer::new();
         let s = Settings { device: Device::Cpu, mode, ..Settings::default() };
         for _ in 0..frames {
-            r.render(sc, cam, &s, W, H, 1, &View::default(), &Waves { time, ..Waves::default() });
+            r.render(sc, cam, &s, w, h, 1, &View::default(), &Waves { rain: Clock::at(time as f64), ..Waves::default() });
         }
         r.frame.as_ref().unwrap().rgba()
     }
@@ -506,6 +573,165 @@ mod tests {
         assert!(draw(&sc, &under, Mode::Direct, 1.0, 1) == draw(&none, &under, Mode::Direct, 1.0, 1), "it rains through the roof");
     }
 
+    /// From inside a house the rain is seen through the window as through
+    /// the open door beside it; none falls in the room, nor in the mirror.
+    #[test]
+    fn rain_is_seen_through_a_window() {
+        let sc = room(json!({ "preset": "golden", "rain": 0.8, "wetness": 0 }));
+        for mode in [Mode::Direct, Mode::PathTrace] {
+            // (what changes from one moment to another is the rain; the path
+            // tracer's grain is the same in both)
+            let (w, h) = (640, 240);
+            let falls = |yaw: f32| {
+                let mut cam = Camera::new(Vec3::new(0.0, 1.6, 5.0), yaw, 0.0, 36.0);
+                let [a, b] = [1.0, 1.1].map(|t| drawn((w, h), &sc, &cam, mode, t, 1));
+                cam.setup(w as u32, h as u32);
+                let mut n = [(0, 0); 3];
+                for i in 0..w * h {
+                    let d = cam.ray((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+                    let p = d * (5.0 / d.z.abs().max(1e-6));
+                    let (x, y) = (p.x, 1.6 + p.y);
+                    // (the doorway, the window, the wall between them)
+                    let at = match x {
+                        _ if !(0.7..2.5).contains(&y) => continue,
+                        -2.9..=-1.1 => 0,
+                        1.1..=2.9 => 1,
+                        -0.8..=0.8 => 2,
+                        _ => continue,
+                    };
+                    let changed = (0..3).any(|c| a[i * 4 + c].abs_diff(b[i * 4 + c]) > 1);
+                    n[at] = (n[at].0 + changed as usize, n[at].1 + 1);
+                }
+                n.map(|(k, of)| k as f32 / of as f32)
+            };
+            let [door, window, inside] = falls(0.0);
+            println!("{mode:?}: rain in {:.1}% of the doorway, {:.1}% of the window, {:.1}% of the room", door * 100.0, window * 100.0, inside * 100.0);
+            assert!(door > 0.02 && window > 0.5 * door && window < 1.6 * door, "{mode:?}: {door} of the doorway, {window} of the window");
+            if mode == Mode::Direct {
+                assert_eq!(inside, 0.0);
+                assert_eq!(falls(std::f32::consts::PI), [0.0; 3], "rain in the mirror");
+            }
+        }
+    }
+
+    /// The rain goes on over the end of a round of its clock as at any other
+    /// time, and moves at every frame of a view that has run for a week.
+    #[test]
+    fn the_rains_clock_has_no_seam() {
+        assert_eq!(Clock::at(12.3f32 as f64), Clock { t: 12.3, round: 0 });
+        let sc = yard(json!({ "preset": "golden", "rain": 1, "wetness": 1 }));
+        let cam = Camera::new(Vec3::new(3.0, 1.0, 6.0), 0.0, -0.35, 50.0);
+        let mut r = Renderer::new();
+        let s = Settings { device: Device::Cpu, ..Settings::default() };
+        let mut shot = |t: f64| r.render(&sc, &cam, &s, W, H, 1, &View::default(), &Waves { rain: Clock::at(t), ..Waves::default() }).rgba();
+        let differ = |a: &[u8], b: &[u8]| a.iter().zip(b).filter(|(a, b)| a != b).count();
+        let mut step = |t: f64, by: f64| differ(&shot(t - by * 0.5), &shot(t + by * 0.5));
+        for round in [1.0, 2.0, 200.0] {
+            let (seam, before) = (step(super::ROUND * round, 1e-3), step(super::ROUND * round - 77.0, 1e-3));
+            let frame = step(super::ROUND * round - 77.0, 1.0 / 60.0);
+            println!("round {round}: {seam} of {} values change in a millisecond over its end, {before} at another time, {frame} in a frame", W * H * 4);
+            assert!(seam < before * 3 / 2 && seam * 3 < frame * 2, "{seam} {before} {frame}");
+        }
+        for k in 0..6 {
+            assert!(step(7.0 * 86400.0 + 3.0 + k as f64 / 60.0, 1.0 / 60.0) > 500, "it stands still after a week");
+        }
+    }
+
+    /// The stars go behind the rain's clouds as the rest of the sky does.
+    #[test]
+    fn no_rain_falls_from_a_starry_sky() {
+        let up = Camera::new(Vec3::new(3.0, 2.0, 7.0), 0.0, 0.9, 60.0);
+        let bright = |rain: f32| draw(&compiled(json!({ "environment": { "sky": "stars", "rain": rain }, "objects": [{ "type": "plane" }] })), &up, Mode::Direct, 1.0, 1).chunks(4).filter(|p| p[..3].iter().any(|c| *c > 60)).count();
+        let (clear, few, shut) = (bright(0.0), bright(0.05), bright(0.7));
+        println!("{clear} bright pixels in a clear sky, {few} in a few drops, {shut} in rain");
+        assert!(clear > 20 && few > clear / 2 && shut == 0, "{clear} {few} {shut}");
+    }
+
+    /// What is solid keeps rain off, glass and what casts no shadow too;
+    /// terrain, water and an emitter's marker do not.
+    #[test]
+    fn a_glass_roof_is_a_roof() {
+        let sc = compiled(json!({ "environment": { "preset": "golden", "rain": 0.7 }, "objects": [
+            { "type": "box", "size": [60, 1, 60], "position": [0, -0.5, 0], "material": { "color": [0.2, 0.15, 0.1], "roughness": 0.9 } },
+            { "type": "box", "size": [12, 0.1, 12], "position": [0, 3, 0], "material": { "color": [1, 1, 1], "transmission": 1, "ior": 1.5, "roughness": 0 } },
+            { "type": "sphere", "radius": 0.5, "position": [0, 9, 0], "shadow": false },
+            { "type": "terrain", "size": 20, "resolution": 16, "position": [100, 0, 0] },
+            { "type": "emitter", "position": [0, 12, 0] },
+            { "type": "water", "level": -5 }
+        ] }));
+        let of = |name: &str| sc.objects.iter().enumerate().filter(|(_, o)| o.kind_name() == name).map(|(i, _)| sc.shelters(i)).collect::<Vec<_>>();
+        assert_eq!((of("box"), of("sphere"), of("terrain")), (vec![true, true], vec![true], vec![false]));
+        assert!(sc.objects.iter().enumerate().all(|(i, o)| !(o.ghost && sc.shelters(i))));
+        assert_eq!(sc.water_mat.map(|m| sc.objects.iter().enumerate().any(|(i, o)| o.material == m && sc.shelters(i))), Some(false));
+        let cam = Camera::new(Vec3::new(0.0, 1.5, 2.0), 0.0, -0.9, 40.0);
+        let a = draw(&sc, &cam, Mode::Direct, 1.0, 1);
+        let mut sc = sc;
+        (sc.env.rain, sc.env.wet) = (0.0, 0.0);
+        assert!(a == draw(&sc, &cam, Mode::Direct, 1.0, 1), "it rains through a glass roof");
+    }
+
+    /// A file that says it wrongly is told so; `null` says nothing.
+    #[test]
+    fn weather_of_the_wrong_kind_is_refused() {
+        for (key, v) in [("rain", json!("hard")), ("rain", json!([1])), ("wetness", json!({ "a": 1 })), ("wetness", json!(true))] {
+            let doc = json!({ "environment": { key: v.clone() }, "objects": [{ "type": "plane" }] });
+            let e = Scene::from_value(&doc, &mut TerrainCache::default()).err();
+            println!("{key} {v}: {e:?}");
+            assert!(e.is_some(), "{key} {v} was taken");
+        }
+        let env = yard(json!({ "preset": "golden", "rain": null, "wetness": null })).env;
+        assert_eq!((env.rain, env.wet), (0.0, 0.0));
+    }
+
+    /// A moving view gathered over frames (temporal.rs) is nearer the truth
+    /// in the rain too than a frame stretched, and the streaks of a while
+    /// ago are gone from it. (Those of the moment are faint in it: a frame
+    /// is little beside the ones before, and they are elsewhere in each.)
+    #[test]
+    fn gathered_rain_leaves_no_trail() {
+        let sc = yard(json!({ "preset": "golden", "rain": 0.8, "wetness": 0 }));
+        let mut none = yard(json!({ "preset": "golden", "rain": 0.8, "wetness": 0 }));
+        none.env.rain = 0.0;
+        let s = Settings { device: Device::Cpu, ..Settings::default() };
+        let (cw, ch) = (W * 5 / 8, H * 5 / 8);
+        for moves in [0.0, 0.02] {
+            let cam = |f: i32| Camera::new(Vec3::new(4.0 + f as f32 * moves, 2.0, 9.0), 0.0, 0.1, 60.0);
+            let waves = |f: i32| Waves { rain: Clock::at(1.0 + f as f64 / 60.0), ..Waves::default() };
+            let (mut live, mut lone, mut still) = (Renderer::new(), Renderer::new(), Renderer::new());
+            for f in 0..24 {
+                live.view_kind(true, cw, ch);
+                live.gather = Some((W, H));
+                live.render(&sc, &cam(f), &s, cw, ch, 1, &View::default(), &waves(f));
+            }
+            lone.render(&sc, &cam(23), &s, cw, ch, 1, &View::default(), &waves(23));
+            let mut truth = |sc: &Scene, f: i32, id: u64| still.render(sc, &cam(23), &Settings { spp: 32, ..s }, W, H, id, &View::default(), &waves(f)).rgba();
+            let (base, now) = (truth(&none, 23, 900), truth(&sc, 23, 1));
+            let (many, small) = (live.picture().unwrap().rgba(), lone.frame.as_ref().unwrap().rgba());
+            let one: Vec<u8> = (0..W * H * 4).map(|k| small[((k / 4 / W) * ch / H * cw + (k / 4 % W) * cw / W) * 4 + k % 4]).collect();
+            let far = |a: &[u8]| (a.iter().zip(&now).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>() / a.len() as f64).sqrt();
+            // (against the pixels to both sides: the streaks, not the haze
+            // the far ones add up to)
+            let streaks = |a: &[u8]| {
+                let d = |i: usize| a[i * 4 + 1] as f64 - base[i * 4 + 1] as f64;
+                (0..W * H).map(|i| if (3..W - 3).contains(&(i % W)) { d(i) - (d(i - 3) + d(i - 2) + d(i + 2) + d(i + 3)) * 0.25 } else { 0.0 }).collect::<Vec<_>>()
+            };
+            let (seen, clear) = (streaks(&many), streaks(&now));
+            // of the plainest streaks of a moment (where there is none now,
+            // of those a while ago): how much of their strength is there
+            let part = |of: &[f64], gone: bool| {
+                let mut at: Vec<usize> = (0..W * H).filter(|&i| !gone || clear[i].abs() < 0.7).collect();
+                at.sort_by(|&a, &b| of[b].total_cmp(&of[a]));
+                at.truncate(150);
+                let rest = |i: usize| if gone { seen[i] - clear[i] } else { seen[i] };
+                at.iter().map(|&i| rest(i)).sum::<f64>() / at.iter().map(|&i| of[i]).sum::<f64>()
+            };
+            let shown = part(&clear, false);
+            let left = [1, 2, 4, 8].map(|ago| part(&streaks(&truth(&sc, 23 - ago, 100 + ago as u64)), true));
+            println!("the view moving {moves} m a frame: {:.2} from the truth, a frame alone {:.2}; {shown:.2} of the streaks shows, and {left:.2?} of those 1, 2, 4 and 8 frames ago", far(&many), far(&one));
+            assert!(far(&many) < 0.7 * far(&one) && shown > 0.1 && left[3] < 0.12, "{shown} {left:?}");
+        }
+    }
+
     /// What a click finds stands as it does dry: something set down on wet
     /// ground stands straight.
     #[test]
@@ -528,7 +754,7 @@ mod tests {
             let mut sum = 0.0;
             for k in 0..4000 {
                 let x = F8::from_array(std::array::from_fn(|l| (k * 8 + l) as f32 * 0.0137));
-                let (sx, sz, lost) = super::rings(k as f32 * 0.01, rain, x, x * 0.37, F8::splat(foot), all);
+                let (sx, sz, lost) = super::rings(Clock::at(k as f64 * 0.01), rain, x, x * 0.37, F8::splat(foot), all);
                 let s = (sx * sx + sz * sz).sqrt().to_array();
                 assert!(s.iter().all(|v| v.is_finite() && *v < 4.0), "{s:?}");
                 assert!(lost.to_array().iter().all(|v| (0.0..=1.0).contains(v)));
@@ -578,10 +804,15 @@ mod tests {
         let shore = |env: Value| {
             compiled(json!({ "environment": env, "objects": [{ "type": "terrain", "size": 60, "resolution": 64, "height": 3, "base": 2.0 }, { "type": "water", "level": 3.1, "waves": 0.4 }] }))
         };
+        let steep = compiled(json!({ "environment": { "preset": "golden", "rain": 0.7 }, "objects": [{ "type": "terrain", "size": 40, "resolution": 64, "height": 14, "base": 0.0 }] }));
         let cases = [
             ("a yard", yard(json!({ "preset": "golden", "rain": 0.7 })), eye()),
             ("a yard after rain", yard(json!({ "preset": "golden", "wetness": 1 })), eye()),
             ("a yard at night", yard(json!({ "preset": "golden", "time_of_day": 23, "rain": 0.4 })), eye()),
+            ("a room with a window", room(json!({ "preset": "golden", "rain": 0.8 })), Camera::new(Vec3::new(0.0, 1.6, 5.0), 0.0, 0.0, 70.0)),
+            ("a porch", yard(json!({ "preset": "golden", "rain": 1 })), Camera::new(Vec3::new(-4.0, 1.5, 3.5), 0.0, 0.0, 60.0)),
+            ("under stars", yard(json!({ "sky": "stars", "rain": 0.3 })), Camera::new(Vec3::new(4.0, 2.0, 9.0), 0.0, 0.4, 60.0)),
+            ("steep ground", steep, Camera::new(Vec3::new(0.0, 9.0, 24.0), 0.0, -0.4, 60.0)),
             ("a shore", shore(json!({ "preset": "golden", "rain": 0.6 })), Camera::new(Vec3::new(0.0, 5.0, 12.0), 0.0, -0.5, 55.0)),
         ];
         for (id, (name, sc, cam)) in cases.iter().enumerate() {
@@ -589,7 +820,7 @@ mod tests {
                 let image = |r: &mut Renderer, device: Device| {
                     let s = Settings { device, ..Settings::default() };
                     for _ in 0..frames {
-                        r.render(sc, cam, &s, W, H, (id * 10 + frames) as u64, &View::default(), &Waves { time: 7.3, ..Waves::default() });
+                        r.render(sc, cam, &s, W, H, (id * 10 + frames) as u64, &View::default(), &Waves { rain: Clock::at(7.3), ..Waves::default() });
                     }
                     r.frame.as_ref().unwrap().rgba()
                 };

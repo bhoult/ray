@@ -113,6 +113,8 @@ pub fn sky(ctx: &Ctx, d: V8, disk: M8) -> V8 {
     let env = &ctx.env;
     match env.sky {
         Sky::Off => return V8::zero(),
+        // (behind the rain's clouds: the night's glow alone)
+        Sky::Stars if env.rain > 0.0 => return V8::lerp(stars(ctx, d), V8::splat(NIGHT_HOR), F8::splat(env.shut())),
         Sky::Stars => return stars(ctx, d),
         Sky::Day => {}
     }

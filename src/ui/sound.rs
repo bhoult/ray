@@ -607,7 +607,9 @@ impl App {
             }
         }
         if env.rain > 0.0 {
-            let over = pick_ray(&self.scene, &cam, &self.settings, cam.pos, Vec3::Y).and_then(|p| self.scene.objects.get(p.object as usize).map(|o| family_at(&self.scene, o, p.point)));
+            // (what keeps the rain off in the picture does here)
+            let over = pick_ray(&self.scene, &cam, &self.settings, cam.pos, crate::render::weather::UP.normalize());
+            let over = over.filter(|p| self.scene.shelters(p.object as usize)).map(|p| family_at(&self.scene, &self.scene.objects[p.object as usize], p.point));
             beds.rain = rain_heard(env.rain, env.wet, self.scene.water.map(|(level, _)| y - level), over, closed);
         }
         if beds.under {

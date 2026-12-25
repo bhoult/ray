@@ -375,7 +375,7 @@ pub fn march_terrain(tr: &Terrain, ray: &Ray, t0: F8, t_end: F8, active: M8, max
 /// `skip` is an object to ignore (a light's own object), -1 for none.
 #[allow(clippy::too_many_arguments)]
 pub fn shadow(ctx: &Ctx, regs: &mut Regs, o: V8, od: V8, d: V8, tmax: F8, active: M8, soft: bool, k: f32, skip: i32) -> F8 {
-    let v = solid_shadow(ctx, regs, o, od, d, tmax, active, soft, k, skip, true);
+    let v = solid_shadow(ctx, regs, o, od, d, tmax, active, soft, k, skip, false);
     // clouds on the way dim it
     if ctx.scene.volumes.is_empty() || !v.gt(F8::zero()).any() {
         return v;
@@ -383,16 +383,16 @@ pub fn shadow(ctx: &Ctx, regs: &mut Regs, o: V8, od: V8, d: V8, tmax: F8, active
     v * super::volume::transmittance(ctx, o, d, tmax, active & v.gt(F8::zero()))
 }
 
-/// `shadow` but for the clouds on the way (no shelter from the rain), and
-/// without `ground` for terrain too (nor is that: nothing of it hangs over).
+/// `shadow` but for the clouds on the way; with `roofs`, by what keeps the
+/// rain off (Scene::shelters) in place of what casts a shadow.
 #[allow(clippy::too_many_arguments)]
-pub fn solid_shadow(ctx: &Ctx, regs: &mut Regs, o: V8, od: V8, d: V8, tmax: F8, active: M8, soft: bool, k: f32, skip: i32, ground: bool) -> F8 {
+pub fn solid_shadow(ctx: &Ctx, regs: &mut Regs, o: V8, od: V8, d: V8, tmax: F8, active: M8, soft: bool, k: f32, skip: i32, roofs: bool) -> F8 {
     let ray = Ray::new(o, od, d, I8::splat(-1));
     let mut vis = F8::one();
     let near = ray.near;
     traverse(ctx.scene, &ray, tmax, active, |i, limit, act| {
         let ob = &ctx.scene.objects[i as usize];
-        if !ob.shadow || i as i32 == skip || (!ground && matches!(ob.shape, Shape::Terrain(_))) {
+        if !(if roofs { ctx.scene.shelters(i as usize) } else { ob.shadow }) || i as i32 == skip {
             return (limit, act);
         }
         let t_start = if ctx.profile { ticks() } else { 0 };

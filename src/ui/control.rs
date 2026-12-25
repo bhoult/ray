@@ -139,15 +139,17 @@ impl App {
             return;
         }
         let posted = self.posted;
+        // moving water, an emitter's copies in flight and falling objects
+        // restart the image every frame: a current one is as settled as it
+        // gets (a fountain's never gathered the samples asked for, and its
+        // screenshot came when the time was up). Rain does not: it hangs
+        // while there are `shots` (rain_falling), so this is asked with them
+        // still there
+        let moving = self.restless() || !self.world.bodies.is_empty();
         let mut waiting = Vec::new();
         for mut p in std::mem::take(&mut self.shots) {
             let serial = *p.serial.get_or_insert(posted);
             let current = self.shown_serial >= serial;
-            // moving water, an emitter's copies in flight and falling
-            // objects restart the image every frame: a current one is as
-            // settled as it gets (a fountain's never gathered the samples
-            // asked for, and its screenshot came when the time was up)
-            let moving = self.restless() || !self.world.bodies.is_empty();
             let settled = self.stats.samples >= p.samples || !self.stats.traced || moving;
             let late = Instant::now() > p.deadline;
             if !(current && settled || late) {

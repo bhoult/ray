@@ -44,7 +44,7 @@ mod toasts;
 
 use crate::camera::Camera;
 use crate::math::{Mat3, Vec3};
-use crate::render::{FrameStats, ObjCost, View, Waves, pick_ray};
+use crate::render::{FrameStats, ObjCost, View, Waves, pick_ray, weather::Clock};
 use crate::scene::{Scene, TerrainCache};
 use crate::settings::{Mode, MotionRate, Settings};
 use actions::Act;
@@ -1010,7 +1010,7 @@ pub struct App {
     paused: Option<f64>,
     /// the moment of the rain the view shows (`rain_moment`), by the
     /// scene's clock
-    rain_at: f32,
+    rain_at: f64,
     /// the camera's clock against the wall's and a steady recording's
     /// (cam_now)
     cam_clock: CamClock,
@@ -2509,19 +2509,20 @@ impl App {
     }
 
     /// Whether rain falls on and on, whether or not anything else moves: in
-    /// game mode, and with the water animated.
+    /// game mode, with the water animated, and in a video. (It hangs while a
+    /// screenshot asked for over the control socket gathers its samples.)
     fn rain_falling(&self) -> bool {
-        self.scene.env.rain > 0.0 && (self.settings.animate_water || self.game.is_some())
+        self.scene.env.rain > 0.0 && (self.settings.animate_water || self.game.is_some() || self.recorder.is_some()) && self.shots.is_empty()
     }
 
     /// The moment of the rain to draw, by the scene's clock: it falls while
     /// the view or anything in it moves. Once all stands still it hangs where
     /// it was, as in a photograph, and the picture gathers its samples; a
     /// screenshot rendered whole is of that same moment.
-    fn rain_moment(&mut self) -> f32 {
+    fn rain_moment(&mut self) -> f64 {
         let recording = self.steady.is_some() && self.still.is_none();
         if recording || self.active() || self.restless() {
-            self.rain_at = self.now() as f32;
+            self.rain_at = self.now();
         }
         self.rain_at
     }
@@ -5071,10 +5072,10 @@ impl App {
         let now = self.now() as f32;
         let animate = self.waves_moving();
         let waves = if animate || !self.world.ripples.is_empty() {
-            self.rain_at = now;
-            Waves { time: now, wave_time: if animate { now * self.scene.wave_speed } else { 0.0 }, ripples: self.world.ripples.clone() }
+            self.rain_at = self.now();
+            Waves { time: now, wave_time: if animate { now * self.scene.wave_speed } else { 0.0 }, ripples: self.world.ripples.clone(), rain: Clock::at(self.rain_at) }
         } else if self.scene.env.rain > 0.0 {
-            Waves { time: self.rain_moment(), ..Waves::default() }
+            Waves { rain: Clock::at(self.rain_moment()), ..Waves::default() }
         } else {
             Waves::default()
         };

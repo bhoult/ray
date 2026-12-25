@@ -822,6 +822,13 @@ pub fn same_scene(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 }
 
 impl Scene {
+    /// Whether an object keeps the rain off what is under it: whatever is
+    /// solid, glass too, shadow or none. Not terrain (nothing of it hangs
+    /// over), nor water, nor an emitter's marker.
+    pub fn shelters(&self, i: usize) -> bool {
+        self.objects.get(i).is_some_and(|o| !o.ghost && !matches!(o.shape, Shape::Terrain(_)) && self.materials.get(o.material as usize).is_none_or(|m| m.tex != tex::WATER))
+    }
+
     /// A scene file, or the scene in a screenshot.
     pub fn load(path: &std::path::Path) -> Result<Scene, String> {
         let (v, _) = read_doc(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1443,10 +1450,11 @@ fn unit_of(v: f32) -> f32 {
 /// and the stars go behind them, the sky and its light turn grey (as bright
 /// about as the sun's part spread over it leaves them), and far things fade
 /// into the rain between. A few drops (under a tenth) change little: rain in
-/// sunshine; from about a half the sky is shut.
+/// sunshine; from about a half the sky is shut. (A sky of stars alone has no
+/// colours here: atmos.rs dims it by the same share.)
 fn overcast(env: &mut Env) {
     let r = env.rain;
-    let shut = smooth(0.0, 0.55, r);
+    let shut = env.shut();
     let grey = |c: Vec3, k: f32, level: f32| {
         let l = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
         (c + (Vec3::new(0.95, 0.99, 1.06) * l - c) * k) * (1.0 + (level - 1.0) * k)
@@ -1461,6 +1469,13 @@ fn overcast(env: &mut Env) {
     env.moon *= 1.0 - shut;
     env.night *= 1.0 - shut;
     env.fog += 0.009 * r;
+}
+
+impl Env {
+    /// How far the rain's clouds close over the sky, 0 to 1.
+    pub fn shut(&self) -> f32 {
+        smooth(0.0, 0.55, self.rain)
+    }
 }
 
 /// Smoothstep from `a` to `b`.
