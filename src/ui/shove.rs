@@ -24,7 +24,9 @@ use crate::render::vm::Regs;
 use crate::scene::{Object, Scene};
 use crate::simd::{F8, M8, V8};
 use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 type D3 = [f64; 3];
 
@@ -60,6 +62,8 @@ struct Tried {
     from: Option<Vec3>,
     /// it is not to be woken again for this
     no: bool,
+    /// what it was (`what_it_is`)
+    what: u64,
 }
 
 /// What the walker is about with the things around it.
@@ -70,9 +74,10 @@ pub struct Shove {
     count: usize,
     /// what it stands on (its place in the document), and where that was
     stands: Option<(usize, Vec3, Mat3)>,
-    /// what things weigh, and what it takes to keep them moving (N): to find
-    /// out takes a body, a few hundred points sampled on its surface
-    weighs: HashMap<usize, (f32, f32)>,
+    /// what things weigh, and what it takes to keep them moving (N), as they
+    /// were then (`what_it_is`): to find out takes a body, a few hundred
+    /// points sampled on its surface
+    weighs: HashMap<usize, (u64, f32, f32)>,
     tried: HashMap<usize, Tried>,
     /// the bodies whose load has been woken with them
     eased: HashSet<usize>,
@@ -87,6 +92,21 @@ fn place_of(doc: &Value, top: usize) -> Option<(Vec3, Mat3)> {
     let n = doc.get("objects")?.get(top)?;
     let vec = |key| n.get(key).and_then(super::doc::as_vec3).map_or(Vec3::ZERO, v3);
     Some((vec("position"), Mat3::euler_deg(vec("rotation").to_array())))
+}
+
+/// What the document's object `top` is, in all that says what it weighs and
+/// how it slides: another number when that has been edited, the same wherever
+/// it has been moved to.
+fn what_it_is(doc: &Value, top: usize, gravity: f32) -> u64 {
+    let mut h = DefaultHasher::new();
+    gravity.to_bits().hash(&mut h);
+    if let Some(n) = doc.get("objects").and_then(|o| o.get(top)) {
+        physics::density_of(doc, n).map(f32::to_bits).hash(&mut h);
+        for kv in n.as_object().into_iter().flatten().filter(|(k, _)| !matches!(k.as_str(), "position" | "rotation")) {
+            kv.hash(&mut h);
+        }
+    }
+    h.finish()
 }
 
 /// Whether the document's object `top` leans: stands on an edge or a corner
@@ -264,7 +284,9 @@ impl Shove {
             }
             // (leaned on already, and it stayed where it was)
             let at = place_of(doc, top).map_or((whole.min + whole.max) * 0.5, |p| p.0);
-            if let Some(t) = self.tried.get_mut(&top) {
+            // (edited since, it is another thing)
+            let what = what_it_is(doc, top, scene.gravity);
+            if let Some(t) = self.tried.get_mut(&top).filter(|t| t.what == what) {
                 t.no |= t.from.is_some_and(|from| (at - from).length() < 0.01 * w.tall);
                 if t.no && t.push.dot(on.push) > 0.85 && w.force <= 1.05 * t.force {
                     t.last = now;
@@ -272,7 +294,7 @@ impl Shove {
                     continue;
                 }
             }
-            self.tried.insert(top, Tried { push: on.push, force: w.force, last: now, from: Some(at), no: false });
+            self.tried.insert(top, Tried { push: on.push, force: w.force, last: now, from: Some(at), no: false, what });
             pressed.push((top, on.push, on.gap, self.heave(ctx, regs, g, &w, doc, world, (i as u32, on.push), &mut *make)));
         }
         if pressed.iter().all(|p| p.3.is_none()) {
@@ -310,6 +332,13 @@ impl Shove {
         world.bodies.len() > before
     }
 
+    /// What object `top` is known to weigh, and to take to keep moving, if it
+    /// is still what it was.
+    fn weight(&self, doc: &Value, top: usize, gravity: f32) -> Option<(f32, f32)> {
+        let (what, mass, drag) = *self.weighs.get(&top)?;
+        (what == what_it_is(doc, top, gravity)).then_some((mass, drag))
+    }
+
     /// It stays where it is, until the walker lets go of it.
     fn refuse(&mut self, top: usize) {
         if let Some(t) = self.tried.get_mut(&top) {
@@ -324,7 +353,7 @@ impl Shove {
         let scene = ctx.scene;
         let (ob, gravity) = (&scene.objects[o as usize], scene.gravity);
         let most = ENOUGH * w.force;
-        let known = self.weighs.get(&ob.doc_index).copied();
+        let known = self.weight(doc, ob.doc_index, gravity);
         if known.unwrap_or_else(|| at_least(doc, ob, gravity)).1 > most {
             return None;
         }
@@ -338,7 +367,7 @@ impl Shove {
         let mut b = make(o)?;
         b.obj = Some(o);
         let (mass, drag) = (b.mass, b.drag(gravity));
-        self.weighs.insert(ob.doc_index, (mass, drag));
+        self.weighs.insert(ob.doc_index, (what_it_is(doc, ob.doc_index, gravity), mass, drag));
         if drag > most || (known.is_none() && step(mass, regs)) {
             return None;
         }
@@ -368,7 +397,7 @@ impl Shove {
                     continue;
                 }
                 seen.insert(o.doc_index);
-                sum += share * self.weighs.get(&o.doc_index).copied().unwrap_or_else(|| at_least(doc, o, scene.gravity)).0;
+                sum += share * self.weight(doc, o.doc_index, scene.gravity).unwrap_or_else(|| at_least(doc, o, scene.gravity)).0;
                 if sum > most {
                     return None;
                 }
@@ -379,7 +408,7 @@ impl Shove {
         let mut bodies: Vec<Body> = Vec::new();
         for i in on {
             let Some(mut body) = make(i) else { continue };
-            self.weighs.insert(body.top, (body.mass, body.drag(scene.gravity)));
+            self.weighs.insert(body.top, (what_it_is(doc, body.top, scene.gravity), body.mass, body.drag(scene.gravity)));
             body.obj = Some(i);
             body.shoved = true;
             bodies.push(body);
@@ -893,13 +922,67 @@ mod tests {
         let mut p = Play::new(json!([floor(), crate_of([0.2; 3], [5.0, 0.1, 5.0], 1.0), crate_of([2.0, 0.4, 2.0], [0.0, 0.2, 0.0], 400.0), crate_of([0.4; 3], [-5.0, 0.2, 5.0], 1.0)]), [0.0, 0.4, 0.0], 1.8);
         p.run(IDLE, 0.2);
         assert_eq!(p.shove.stands.map(|s| s.0), Some(2));
-        p.shove.weighs.insert(2, (400.0, 2000.0));
+        p.shove.weighs.insert(2, (0, 400.0, 2000.0));
         p.doc["objects"].as_array_mut().unwrap().remove(1);
         p.scene = Scene::from_value(&p.doc, &mut p.cache).unwrap();
         let from = p.g.feet_world();
         p.frame(IDLE, DT);
         assert_eq!(p.g.feet_world(), from);
         assert!(p.shove.weighs.is_empty() && p.shove.stands.map(|s| s.0) == Some(1));
+    }
+
+    /// What something weighs is looked at again when it has been edited: a
+    /// crate it could not move goes once it is made light (its own mass, its
+    /// material's density, less gravity), let go of meanwhile or not; and one
+    /// made heavy stays.
+    #[test]
+    fn it_notices_what_was_made_lighter() {
+        let make = |c: Value| {
+            Play::of(json!({ "objects": [floor(), c], "materials": { "stuff": { "density": 2500 } }, "environment": {} }), [0.0; 3], 1.8, None)
+        };
+        let of = |mass: Option<f64>| {
+            let mut c = crate_of([0.6, 1.2, 0.6], [0.0, 0.6, -1.2], 0.0);
+            match mass {
+                Some(m) => c["mass"] = json!(m),
+                None => {
+                    c.as_object_mut().unwrap().remove("mass");
+                    c["material"] = json!("stuff");
+                }
+            }
+            c
+        };
+        type Edit = fn(&mut Value);
+        let edits: [(&str, Option<f64>, Edit); 4] = [
+            ("its mass", Some(400.0), |d| d["objects"][1]["mass"] = json!(20.0)),
+            ("its friction", Some(200.0), |d| d["objects"][1]["friction"] = json!(0.05)),
+            ("its material's density", None, |d| d["materials"]["stuff"]["density"] = json!(40.0)),
+            ("the gravity", Some(200.0), |d| d["environment"]["gravity"] = json!(1.62)),
+        ];
+        let mut stays = Vec::new();
+        for (name, mass, edit) in edits {
+            for wait in [0.0, 1.0] {
+                let mut p = make(of(mass));
+                p.run(GO, 1.0);
+                assert!(p.at(1).z == -1.2f32 && p.compiled == 0, "{name}: it should not go yet");
+                p.run(IDLE, wait);
+                edit(&mut p.doc);
+                p.scene = Scene::from_value(&p.doc, &mut p.cache).unwrap();
+                p.run(GO, 2.0);
+                if p.at(1).z > -1.4 {
+                    stays.push(format!("{name} made less, let go of for {wait} s"));
+                }
+            }
+        }
+        assert!(stays.is_empty(), "it still does not go:\n{}", stays.join("\n"));
+        let mut p = make(of(Some(20.0)));
+        p.run(GO, 1.0);
+        p.run(IDLE, 2.0);
+        assert!(p.world.bodies.is_empty() && p.at(1).z < -1.4);
+        p.doc["objects"][1]["mass"] = json!(400.0);
+        p.scene = Scene::from_value(&p.doc, &mut p.cache).unwrap();
+        let (z, compiled) = (p.at(1).z, p.compiled);
+        p.run(GO, 2.0);
+        assert!(p.at(1).z == z && p.compiled == compiled, "made heavy, it goes on from {z} to {}", p.at(1).z);
     }
 
     /// When game mode ends, what the walker was pushing is no longer being
