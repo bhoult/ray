@@ -2325,6 +2325,64 @@ mod tests {
         assert!(body(&g)[..3].iter().all(|&d| d >= 0.98 * r * (1.0 - 1e-3)), "still stuck: {:?} (radius {r:e})", &body(&g)[..3]);
     }
 
+    /// The harbour (saves/harbour.json) is there to be walked in: from where
+    /// it opens the walker goes the round of it (tools/scenes/harbour-walk.json:
+    /// the way from place to place, and how high its feet are to be at each),
+    /// up every stair and down again, in through the tavern's door, along the
+    /// jetty onto a boat, up the lighthouse, into the water and out. Nowhere
+    /// does it stick, fall through or end up on the wrong floor.
+    /// (RAY_WALK_SCENE=path walks another build of the scene, RAY_WALK_WAY=path
+    /// another way, RAY_WALK_DIR=dir
+    /// writes the track: x, height, z, a line a frame.)
+    #[test]
+    fn the_harbour_is_walked_all_the_way_round() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let read = |p: String| -> serde_json::Value { serde_json::from_slice(&std::fs::read(&p).expect(&p)).expect(&p) };
+        let doc = read(std::env::var("RAY_WALK_SCENE").unwrap_or(format!("{root}/saves/harbour.json")));
+        let way = read(std::env::var("RAY_WALK_WAY").unwrap_or(format!("{root}/tools/scenes/harbour-walk.json")));
+        let sc = Scene::from_value(&doc, &mut TerrainCache::default()).unwrap();
+        let calm = |_: f64, _: f64| 0.0;
+        let n = |v: &serde_json::Value| v.as_f64().expect("a number");
+        let eye = &doc["camera"]["position"];
+        let mut g = spawn(&sc, [n(&eye[0]), n(&eye[1]), n(&eye[2])]);
+        run_in(&sc, &mut g, (0.0, 0.0), IDLE, 1.0, G, Some(&calm));
+        assert!(g.grounded && (g.height - HUMAN).abs() < 0.1, "should stand at the start, a person's height: {:?}, {} m", g.feet, g.height);
+        let mut track = String::new();
+        let mut wrong = Vec::new();
+        for leg in way["way"].as_array().expect("the way") {
+            let name = leg["name"].as_str().unwrap_or("?");
+            let to = [n(&leg["to"][0]), n(&leg["to"][1])];
+            let gap = |g: &Game| (to[0] - g.feet[0]).hypot(to[1] - g.feet[2]);
+            let (swim, near) = (leg["swim"] == true, leg["near"].as_f64().unwrap_or(0.3));
+            let input = Input { forward: 1.0, run: leg["run"] == true, ..IDLE };
+            // (under water it swims the way it looks)
+            let pitch = leg["look"].as_f64().unwrap_or(0.0).to_radians() as f32;
+            // (as long as it takes at an easy pace, and a while more)
+            let mut left = gap(&g) / if swim { 0.8 } else { 1.7 } + 2.5;
+            while gap(&g) > near && left > 0.0 {
+                let yaw = (g.feet[0] - to[0]).atan2(g.feet[2] - to[1]) as f32;
+                run_in(&sc, &mut g, (yaw, pitch), input, 1.0 / 60.0, G, Some(&calm));
+                track += &format!("{:.3},{:.3},{:.3}\n", g.feet[0], g.feet[1], g.feet[2]);
+                left -= 1.0 / 60.0;
+            }
+            let there = gap(&g) <= near;
+            let high = leg["feet"].as_f64().is_none_or(|y| (g.feet[1] - y).abs() < leg["within"].as_f64().unwrap_or(0.12));
+            if !there || !high {
+                wrong.push(format!("{name}: {} at {:.2?} ({:.2} m tall), to {to:?} with its feet at {}", if there { "too high or low," } else { "did not get there," }, g.feet, g.height, leg["feet"]));
+            }
+            if !there {
+                // (the rest of the way is told of too, from where this leg was to end)
+                let y = leg["feet"].as_f64().unwrap_or(0.0);
+                g = spawn(&sc, [to[0], y + EYE * HUMAN + 0.02, to[1]]);
+                run_in(&sc, &mut g, (0.0, 0.0), IDLE, 0.5, G, Some(&calm));
+            }
+        }
+        if let Ok(dir) = std::env::var("RAY_WALK_DIR") {
+            std::fs::write(std::path::Path::new(&dir).join("harbour-track.csv"), track).unwrap();
+        }
+        assert!(wrong.is_empty(), "{} legs went wrong:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// Scripted walks, a frame a line, to measure how the walker moves:
     /// RAY_WALK_DIR=dir cargo test --release measure_walks -- --ignored
     #[test]

@@ -115,6 +115,8 @@ fn mode() -> u32 {
 // and this makes that a hard bound for the compiler (wgpu's loop counters
 // are off: gpu/mod.rs)
 const MAX_VISITS: u32 = 1048576u;
+/// Ambient occlusion's samples along the normal (render/shade.rs occlusion).
+const AO_SAMPLES: u32 = 5u;
 
 // object kinds
 const K_SPHERE: u32 = 0u;
@@ -1858,18 +1860,38 @@ fn inside_grown(p: vec3f, bmin: vec3f, bmax: vec3f, r: f32) -> bool {
     return all(p >= bmin - vec3f(r)) && all(p <= bmax + vec3f(r));
 }
 
-/// The scene's distance at `p`, at most `radius` (shadow-casting objects).
-fn scene_dist(p: vec3f, dp: vec3f, radius: f32, skip_terrain: bool) -> f32 {
-    var best = radius;
-    for (var q = 0u; q < F.n_unbounded; q++) {
-        let i = u(F.off_unbounded + q);
-        if ((obj_flags(i) & 1u) != 0u) {
-            best = min(best, obj_dist(i, p, dp, skip_terrain, best));
+/// The distances of AO's samples (`at`, `r` high along `n`), each at most
+/// its own height, with object `i` among what they see; `leaf`: the node it
+/// is in, for the samples whose reach touches that (none: all of them).
+fn ao_object(i: u32, sf: Surf, n: vec3f, r: f32, leaf: i32, d: ptr<function, array<f32, AO_SAMPLES>>) {
+    if ((obj_flags(i) & 1u) == 0u) {
+        return;
+    }
+    for (var k = 0u; k < AO_SAMPLES; k++) {
+        let h = r * f32(k + 1u) / f32(AO_SAMPLES);
+        let p = n * h + sf.p;
+        if (leaf >= 0 && !inside_grown(p, node_min(u32(leaf)), node_max(u32(leaf)), h)) {
+            continue;
         }
+        (*d)[k] = min((*d)[k], obj_dist(i, p, n * h + sf.dp, sf.terrain, (*d)[k]));
+    }
+}
+
+/// The scene's distance at each of AO's samples (shadow-casting objects), in
+/// one walk of the tree: a sample looks no farther than its height, so the
+/// box each looks through lies inside the last one's.
+fn ao_dists(sf: Surf, n: vec3f, r: f32) -> array<f32, AO_SAMPLES> {
+    var d: array<f32, AO_SAMPLES>;
+    for (var k = 0u; k < AO_SAMPLES; k++) {
+        d[k] = r * f32(k + 1u) / f32(AO_SAMPLES);
+    }
+    for (var q = 0u; q < F.n_unbounded; q++) {
+        ao_object(u(F.off_unbounded + q), sf, n, r, -1, &d);
     }
     if (F.n_nodes == 0u) {
-        return best;
+        return d;
     }
+    let last = n * r + sf.p;
     var stack: array<u32, 64>;
     var sp = 1u;
     stack[0] = 0u;
@@ -1877,18 +1899,15 @@ fn scene_dist(p: vec3f, dp: vec3f, radius: f32, skip_terrain: bool) -> f32 {
     while (sp > 0u && visits < MAX_VISITS) {
         visits += 1u;
         sp -= 1u;
-        let n = stack[sp];
-        if (!inside_grown(p, node_min(n), node_max(n), radius)) {
+        let node = stack[sp];
+        if (!inside_grown(last, node_min(node), node_max(node), r)) {
             continue;
         }
-        let count = node_count(n);
-        let index = node_index(n);
+        let count = node_count(node);
+        let index = node_index(node);
         if (count > 0u) {
             for (var c = 0u; c < count; c++) {
-                let i = u(F.off_items + index + c);
-                if ((obj_flags(i) & 1u) != 0u) {
-                    best = min(best, obj_dist(i, p, dp, skip_terrain, best));
-                }
+                ao_object(u(F.off_items + index + c), sf, n, r, i32(node), &d);
             }
         } else if (sp + 2u <= 64u) {
             stack[sp] = index;
@@ -1896,7 +1915,7 @@ fn scene_dist(p: vec3f, dp: vec3f, radius: f32, skip_terrain: bool) -> f32 {
             sp += 2u;
         }
     }
-    return best;
+    return d;
 }
 
 fn sdf_normal(i: u32, p: vec3f, dp: vec3f, eps: f32) -> vec3f {
@@ -3327,12 +3346,12 @@ fn direct_light(sf: Surf, n: vec3f, t: f32, random: bool) -> vec4f {
 
 fn occlusion(sf: Surf, n: vec3f) -> f32 {
     let r = max(min(max(F.ao_radius, 0.01), sf.foot * 1000.0), 1e-12);
+    var d = ao_dists(sf, n, r);
     var occ = 0.0;
-    for (var i = 1; i <= 5; i++) {
-        let h = r * f32(i) / 5.0;
+    for (var k = 0u; k < AO_SAMPLES; k++) {
         // nothing farther than h occludes this sample
-        let d = scene_dist(n * h + sf.p, n * h + sf.dp, h, sf.terrain);
-        occ = max(h - d, 0.0) * (0.2 / h) + occ;
+        let h = r * f32(k + 1u) / f32(AO_SAMPLES);
+        occ = max(h - d[k], 0.0) * (0.2 / h) + occ;
     }
     return clamp(1.0 - occ * 1.2, 0.0, 1.0);
 }

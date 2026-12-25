@@ -534,6 +534,79 @@ pub fn dist_query_at(ctx: &Ctx, regs: &mut Regs, p: V8, dp: V8, radius: f32, ski
     query(ctx, regs, p, dp, radius, skip_terrain, exclude, false)
 }
 
+/// Whether any lane of `p` is within `r` of a box, axis by axis.
+#[inline(always)]
+fn near_box(p: V8, r: f32, min: Vec3, max: Vec3) -> bool {
+    let inside = |c: F8, lo: f32, hi: f32| c.ge(F8::splat(lo - r)) & c.le(F8::splat(hi + r));
+    (inside(p.x, min.x, max.x) & inside(p.y, min.y, max.y) & inside(p.z, min.z, max.z)).any()
+}
+
+/// Every object that may be within `r` of a lane of `p`, with the box of the
+/// tree's leaf it is in (an unbounded one, a plane, has none).
+#[inline(always)]
+fn each_near(sc: &Scene, p: V8, r: f32, mut visit: impl FnMut(u32, Option<(Vec3, Vec3)>)) {
+    for &i in &sc.unbounded {
+        visit(i, None);
+    }
+    let nodes = &sc.bvh.nodes;
+    if nodes.is_empty() {
+        return;
+    }
+    let mut stack = [0u32; 64];
+    let mut sp = 1;
+    while sp > 0 {
+        sp -= 1;
+        let n = &nodes[stack[sp] as usize];
+        if !near_box(p, r, n.min, n.max) {
+            continue;
+        }
+        if n.count > 0 {
+            for &item in &sc.bvh.items[n.index as usize..(n.index + n.count) as usize] {
+                visit(item, Some((n.min, n.max)));
+            }
+        } else if sp + 2 <= 64 {
+            stack[sp] = n.index;
+            stack[sp + 1] = n.index + 1;
+            sp += 2;
+        }
+    }
+}
+
+/// Ambient occlusion's samples along the normal.
+pub const AO_SAMPLES: usize = 5;
+
+/// The scene's distance (shadow-casting objects) at each of ambient
+/// occlusion's samples, which stand in even steps along `n` up to `r`, and
+/// look no farther than their height. So the box each looks through lies
+/// inside the last one's, and one walk of the tree serves them all
+/// (`skip_terrain` as in dist_query).
+pub fn ao_dists(ctx: &Ctx, regs: &mut Regs, p: V8, dp: V8, n: V8, r: F8, skip_terrain: M8) -> [F8; AO_SAMPLES] {
+    let at: [(V8, V8, f32); AO_SAMPLES] = std::array::from_fn(|k| {
+        let h = r * ((k + 1) as f32 / AO_SAMPLES as f32);
+        (n.mul_add(h, p), n.mul_add(h, dp), h.hmax())
+    });
+    let mut best = at.map(|(_, _, h)| F8::splat(h));
+    let (last, _, reach) = at[AO_SAMPLES - 1];
+    each_near(ctx.scene, last, reach, |i, leaf| {
+        let ob = &ctx.scene.objects[i as usize];
+        if !ob.shadow || skip_terrain.all() && matches!(ob.shape, Shape::Terrain(_)) {
+            return;
+        }
+        let t0 = if ctx.profile { ticks() } else { 0 };
+        let mut asked = 0;
+        for (&(p, dp, h), best) in at.iter().zip(&mut best) {
+            if leaf.is_none_or(|(min, max)| near_box(p, h, min, max)) {
+                *best = best.min(object_dist(ctx, regs, i as usize, p, dp, *best, skip_terrain, true));
+                asked += 1;
+            }
+        }
+        if ctx.profile {
+            regs.charge(i, ticks() - t0, asked);
+        }
+    });
+    best
+}
+
 /// dist_query, or AO's distance (`ao`): that one leaves out what casts no
 /// shadow (glass, lamps), and lets NURBS surfaces answer roughly from afar;
 /// physics collides with everything solid (all but the water's plane, which
@@ -563,36 +636,7 @@ fn query(ctx: &Ctx, regs: &mut Regs, p: V8, dp: V8, radius: f32, skip_terrain: M
         who = I8::select(nearer, I8::splat(i as i32), who);
         best = best.min(d);
     };
-    for &i in &sc.unbounded {
-        visit(i, regs);
-    }
-    let nodes = &sc.bvh.nodes;
-    if nodes.is_empty() {
-        return (best, who);
-    }
-    let near = |min: Vec3, max: Vec3| {
-        let r = radius;
-        let inside = |c: F8, lo: f32, hi: f32| c.ge(F8::splat(lo - r)) & c.le(F8::splat(hi + r));
-        (inside(p.x, min.x, max.x) & inside(p.y, min.y, max.y) & inside(p.z, min.z, max.z)).any()
-    };
-    let mut stack = [0u32; 64];
-    let mut sp = 1;
-    while sp > 0 {
-        sp -= 1;
-        let n = &nodes[stack[sp] as usize];
-        if !near(n.min, n.max) {
-            continue;
-        }
-        if n.count > 0 {
-            for &item in &sc.bvh.items[n.index as usize..(n.index + n.count) as usize] {
-                visit(item, regs);
-            }
-        } else if sp + 2 <= 64 {
-            stack[sp] = n.index;
-            stack[sp + 1] = n.index + 1;
-            sp += 2;
-        }
-    }
+    each_near(sc, p, radius, |i, _| visit(i, regs));
     (best, who)
 }
 
@@ -610,4 +654,53 @@ pub fn sdf_normal(prog: &crate::scene::sdf::Program, regs: &mut Regs, p: V8, dp:
         g = V8::new(F8::splat(k[0]).mul_add(d, g.x), F8::splat(k[1]).mul_add(d, g.y), F8::splat(k[2]).mul_add(d, g.z));
     }
     g * g.length_sq().max(F8::splat(1.0e-30)).rsqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ambient occlusion's five samples, found in one walk of the tree, are
+    /// the scene's distances to the bit: what a walk for each finds.
+    #[test]
+    fn occlusion_in_one_walk_is_the_distance_at_each_sample() {
+        // (a crowd, so that the tree is deep, and lanes that lie well apart)
+        let mut seed = 7u32;
+        let mut rnd = |lo: f32, hi: f32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            lo + (hi - lo) * (seed >> 8) as f32 / (1 << 24) as f32
+        };
+        let mut objects = vec![serde_json::json!({ "type": "plane" })];
+        for k in 0..240 {
+            let at = [rnd(-3.0, 3.0), rnd(0.0, 2.0), rnd(-3.0, 3.0)];
+            let (turn, size) = (rnd(0.0, 90.0), rnd(0.1, 0.5));
+            objects.push(match k % 4 {
+                0 => serde_json::json!({ "type": "sphere", "radius": size * 0.5, "position": at }),
+                1 => serde_json::json!({ "type": "box", "size": [size, 0.1, size], "position": at, "rotation": [0, turn, 20] }),
+                2 => serde_json::json!({ "type": "box", "size": [size, size, 0.05], "position": at, "shadow": false }),
+                _ => serde_json::json!({ "type": "union", "smooth": 0.05, "position": at, "children": [{ "type": "sphere", "radius": size * 0.4 }, { "type": "box", "size": [size, 0.1, 0.1] }] }),
+            });
+        }
+        let sc = Scene::from_value(&serde_json::json!({ "objects": objects }), &mut crate::scene::TerrainCache::default()).unwrap();
+        let mut near = 0;
+        crate::render::query(&sc, &crate::settings::Settings::default(), |ctx, regs| {
+            for _ in 0..500 {
+                let mut lanes = |lo: f32, hi: f32| F8::from_array(std::array::from_fn(|_| rnd(lo, hi)));
+                let p = V8::new(lanes(-3.0, 3.0), lanes(0.0, 2.0), lanes(-3.0, 3.0));
+                let n = V8::new(lanes(-1.0, 1.0), lanes(-1.0, 1.0), lanes(-1.0, 1.0)).normalize();
+                let r = lanes(0.05, 0.6);
+                let got = ao_dists(ctx, regs, p, p, n, r, M8::none_set());
+                for (k, d) in got.iter().enumerate() {
+                    let h = r * ((k + 1) as f32 / got.len() as f32);
+                    let q = n.mul_add(h, p);
+                    let want = scene_dist(ctx, regs, q, q, h.hmax(), M8::none_set());
+                    for l in 0..8 {
+                        assert_eq!(d.lane(l), want.lane(l), "sample {k}, lane {l}");
+                        near += (want.lane(l) < h.lane(l)) as u32;
+                    }
+                }
+            }
+        });
+        assert!(near > 2000, "only {near} samples had anything near them");
+    }
 }

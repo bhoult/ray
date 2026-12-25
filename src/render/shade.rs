@@ -833,11 +833,11 @@ fn occlusion(ctx: &Ctx, regs: &mut Regs, sf: &Surf, n: V8, lm: M8) -> F8 {
     let r = F8::splat(ctx.s.ao_radius.max(0.01)).min(sf.foot * 1000.0).max(F8::splat(1e-12));
 
     let skip_terrain = sf.terrain & lm;
+    let near = trace::ao_dists(ctx, regs, sf.p, sf.dp, n, r, skip_terrain);
     let mut occ = F8::zero();
-    for i in 1..=5 {
-        let h = r * (i as f32 / 5.0);
+    for (k, &d) in near.iter().enumerate() {
         // nothing farther than h occludes this sample
-        let d = trace::scene_dist(ctx, regs, n.mul_add(h, sf.p), n.mul_add(h, sf.dp), h.hmax(), skip_terrain);
+        let h = r * ((k + 1) as f32 / near.len() as f32);
         occ = (h - d).max(F8::zero()).mul_add(F8::splat(0.2) / h, occ);
     }
     (F8::one() - occ * 1.2).saturate()
