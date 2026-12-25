@@ -518,8 +518,9 @@ rests = len(whole) > 10 and took > 25.0 and gap >= took * 0.05
 enough = len(beat) > 60
 # (on the beat: the display's 16.7 ms, not the 20 to 23 of a frame and its
 # rest. Not to be told where a third of the frames take the beat by
-# themselves, or the window does not keep it, unless the rests are seen)
-if rests and enough and cycle >= 18.0 and rested < 0.7 and (late > 0.33 or window > 17.5):
+# themselves, or the window does not keep it, unless the rests are seen: a
+# fifth to a third of those frames look rested as it is, over half with one)
+if rests and enough and cycle >= 18.0 and rested < 0.5 and (late > 0.33 or window > 17.5):
     sys.exit(2)
 end(rests and enough and 0 < cycle < 18.0, (len(whole) > 10 and not rests) or (enough and cycle >= 18.0), *sys.argv[1:])
 PY
@@ -610,6 +611,14 @@ section flames
 part() { local w; w=$(grep "^test: waited .* flames" "$tmp/$3.log" | tail -1 | sed -E 's/^test: waited ([0-9]+) ms.*/\1/'); echo $((${w:-0} * $2 / 100 > $1 ? ${w:-0} * $2 / 100 : $1)); }
 # the longest time between two frames of the window (RAY_PACE), ms
 longest_of() { grep "test: pace frames" "$tmp/$1.log" | sed -E 's/.*between them [0-9.]+ \/ [0-9.]+ \/ [0-9.]+ \/ ([0-9.]+) ms.*/\1/'; }
+# and the flames themselves are in time: in the frames the run has for them on
+# a machine they were quick on, or with SECONDS more of the processor's time
+# from there, which is what 22 threads have in those frames (the wait itself
+# goes on for far longer)
+in_time() {
+  local s; s=$(grep "^test: waited .* flames" "$tmp/$1.log" | tail -1 | sed -E 's/.* at it for ([0-9.]+) s of.*/\1/')
+  under "$s" "$2"
+}
 under() { [ -n "$1" ] && awk -v v="$1" -v most="$2" 'BEGIN { exit !(v < most) }'; }
 # a fractal flame's seed dragged with the pointer (its own events, as egui
 # sees a drag): a quick draft of the flame while the button is down, the
@@ -617,7 +626,7 @@ under() { [ -n "$1" ] && awk -v v="$1" -v most="$2" 'BEGIN { exit !(v < most) }'
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 2, "resolution": 64, "position": [0, 2, 0] }] }\n' > "$tmp/one-flame.json"
 prefs "$tmp/slide"
 run slide "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150
-if grep -q "test: slide frame 28: seed = 3, flame drafts 0, the pointer at work false" "$tmp/slide.log" && grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide.log"; then pass "a flame's seed dragged: a draft while the button is down, in full when let go"; else amiss "a flame's seed dragged: a draft while the button is down, in full when let go" "$(grep 'test: slide' "$tmp/slide.log" | tr '\n' ';')" slide; fi
+if grep -q "test: slide frame 28: seed = 3, flame drafts 0, the pointer at work false" "$tmp/slide.log" && grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide.log" && in_time slide 5.5; then pass "a flame's seed dragged: a draft while the button is down, in full when let go"; else amiss "a flame's seed dragged: a draft while the button is down, in full when let go" "$(grep 'test: slide' "$tmp/slide.log" | tr '\n' ';')" slide; fi
 # (and the flames scene's own, a tenth of a second to draw in full: the
 # window does not stand still for it when the drag is let go, the flame is
 # drawn in full on a thread while its draft shows)
@@ -625,21 +634,21 @@ prefs "$tmp/slide-go"
 run slide-go saves/flames.json 100 RAY_TEST_CONFIG="$tmp/slide-go" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150 RAY_PACE=52-80
 longest=$(longest_of slide-go)
 most=$(part 70 50 slide-go)
-if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-go.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work false" "$tmp/slide-go.log" && under "$longest" "$most"; then pass "a flame let go is drawn in full without the window standing still" "its longest frame around the release: $longest ms"; else amiss "a flame let go is drawn in full without the window standing still" "the longest frame around the release ${longest:-?} ms; $(grep 'test: slide' "$tmp/slide-go.log" | tr '\n' ';')" slide-go; fi
+if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-go.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work false" "$tmp/slide-go.log" && under "$longest" "$most" && in_time slide-go 5.5; then pass "a flame let go is drawn in full without the window standing still" "its longest frame around the release: $longest ms"; else amiss "a flame let go is drawn in full without the window standing still" "the longest frame around the release ${longest:-?} ms; $(grep 'test: slide' "$tmp/slide-go.log" | tr '\n' ';')" slide-go; fi
 # (and in a scene that changes with every frame, an emitter running beside
 # the flame: the flame let go still comes in full; the scene compiled anew
 # each frame meanwhile kept it a draft for good in a first version)
 printf '{ "objects": [{ "type": "flame", "name": "flame", "preset": "random", "seed": 3, "points": 2, "resolution": 64, "position": [0, 2, 0] }, { "type": "plane" }, { "type": "emitter", "position": [2, 0.5, 0], "rate": 6, "lifespan": 1, "physics": false, "max": 20, "emit": { "type": "sphere", "radius": 0.08 } }] }\n' > "$tmp/flame-jet.json"
 prefs "$tmp/slide-jet"
 run slide-jet "$tmp/flame-jet.json" 90 RAY_TEST_CONFIG="$tmp/slide-jet" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150
-if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-jet.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide-jet.log"; then pass "a flame let go beside a running emitter comes in full too"; else amiss "a flame let go beside a running emitter comes in full too" "$(grep 'test: slide' "$tmp/slide-jet.log" | tr '\n' ';')" slide-jet; fi
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-jet.log" && grep -q "test: slide frame 75: seed = 8, flame drafts 0, the pointer at work false" "$tmp/slide-jet.log" && in_time slide-jet 5.5; then pass "a flame let go beside a running emitter comes in full too"; else amiss "a flame let go beside a running emitter comes in full too" "$(grep 'test: slide' "$tmp/slide-jet.log" | tr '\n' ';')" slide-jet; fi
 # (and the button pressed again within the time the flame takes, on the
 # view this time, and held: the flame comes in full all the same. What the
 # thread had drawn was taken up only with the pointer idle in a first
 # version, and the draft stayed until the button came up)
 prefs "$tmp/slide-hold"
 run slide-hold saves/flames.json 115 RAY_TEST_CONFIG="$tmp/slide-hold" RAY_TEST_SELECT=1 RAY_TEST_SLIDE=seed,60 RAY_TEST_WAIT="26:flames;74:flames" RAY_TEST_TIMEOUT=150 RAY_TEST_HOLD=lmb:62-110
-if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-hold.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work true" "$tmp/slide-hold.log"; then pass "a flame let go comes in full with the button held on the view meanwhile"; else amiss "a flame let go comes in full with the button held on the view meanwhile" "$(grep 'test: slide' "$tmp/slide-hold.log" | tr '\n' ';')" slide-hold; fi
+if grep -q "test: slide frame 55: .*flame drafts 1, the pointer at work true" "$tmp/slide-hold.log" && grep -q "test: slide frame 75: .*flame drafts 0, the pointer at work true" "$tmp/slide-hold.log" && in_time slide-hold 5.5; then pass "a flame let go comes in full with the button held on the view meanwhile"; else amiss "a flame let go comes in full with the button held on the view meanwhile" "$(grep 'test: slide' "$tmp/slide-hold.log" | tr '\n' ';')" slide-hold; fi
 # (and a flame that takes over a second, dragged again straight after it is
 # let go, while it is being drawn in full: the window does not wait for that
 # flame, which is given up there and then, and the flame as the second drag
@@ -657,7 +666,7 @@ full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/slide-again.log" | tail -
 # viewer starts with this flame as a draft too, and the first drag gives up
 # the flame as it was at the start, over a second in)
 gone=$(grep "test: a flame being drawn in full given up after" "$tmp/slide-again.log" | tail -1 | sed -E 's/.*after ([0-9]+) ms.*/\1/')
-if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && under "$longest" "$most" && [ -n "$gone" ] && [ "$gone" -lt "$(part 700 50 slide-again)" ] && [ -n "$full" ]; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it" "its longest frame $longest ms, the flame given up $gone ms in, and as it was left in full at frame $full"; else amiss "a flame dragged again while it is being drawn in full: the window does not wait for it" "the longest frame ${longest:-?} ms, given up ${gone:-never} ms in, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')" slide-again; fi
+if grep -q "test: slide frame 55: seed = 8, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && grep -q "test: slide frame 75: seed = 10, flame drafts 1, the pointer at work true" "$tmp/slide-again.log" && under "$longest" "$most" && [ -n "$gone" ] && [ "$gone" -lt "$(part 700 50 slide-again)" ] && [ -n "$full" ] && in_time slide-again 60; then pass "a flame dragged again while it is being drawn in full: the window does not wait for it" "its longest frame $longest ms, the flame given up $gone ms in, and as it was left in full at frame $full"; else amiss "a flame dragged again while it is being drawn in full: the window does not wait for it" "the longest frame ${longest:-?} ms, given up ${gone:-never} ms in, in full at frame ${full:-never}; $(grep 'test: slide' "$tmp/slide-again.log" | tr '\n' ';')" slide-again; fi
 section flames-opened
 # (and a scene of flames opened over another: its flames show as quick
 # drafts first and are drawn in full on the thread, the window going on
@@ -668,7 +677,7 @@ run open-flames saves/cornell.json 110 RAY_TEST_CONFIG="$tmp/open-flames" RAY_TE
 longest=$(longest_of open-flames)
 most=$(part 300 25 open-flames)
 full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-flames.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && under "$longest" "$most" && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens with drafts, the window going on" "its longest frame $longest ms, in full at frame $full"; else amiss "a scene of flames opens with drafts, the window going on" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')" open-flames; fi
+if grep -q "test: open: opened saves/flames.json (flame drafts 5)" "$tmp/open-flames.log" && under "$longest" "$most" && [ -n "$full" ] && [ "$full" -lt 95 ] && in_time open-flames 24; then pass "a scene of flames opens with drafts, the window going on" "its longest frame $longest ms, in full at frame $full"; else amiss "a scene of flames opens with drafts, the window going on" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-flames.log" | tr '\n' ';')" open-flames; fi
 # (and with a flame among them that cannot be drawn, listed before the
 # others and after them: the same. Told of the one that failed at once, the
 # window drew the others itself, beside the thread at them: 972 ms)
@@ -684,7 +693,7 @@ PY
   longest=$(longest_of open-broken-$where)
   most=$(part 300 25 open-broken-$where)
   full=$(grep "test: flame drafts 5 -> 0 at frame" "$tmp/open-broken-$where.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-  if grep -q "test: open: opened .*flames-broken-$where.json (flame drafts 5)" "$tmp/open-broken-$where.log" && under "$longest" "$most" && [ -n "$full" ] && [ "$full" -lt 95 ]; then pass "a scene of flames opens so with one that cannot be drawn listed $where" "the longest frame $longest ms, the others in full at frame $full"; else amiss "a scene of flames opens so with one that cannot be drawn listed $where" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-broken-$where.log" | tr '\n' ';')" "open-broken-$where"; fi
+  if grep -q "test: open: opened .*flames-broken-$where.json (flame drafts 5)" "$tmp/open-broken-$where.log" && under "$longest" "$most" && [ -n "$full" ] && [ "$full" -lt 95 ] && in_time "open-broken-$where" 24; then pass "a scene of flames opens so with one that cannot be drawn listed $where" "the longest frame $longest ms, the others in full at frame $full"; else amiss "a scene of flames opens so with one that cannot be drawn listed $where" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: open\|test: flame drafts' "$tmp/open-broken-$where.log" | tr '\n' ';')" "open-broken-$where"; fi
 done
 # (and the viewer started with a flame that takes longer than the window:
 # the window opens with its draft and the flame comes when it is done. It
@@ -701,7 +710,7 @@ run paste-flame saves/cornell.json 160 RAY_TEST_CONFIG="$tmp/slide-again" RAY_TE
 longest=$(longest_of paste-flame)
 most=$(part 300 25 paste-flame)
 full=$(grep "test: flame drafts 1 -> 0 at frame" "$tmp/paste-flame.log" | tail -1 | sed -E 's/.*at frame ([0-9]+).*/\1/')
-if grep -q "test: paste: pasted flame" "$tmp/paste-flame.log" && grep -q "test: flame drafts 0 -> 1 at frame" "$tmp/paste-flame.log" && under "$longest" "$most" && [ -n "$full" ]; then pass "a flame pasted shows as a draft, the window going on" "its longest frame $longest ms, in full at frame $full"; else amiss "a flame pasted shows as a draft, the window going on" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: paste\|test: flame drafts' "$tmp/paste-flame.log" | tr '\n' ';')" paste-flame; fi
+if grep -q "test: paste: pasted flame" "$tmp/paste-flame.log" && grep -q "test: flame drafts 0 -> 1 at frame" "$tmp/paste-flame.log" && under "$longest" "$most" && [ -n "$full" ] && in_time paste-flame 50; then pass "a flame pasted shows as a draft, the window going on" "its longest frame $longest ms, in full at frame $full"; else amiss "a flame pasted shows as a draft, the window going on" "the longest frame ${longest:-?} ms, in full at frame ${full:-never}; $(grep 'test: paste\|test: flame drafts' "$tmp/paste-flame.log" | tr '\n' ';')" paste-flame; fi
 # (and with the preference off, in full at every step)
 prefs "$tmp/slide-full" ', "draft_flames": false'
 run slide-full "$tmp/one-flame.json" 90 RAY_TEST_CONFIG="$tmp/slide-full" RAY_TEST_SELECT=0 RAY_TEST_SLIDE=seed,60
