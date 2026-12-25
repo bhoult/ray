@@ -428,6 +428,26 @@ many line 120 "20:F4;30:Ctrl+K;45:=line up undersides;60:Enter;85:Ctrl+Z" RAY_TE
 if [ "$(steps line)" = "undone: line up 3 objects;" ] && same line 1 5; then pass "undersides are lined up from the palette"; else fail "undersides are lined up from the palette" "$(steps line) $(grep '^test: after' "$tmp/in-line.log" | grep -o 'selected.*' | tr '\n' ' ')"; fi
 many row 130 "20:Ctrl+K;35:=repeat…;50:Enter;70:@make the row;100:Ctrl+Z" RAY_TEST_SELECT=1
 if [ "$(steps row)" = "undone: repeat left box 4 times;" ] && [ "$(grep '^test: after @make the row' "$tmp/in-row.log" | grep -o '[0-9]* objects')" = "10 objects" ]; then pass "Repeat makes a row of copies"; else fail "Repeat makes a row of copies" "$(steps row) $(grep '^test: after @make' "$tmp/in-row.log" | cut -c1-120)"; fi
+# what is falling goes on as itself when the list of objects changes: copied
+# (one, then two), and two of them deleted, in the air. (One duplicated, what
+# fell further down the list wrote its place into the object before it)
+printf '{ "camera": { "position": [0, 3, 12], "look_at": [0, 2, 0], "fov": 50 }, "objects": [{ "type": "plane", "locked": true }, { "type": "box", "name": "a", "size": [0.4, 0.4, 0.4], "position": [-4, 6, 0] }, { "type": "box", "name": "b", "size": [0.4, 0.4, 0.4], "position": [-1, 7, 0] }, { "type": "box", "name": "c", "size": [0.4, 0.4, 0.4], "position": [2, 6, 0] }, { "type": "box", "name": "d", "size": [0.4, 0.4, 0.4], "position": [5, 7, 0] }] }\n' > "$tmp/falling.json"
+fell=
+for what in "1|Ctrl+D|a a_copy b c d" "1+2|Ctrl+D|a b a_copy b_copy c d" "1+2|Delete|c d"; do
+  IFS='|' read -r sel key names <<< "$what"
+  cp "$tmp/falling.json" "$tmp/fell.json"
+  run in-fell "$tmp/fell.json" 200 RAY_TEST_CONFIG="$tmp/several" RAY_TEST_SELECT=$sel RAY_TEST_DROP=all RAY_TEST_INPUT="34:$key" RAY_TEST_SAVE=190
+  [ $on = 0 ] || fell="$fell$(python3 - "$tmp/fell.json" "$names" "$sel $key" <<'PY'
+import json, sys
+at = {"a": -4, "b": -1, "c": 2, "d": 5, "a_copy": -3.4, "b_copy": -0.4}
+got = json.load(open(sys.argv[1]))["objects"][1:]
+names = [o["name"].replace(" ", "_") for o in got]
+ok = names == sys.argv[2].split() and all(abs(o["position"][0] - at[n]) < 0.1 and o["position"][1] < 1 for n, o in zip(names, got) if "copy" not in n)
+print("" if ok else f" {sys.argv[3]}: " + ", ".join(f"{n} {o['position']}" for n, o in zip(names, got)) + ";", end="")
+PY
+)"
+done
+if [ -z "$fell" ]; then pass "what falls goes on as itself when the list of objects changes"; else fail "what falls goes on as itself when the list of objects changes" "$(echo "$fell" | cut -c1-300)"; fi
 # the view keeps its size with several selected
 views=$(grep -ho "view [0-9]*x[0-9]*" "$tmp"/in-{click,range,box,all-hide,apart}.log | sort -u | wc -l)
 if [ "$views" = 1 ]; then pass "the view keeps its size with several selected"; else fail "the view keeps its size with several selected" "$views sizes"; fi

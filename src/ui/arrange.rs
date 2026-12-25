@@ -390,14 +390,19 @@ impl App {
         self.carry_out_and_say(done, &format!("nothing to copy: {why}"), why);
     }
 
-    /// Copies what is selected to the clipboard, a list of objects each where
-    /// it is seen; `cut`: and takes it out of the scene.
-    pub(super) fn copy_several(&mut self, cut: bool) {
+    /// What is selected as the clipboard has it: a list of objects, each
+    /// where it is seen.
+    pub(super) fn several_text(&self) -> String {
         let mut nodes = several::on_their_own(self.doc.objects(), &self.sel.places());
-        let name = several::said(self.doc.objects(), &self.sel.places());
         let v = if nodes.len() == 1 { nodes.remove(0) } else { Value::Array(nodes) };
-        let Ok(text) = serde_json::to_string_pretty(&v) else { return };
-        self.ctx.copy_text(text);
+        serde_json::to_string_pretty(&v).unwrap_or_default()
+    }
+
+    /// Copies what is selected to the clipboard; `cut`: and takes it out of
+    /// the scene.
+    pub(super) fn copy_several(&mut self, cut: bool) {
+        let name = several::said(self.doc.objects(), &self.sel.places());
+        self.ctx.copy_text(self.several_text());
         if !cut {
             self.say(format!("copied {name} (Ctrl+V adds them, here or in another scene)"));
         } else if self.delete_several() {

@@ -4869,7 +4869,7 @@ impl App {
                 self.item(ui, Act::Lock);
                 self.item(ui, Act::Repeat);
                 let line = ui.menu_button("Line up", |ui| self.line_up_menu(ui));
-                self.test_menu(ui, "line up", &line.response);
+                script::mark(ui.ctx(), "Line up", line.response.rect);
                 self.item(ui, Act::SetDown);
                 self.item(ui, Act::Drop);
                 ui.separator();
@@ -6025,6 +6025,7 @@ impl eframe::App for App {
         {
             let text = match (&self.sel, text.as_str()) {
                 (Selection::Node { top, sub }, "selection") => self.doc.node(*top, sub).and_then(|n| serde_json::to_string_pretty(n).ok()).unwrap_or_default(),
+                (Selection::Several(_), "selection") => self.several_text(),
                 _ => text,
             };
             self.paste(&text);
