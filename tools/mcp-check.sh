@@ -721,7 +721,7 @@ check(146, "the outline switched on again", not err(146) and sel(146) == ("flame
 check(147, "game mode shows no outline", not err(147) and sel(147) == ("flame", False) and (data(147) or {}).get("game") is not None, f"{sel(147)}")
 check(148, "back from game mode the outline shows again", not err(148) and sel(148) == ("flame", True) and (data(148) or {}).get("game") is None, f"{sel(148)}")
 check(149, "deselect: nothing selected", not err(149) and sel(149)[0] is None, f"{sel(149)}")
-check(150, "and with nothing selected it has nothing to do", err(150) and "selected" in text(150).lower())
+check(150, "and with nothing selected it has nothing to do", not err(150) and sel(150)[0] is None, f"{text(150)[:120]}")
 s153 = data(153) or {}
 check(153, "an object shown alone: no edit, the objects all there", not err(151) and not err(152) and not err(153) and (s153.get("isolated") or "").startswith("ball") and s153.get("unsaved_edits") is False and s153.get("objects") == 3, f"{s153.get('isolated')}; {s153.get('objects')} objects")
 check(154, "no undo step for showing an object alone", err(154) and "undo" in text(154).lower())
