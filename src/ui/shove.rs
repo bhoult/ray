@@ -902,6 +902,19 @@ mod tests {
         assert!(p.shove.weighs.is_empty() && p.shove.stands.map(|s| s.0) == Some(1));
     }
 
+    /// When game mode ends, what the walker was pushing is no longer being
+    /// pushed: it slides to a stop like anything else.
+    #[test]
+    fn nothing_is_pushed_once_the_walker_has_gone() {
+        let mut p = Play::new(json!([floor(), crate_of([0.6, 1.2, 0.6], [0.0, 0.6, -1.2], 20.0)]), [0.0; 3], 1.8);
+        p.run(GO, 0.7);
+        assert!(p.world.bodies.iter().any(Body::yields), "it should be pushing it");
+        p.world.walker = None;
+        let Play { doc, scene, world, .. } = &mut p;
+        world.step(scene, &Settings::default(), DT, &mut |_| None);
+        assert!(!world.bodies.is_empty() && !world.bodies.iter().any(Body::yields), "still pushed, by nobody: {}", doc["objects"][1]["position"]);
+    }
+
     /// What falls on its head or is thrown at it does not end up in it, nor
     /// fling it about; in a corner too.
     #[test]

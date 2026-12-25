@@ -1239,10 +1239,10 @@ impl World {
     /// (a row of crates goes as one, or not at all); and what leans on the
     /// walker stays awake (asleep, it hung there when the walker had gone).
     fn shoved(&mut self, shoves: &[Shove], contacts: &[Contact], gravity: f32, h: f32) {
-        let Some(w) = self.walker else { return };
         for b in &mut self.bodies {
             (b.urge, b.left) = (Vec3::ZERO, 0.0);
         }
+        let Some(w) = self.walker else { return };
         for s in shoves {
             let b = &mut self.bodies[s.b];
             let want = w.want.dot(s.on.push);
