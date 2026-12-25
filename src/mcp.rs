@@ -174,7 +174,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ("drop_all", "Let every movable object fall and settle with the physics (locked objects, terrain and water stay).", json!({"type": "object", "properties": {}}), "drop_all"),
         (
             "wait",
-            "Wait until something is over, instead of asking viewer_status again and again: the camera's glides (`for`: \"glide\", the default: after glide_camera, a view gone to, once around), a recording with its file whole (\"recording\": after render_video or a recording command), or just `seconds`. At most `timeout` seconds (default 30, at most 110; a long video wants several waits). Returns the viewer's status with `waited` (seconds) and `timed_out` (true: it was still going).",
+            "Wait until something is over, instead of asking viewer_status again and again: the camera's glides (`for`: \"glide\"), a recording with its file whole (\"recording\"), or just `seconds`. A long video wants several waits. Returns the viewer's status with `waited` (seconds) and `timed_out` (true: it was still going).",
             json!({"type": "object", "properties": {
                 "for": {"type": "string", "enum": ["glide", "recording", "seconds"], "description": "What to wait for (default: glide; seconds when `seconds` is given)."},
                 "timeout": {"type": "number", "description": "The longest to wait, seconds (default 30, at most 110)."},
@@ -190,13 +190,13 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "glide_camera",
-            "Ease the camera to a pose over some seconds (smoothly, or at an even rate): position, look_at, yaw_degrees (the short way round) or turn_degrees (by that much, either way, any amount), pitch_degrees, fov_degrees. Or round a point: orbit_degrees (by that much, either way; 360 is once around, a turntable when even) about `around` (a point; without it, what is in the middle of the view), the point staying where it is in the view; pitch_degrees and fov_degrees glide with it, a position or look_at given with it do not apply. Or through saved views in turn in one smooth curve, a fly-through: through_views (true: all of them in order; or a list of their numbers or names), `seconds` for all of it (3 a view unless given). In game mode only the look moves: the walker turns where it stands (walk with hold_keys meanwhile), and there is no orbit. Seconds are the scene's: during a steady recording they pass a video frame at a time, so the motion is smooth in the video.",
+            "Ease the camera to a pose over some seconds: position, look_at, yaw_degrees (the short way round) or turn_degrees (by that much, any amount), pitch_degrees, fov_degrees. Or round a point: orbit_degrees (360 is once around, a turntable when even) about `around`, the point staying where it is in the view; pitch_degrees and fov_degrees glide with it, position and look_at do not apply. Or through saved views in one smooth curve: through_views, `seconds` for all of it (3 a view unless given). In game mode only the look moves: the walker turns where it stands (walk with hold_keys meanwhile), and there is no orbit. Seconds are the scene's: during a steady recording they pass a video frame at a time.",
             json!({"type": "object", "properties": {
                 "position": {"type": "array", "items": {"type": "number"}},
                 "look_at": {"type": "array", "items": {"type": "number"}},
                 "yaw_degrees": {"type": "number"},
                 "turn_degrees": {"type": "number"},
-                "orbit_degrees": {"type": "number", "description": "Round a point by this much (360: once around)."},
+                "orbit_degrees": {"type": "number", "description": "Round a point by this much, either way."},
                 "around": {"type": "array", "items": {"type": "number"}, "description": "The point an orbit goes round (default: what is in the middle of the view)."},
                 "through_views": {"description": "Fly through saved views in turn: true for all of them, or a list of numbers (from 1) or names.", "oneOf": [{"type": "boolean"}, {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}}]},
                 "pitch_degrees": {"type": "number"},
@@ -209,15 +209,15 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "render_video",
-            "Record a video a frame at a time at full quality, into the videos folder: every frame rendered at width x height whatever the window's size (no panels, crosshair or selection outline), each pixel given `samples` samples, the scene moving 1/fps between frames however long a frame takes (glide_camera, hold_keys, game mode, physics and the water all keep to it, so the video plays smoothly). Encoded by x264 at `quality`, with the scene's sound (blows, splashes, steps, wind and waves, in time with the picture) unless Preferences > Sound > sound in videos is off. It keeps the GPU and the CPU busy at most max_load of the time (0.9 by default), so the computer stays usable while it runs. With seconds it ends by itself after that much video (exactly seconds x fps frames); stop: true ends it sooner. viewer_status's recording shows the progress (frames, seconds_a_frame, eta_seconds); the file is whole once last_video names it. A 1080p frame of a fractal at 16 samples takes seconds; the scene's render settings (mode, bounces, max_steps, detail) still apply.",
+            "Record a video a frame at a time at full quality, into the videos folder: every frame at width x height whatever the window's size, without panels, crosshair or outline, the scene moving 1/fps between frames however long one takes (glide_camera, hold_keys, game mode, physics and water keep to it). With the scene's sound, unless the preference video_sound is off. It ends by itself after `seconds` of video (exactly seconds x fps frames), or with stop: true. viewer_status's recording shows the progress (frames, seconds_a_frame, eta_seconds); the file is whole once last_video names it. A 1080p frame of a fractal at 16 samples takes seconds; the render settings (mode, bounces, max_steps, detail) apply.",
             json!({"type": "object", "properties": {
                 "width": {"type": "integer", "description": "Pixels (default 1920)."},
                 "height": {"type": "integer", "description": "Pixels (default 1080)."},
                 "fps": {"type": "integer", "description": "Frames a second (default 30)."},
-                "samples": {"type": "integer", "description": "Samples a pixel in every frame (default 16, which smooths the edges; path-traced scenes want hundreds; 0: until the frame converges at the render settings' max_samples)."},
+                "samples": {"type": "integer", "description": "Samples a pixel in every frame (default 16; path-traced scenes want hundreds; 0: until it converges, at most the settings' max_samples)."},
                 "quality": {"type": "integer", "description": "x264's crf: lower is sharper and bigger (default 16; 0 is lossless)."},
                 "seconds": {"type": "number", "description": "Seconds of video; it then ends by itself (default: until stopped)."},
-                "max_load": {"type": "number", "description": "The share of the time it keeps the GPU and the CPU busy (default 0.9: after each pass it rests a ninth as long, so the computer stays usable; 1: flat out, 0.1 at least)."},
+                "max_load": {"type": "number", "description": "The share of the time it keeps the GPU and the CPU busy (default 0.9, so the computer stays usable; 0.1 to 1)."},
                 "stop": {"type": "boolean", "description": "End the recording now."}
             }}),
             "render_video",
@@ -230,10 +230,10 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
             json!({"type": "object", "properties": {"path": {"type": "string"}, "replace": {"type": "boolean"}}}),
             "save",
         ),
-        ("open_scene", "Open another scene file in the viewer. Unsaved edits of the scene left are kept in a file of their own (its kept_edits when it is opened again: run_command 'recover unsaved edits'); where they cannot be, it is not left, and the answer says why. A screenshot the viewer saved (P / F12, or run_command screenshot: a PNG in the screenshots folder) opens too, as the moment it was taken: the scene with its edits then, the camera exactly, every render setting, and in game mode the walker at its height; the scene file it was taken of becomes the one edited (saving writes there).", json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}), "open"),
+        ("open_scene", "Open another scene file in the viewer. Unsaved edits of the scene left are kept in a file of their own (its kept_edits when it is opened again: run_command 'recover unsaved edits'); where they cannot be, it is not left, and the answer says why. A screenshot the viewer saved (P / F12, or run_command screenshot) opens too, as the moment it was taken: the scene with its edits then, the camera, every render setting, the walker in game mode; saving then writes to the scene file it was taken of.", json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}), "open"),
         (
             "quick_save",
-            "Keep everything as it is now in the viewer's quick save slot (F5; the quick save file in the viewer's Preferences, saves/quicksave.json by default; the reply's \"saved\" gives the path): the scene with its unsaved edits, the camera exactly where it is, every render setting. `ray <that file> -o shot.png` renders that view headless.",
+            "Keep everything as it is now in the viewer's quick save slot (F5; the answer's \"saved\" is the file): the scene with its unsaved edits, the camera, every render setting. `ray <that file> -o shot.png` renders that view headless.",
             json!({"type": "object", "properties": {}}),
             "quick_save",
         ),

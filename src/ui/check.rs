@@ -179,6 +179,7 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
             }
         }
     }
+    let lowest_of_all = there.iter().map(|&i| boxes[i].min.y).fold(f32::INFINITY, f32::min);
     let mut seen = vec![false; n];
     let mut aloft = Vec::new();
     for &i in &asked {
@@ -205,6 +206,7 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
         let under = together.iter().filter_map(|&j| solids.sweep(j, Other::AllBut(&together), DOWN).map(|s| (j, s))).min_by(|a, b| a.1.travel.total_cmp(&b.1.travel));
         let tall = together.iter().map(|&j| boxes[j].size().y).fold(0.0, f32::max);
         let lowest = under.map_or(i, |u| u.0);
+        let low = together.iter().map(|&j| boxes[j].min.y).fold(f32::INFINITY, f32::min);
         let with = if together.len() > 1 { format!(" (with {})", some_names(doc, &together.iter().copied().filter(|&j| j != lowest).collect::<Vec<_>>())) } else { String::new() };
         match under {
             Some((j, s)) if s.travel < (tall * 0.35).clamp(0.05, 0.5) => {
@@ -212,6 +214,9 @@ pub fn geometry(solids: &Solids, doc: &Value, n: usize, of: &[usize], until: Ins
                 found.problems.push((2.0, format!("{}{with} floats {} above {on}: {} sets it down", name(j), metres(s.travel), by(Vec3::new(0.0, -s.travel, 0.0)))));
             }
             Some((j, s)) => aloft.push((j, format!("{}{with} {} above {}", name(j), metres(s.travel), solids.at(s.at, j).map_or("the rest".into(), name)))),
+            // (a floor with a room on it, and nothing in the scene lower: it
+            // is the ground there)
+            None if together.len() > 1 && low <= lowest_of_all => {}
             None => aloft.push((i, format!("{}{with} above nothing", name(i)))),
         }
     }
@@ -378,6 +383,7 @@ pub fn standing(now: &Now, tops: &[usize]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{format, place, words};
     use super::*;
     use crate::scene::{Scene, TerrainCache};
     use std::sync::Arc;
@@ -405,6 +411,38 @@ mod tests {
         ]);
         l.as_array_mut().unwrap().extend(more.as_array().unwrap().clone());
         l
+    }
+
+    /// The example every session reads (format.rs) is one to follow: every
+    /// field and material in it is there, it compiles, its "place"s work, and
+    /// the check has nothing to say of what comes of it.
+    #[test]
+    fn the_pages_example_is_sound() {
+        let library: Value = serde_json::from_str(include_str!("../../library/materials.json")).unwrap();
+        let mut list: Vec<Value> = serde_json::from_str(format::EXAMPLE).unwrap();
+        let names: Vec<String> = library.as_object().unwrap().keys().cloned().collect();
+        let mut w = words::Words::new(&names, &[]);
+        let mut places = Vec::new();
+        for (i, n) in list.iter_mut().enumerate() {
+            places.extend(n.as_object_mut().unwrap().remove("place").map(|p| (i, p)));
+            w.node(n, "it");
+        }
+        assert!(w.errors.is_empty() && w.warnings.is_empty(), "{:?} {:?}", w.errors, w.warnings);
+        assert_eq!(places.len(), 2);
+        let now = of(json!({ "objects": list, "materials": library }));
+        assert!(now.scene.problems.is_empty(), "{:?}", now.scene.problems);
+        let mut solids = Solids::new(&now.scene, list.len());
+        for (i, p) in &places {
+            let p = place::read(p, &|v| list.iter().position(|o| o.get("name") == Some(v)).ok_or("no such object".into())).unwrap();
+            place::put(&mut solids, *i, &p, true, &|i| list[i]["name"].to_string()).unwrap();
+        }
+        for (i, n) in list.iter_mut().enumerate() {
+            n["position"] = place::moved(n, solids.moved(i));
+        }
+        assert!((list[2]["position"][1].as_f64().unwrap() - 0.75).abs() < 1e-3, "the lamp stands on the table: {}", list[2]["position"]);
+        let now = of(json!({ "objects": list, "materials": library }));
+        let f = geometry(&Solids::new(&now.scene, list.len()), &now.doc, list.len(), &[], Instant::now() + Duration::from_secs(20));
+        assert!(f.problems.is_empty() && f.notes.is_empty(), "{:?} {:?}", f.problems, f.notes);
     }
 
     /// What floats a little, what has sunk in and what is out of sight inside
@@ -450,6 +488,15 @@ mod tests {
         assert_eq!(v["touches"], json!("table"));
         assert!(v.get("problems").is_none(), "{v}");
         assert!((v["bounds"]["max"][1].as_f64().unwrap() - 0.76).abs() < 1e-4);
+        // without any ground a floor is it, for what stands on it; what lies
+        // beyond its edge has nothing under it
+        let (p, notes) = stands(json!([
+            { "type": "box", "name": "floor", "size": [4, 0.1, 4], "position": [0, -0.05, 0] },
+            { "type": "box", "name": "crate", "position": [0, 0.5, 0] },
+            { "type": "sphere", "name": "ball", "position": [9, 1, 0] }
+        ]));
+        assert!(p.is_empty(), "{p:?}");
+        assert_eq!(notes, ["in the air, touching nothing: ball above nothing"]);
     }
 
     /// The picture: what no light reaches, what is burnt out, and what the

@@ -362,8 +362,9 @@ mod tests {
                 w.definition(m.as_object().unwrap(), k);
             }
             // (these are there: cylinders asked for rounded edges, which they
-            // do not have)
-            w.warnings.retain(|w| !w.contains(": cylinder has no field 'rounding'"));
+            // do not have, and the water's buoys, capsules given a height,
+            // where a capsule goes from "a" to "b")
+            w.warnings.retain(|w| !w.contains(": cylinder has no field 'rounding'") && !w.contains(": capsule has no field 'height'"));
             assert!(w.errors.is_empty() && w.warnings.is_empty(), "{name}: {:?} {:?}", w.errors, w.warnings);
         }
     }

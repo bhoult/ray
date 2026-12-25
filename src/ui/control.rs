@@ -1176,10 +1176,10 @@ fn told(a: &Value) -> bool {
 }
 
 /// The answer to a change of settings: all of them, or to a reader those it
-/// set (all where it set none).
+/// set (all where it set none), each where it is in the whole answer.
 fn what_was_set(a: &Value, all: Value) -> Value {
     match a.get("set").and_then(Value::as_object) {
-        Some(set) if told(a) && !set.is_empty() => json!({ "set": set.keys().filter_map(|k| Some((k.clone(), all.get(k)?.clone()))).collect::<Map<_, _>>() }),
+        Some(set) if told(a) && !set.is_empty() => Value::Object(set.keys().filter_map(|k| Some((k.clone(), all.get(k)?.clone()))).collect()),
         _ => all,
     }
 }

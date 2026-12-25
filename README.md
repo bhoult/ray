@@ -565,7 +565,7 @@ Built for what goes wrong when a scene is built from numbers alone:
 - **Being told.** An edit's answer says what the object touches and what floats or has sunk in, with the move that puts it right; `check_scene` says so for the whole scene.
 - **Looking.** A screenshot with `views`, `object` or `position` is drawn aside (`src/ui/look.rs`: ray's CPU renderer on half the cores at a low priority), so the view, its camera, what it has gathered, the selection and the undo steps stay as they are.
 
-The answers are short for an assistant. A program that writes to the socket itself has the long ones it always had, unless it sends `"tell": true`.
+The answers are short for an assistant: of an object what has come of it, of settings and preferences those that were set (called with none, all of them). A program that writes to the socket itself has the long ones it always had, unless it sends `"tell": true`.
 
 | tool | |
 | --- | --- |
