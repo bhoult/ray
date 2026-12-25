@@ -796,18 +796,24 @@ pub fn ungroup(objects: &[Value], places: &[Place]) -> Option<Done> {
 
 /// Moves each of `moves` by its own way in the world. None: none moves.
 pub fn moved(objects: &[Value], sel: &Selection, moves: &[(Place, V3)], name: String) -> Option<Done> {
-    let moves: Vec<&(Place, V3)> = moves.iter().filter(|m| m.1.iter().any(|v| v.abs() > 1e-9) && node(objects, &m.0).is_some()).collect();
+    let moves: Vec<(Place, V3)> = moves.iter().filter(|m| m.1.iter().any(|v| v.abs() > 1e-9) && node(objects, &m.0).is_some()).cloned().collect();
     if moves.is_empty() {
         return None;
     }
     let mut done = each(objects, &[], name, 0, sel, |_| {});
+    shift_each(&mut done.objects, &moves);
+    Some(done)
+}
+
+/// Moves each of `moves` (none inside another) by its own way in the world,
+/// where they are.
+pub fn shift_each(objects: &mut [Value], moves: &[(Place, V3)]) {
     for (at, d) in moves {
         let frame = frame_of(objects, at);
-        if let Some(n) = at.1.iter().try_fold(done.objects.get_mut(at.0)?, |n, &k| doc::child_mut(n, k)) {
+        if let Some(n) = objects.get_mut(at.0).and_then(|n| at.1.iter().try_fold(n, |n, &k| doc::child_mut(n, k))) {
             shift(n, &frame, *d);
         }
     }
-    Some(done)
 }
 
 fn middle(points: &[V3]) -> V3 {

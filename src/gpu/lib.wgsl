@@ -2251,14 +2251,12 @@ fn gone(w: f32) -> f32 {
 
 /// The share of a stretch `w` wide about `x` that lies on lines `2 c` wide at
 /// every whole number (render/pattern.rs lines).
-fn lines_to(x: f32, c: f32) -> f32 {
-    let r = floor(x + 0.5);
-    return r * 2.0 * c + clamp(x - r, -c, c);
-}
-
 fn lines(x: f32, c: f32, w0: f32) -> f32 {
     let w = max(w0, 1e-4);
-    return (lines_to(x + w * 0.5, c) - lines_to(x - w * 0.5, c)) / w;
+    let ends = vec2f(x + w * 0.5, x - w * 0.5);
+    let r = floor(ends + 0.5);
+    let part = clamp(ends - r, vec2f(-c), vec2f(c));
+    return min(((r.x - r.y) * 2.0 * c + (part.x - part.y)) / w, 1.0);
 }
 
 /// The same of one line, `d` off its middle.
@@ -2323,7 +2321,8 @@ const EITHER: u32 = 0x3706u;
 /// The roughness of finishes `a` and `b`, `t` of the second, where a pixel is
 /// `w` wide on the pattern: far off, where it shows some of both, their mean
 /// by what each reflects (render/pattern.rs finish).
-fn finish(kind: u32, a: f32, b: f32, t: f32, w: f32) -> f32 {
+fn finish(kind: u32, a: f32, b: f32, t0: f32, w: f32) -> f32 {
+    let t = clamp(t0, 0.0, 1.0);
     let blend = mix(a, b, t);
     let k = ramp01(w, 0.02, 0.1);
     if (k <= 0.0 || ((EITHER >> kind) & 1u) == 0u) {
@@ -2350,7 +2349,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
     }
     // how far the pixel reaches where the points are warped, and how much of
     // these patterns it shows
-    let wide = ft.round * (w * WARP_SLOPE + 1.0);
+    let wide = ft.round * (max(w, 0.0) * WARP_SLOPE + 1.0);
     var keep = 1.0;
     if (warps) {
         if (far) {
@@ -2390,7 +2389,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
                 let c = cos(vec2f(uv.x - uv.y, uv.x + uv.y) * PI) * clamp(vec2f(1.5) - wd, vec2f(0.0), vec2f(1.0));
                 s = over(s, (c.x - c.y) * up * (8.0 / (PI * PI)), k);
             }
-            return vec2f(s * -0.5 + 0.5, 1.0);
+            return vec2f(clamp(s * -0.5 + 0.5, 0.0, 1.0), 1.0);
         }
         case 2u: {
             let f = fract(q);
@@ -2473,7 +2472,8 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             let dw = wide * 1.5;
             var t = 1.0 - sstep(0.0, gap, d * sharp);
             if (far) {
-                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0)), keep);
+                // (not for lines so soft that they fill the cells)
+                t = over(mean.x, over(t, line1(d, c, dw), clamp(dw / c - 0.5, 0.0, 1.0) * (1.0 - ramp01(c, 0.05, 0.15))), keep);
             }
             return vec2f(t, select(over(mean.y, v.z * 0.5 + 0.75, keep), 1.0, kind == 9u));
         }
@@ -2485,22 +2485,41 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             return vec2f(over(mean.x, t * t * (3.0 - t - t), keep), 1.0);
         }
         case 11u, 14u, 15u: {
-            // stripes, waves, ripples: a sine, faded by the cycles a pixel spans
+            // stripes, waves, ripples: a sine, faded by the cycles a pixel
+            // spans to its mean where it is in its cycle (render/pattern.rs)
             var k = 1.0;
+            var rest = 0.5;
             if (far) {
+                let wp = max(warp, 0.0);
+                var gain = sharp * 0.5;
+                var turn = q.y;
                 var cycles = wa.y;
-                var bend = warp * 0.5;
-                if (kind == 14u) {
-                    cycles = sqrt(wa.x * wa.x * 0.45 + wa.y * wa.y + wa.z * wa.z * 0.33);
-                    bend = warp * 0.8;
-                } else if (kind == 15u) {
-                    let out = 1.0 / max(length(q.xz), 1e-6);
+                var bend = wp * ft.round;
+                var lost = 0.0;
+                if (kind == 11u) {
+                    gain = sharp * 2.0;
+                    bend *= 0.5;
+                    lost = wp * wp * (0.62 * 0.62);
+                } else if (kind == 14u) {
+                    let kx = shown(wa.x, 0.5);
+                    let kz = shown(wa.z, 0.65);
+                    turn += sin(q.x * PI) * kx * 0.3 + sin(q.z * (PI * 1.3)) * kz * 0.2;
+                    bend = sqrt(bend * bend * 0.64 + wa.x * wa.x * 0.45 + wa.z * wa.z * 0.33);
+                    lost = wp * wp * (1.95 * 1.95) + (1.0 - kx * kx) * 2.47 + (1.0 - kz * kz) * 0.89;
+                } else {
+                    turn = length(q.xz);
+                    let out = 1.0 / max(turn, 1e-6);
                     cycles = along(ft, vec3f(q.x * out, 0.0, q.z * out));
-                    bend = warp * 0.4;
+                    bend *= 0.4;
+                    lost = wp * wp * (0.49 * 0.49);
                 }
-                k = shown(length(vec2f(cycles, bend * ft.round)), 1.0);
-                if (k <= 0.0) {
-                    return vec2f(0.5, 1.0);
+                k = shown(length(vec2f(cycles, bend)), 1.0);
+                if (k < 1.0) {
+                    let slope = 1.0 / sqrt((1.0 / (gain * gain) + min(lost, 1.0) * TAU) * exp(max(lost - 1.0, 0.0)));
+                    rest += (clamp(sin(turn * TAU) * slope + 0.5, 0.0, 1.0) - 0.5) * (shown(cycles, 1.0) - k);
+                    if (k <= 0.0) {
+                        return vec2f(rest, 1.0);
+                    }
                 }
             }
             var f = 0.0;
@@ -2516,7 +2535,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
             } else {
                 t = clamp((sin((f * (warp * 0.5) + length(q.xz)) * TAU) * sharp) * 0.5 + 0.5, 0.0, 1.0);
             }
-            return vec2f(over(0.5, t, k), 1.0);
+            return vec2f(select(rest + (t - 0.5) * k, t, k >= 1.0), 1.0);
         }
         case 12u: {
             let uv = plane_uv(q, n) * vec2f(1.0, 2.0);
@@ -2618,7 +2637,7 @@ fn pattern(kind: u32, q0: vec3f, n: vec3f, warp: f32, sharp: f32, ft: Foot, mean
                 // the glass of the cell's window, without the bar down its middle
                 let soft = 0.02 / sharp;
                 let glass = max(lines(uu - 0.5, max(0.36 - soft, 0.0), wu) - lines(uu - 0.5, 0.012 + soft * 0.5, wu), 0.0) * lines(vv - 0.53, max(0.33 - soft, 0.0), wv);
-                win = over(win, glass, ramp01(max(wu, wv), 0.01, 0.04));
+                win = over(win, glass, ramp01(max(wu, wv) * sharp, 0.01, 0.04));
                 // a wall seen along itself shows its floors long after the
                 // windows on each have run together
                 row = gone(wu * 1.3);

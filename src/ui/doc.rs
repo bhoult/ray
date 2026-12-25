@@ -6,7 +6,12 @@ use super::history::{change, name_of};
 use crate::math::{Mat3, Vec3};
 use crate::settings::Settings;
 use serde_json::{Map, Value};
-use std::time::Instant;
+use std::fs::{File, Metadata};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Instant, SystemTime};
 
 /// Where a node stands in the document as it is now: `objects[top]`, then
 /// child indices down its tree. (An edit that puts objects in or takes them
@@ -249,7 +254,28 @@ impl Doc {
             self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), after: None, name: None });
             self.may_join = !force && soon;
         }
-        self.edited();
+        self.edited(force);
+    }
+
+    /// `checkpoint(false)` for a key that repeats: it says what it does to
+    /// what is selected, and is one step with the last where that was the
+    /// same just now. (Found out by comparing the scenes, as a checkpoint's
+    /// edit is, that took 12 to 16 ms a repeat in the largest scene.)
+    pub fn again(&mut self, what: String) {
+        let soon = self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
+        let same = self.undo.last().is_some_and(|s| s.v.is_some() && s.name.as_ref() == Some(&what) && s.sel == self.sel);
+        if !(same && soon) {
+            self.push(Step { v: Some(self.v.clone()), state: self.state, picture: None, sel: self.sel.clone(), after: None, name: Some(what) });
+        }
+        self.edited(false);
+    }
+
+    /// `again`, of what is selected (several), which stays selected.
+    pub fn again_of(&mut self, what: String, sel: &Selection) {
+        self.again(what);
+        if let Some(s) = self.undo.last_mut() {
+            (s.sel, s.after) = (sel.clone(), Some(sel.clone()));
+        }
     }
 
     /// `checkpoint(true)`, for a step with a name of its own.
@@ -279,21 +305,8 @@ impl Doc {
         let old = std::mem::replace(&mut self.v, v);
         self.push(Step { v: Some(old), state: self.state, picture: None, sel: before.clone(), after: Some(after.clone()), name: Some(name) });
         self.may_join = false;
-        self.edited();
+        self.edited(true);
         self.touch();
-    }
-
-    /// `put`, of what a key does each time it is pressed: one step with the
-    /// one before it, if that did the same to the same nodes just now.
-    pub fn put_more(&mut self, name: String, v: Value, sel: &Selection) {
-        let soon = self.in_hand || self.last_edit.is_some_and(|t| t.elapsed().as_secs_f32() < JOIN_SECS);
-        if soon && self.undo.last().is_some_and(|s| s.v.is_some() && s.name.as_ref() == Some(&name) && s.after.as_ref() == Some(sel)) {
-            self.v = v;
-            self.edited();
-            self.touch();
-        } else {
-            self.put(name, v, sel, sel);
-        }
     }
 
     /// The picture's settings (nothing of the scene) are changed from
@@ -304,7 +317,7 @@ impl Doc {
         if !(same && (self.in_hand || soon)) {
             self.push(Step { v: None, state: self.state, picture: Some(before), sel: self.sel.clone(), after: None, name: Some(what.to_string()) });
         }
-        self.edited();
+        self.edited(false);
     }
 
     fn push(&mut self, step: Step) {
@@ -313,11 +326,15 @@ impl Doc {
             self.undo.remove(0);
         }
         self.redo.clear();
+        self.named.take();
     }
 
-    fn edited(&mut self) {
-        self.in_hand = self.hand.is_some();
-        self.last_edit = Some(Instant::now());
+    /// An edit begins; `whole`: a step in itself, which nothing after it is
+    /// part of, not even what the user has hold of (it may be another's: an
+    /// assistant's, over the control socket, while a slider is held).
+    fn edited(&mut self, whole: bool) {
+        self.in_hand = !whole && self.hand.is_some();
+        self.last_edit = (!whole).then(Instant::now);
     }
 
     /// Marks the document changed (after an edit).
@@ -370,11 +387,16 @@ impl Doc {
                 let is = |p: &Place| node_in(d, p.0, &p.1).map(|n| (n.get("type").cloned(), n.get("name").cloned()));
                 if *s == Selection::None { None } else { s.places().iter().map(is).collect() }
             };
-            let count = |d: &Value| d.get("objects").and_then(Value::as_array).map_or(0, Vec::len);
+            // (looks like the one selected, but is it? Not if one came or
+            // went in a list on the way down to it)
+            let lists = |d: &Value| {
+                let parts = |p: &Place| (0..p.1.len()).map(|k| node_in(d, p.0, &p.1[..k]).map_or(0, |n| children(n).len())).collect::<Vec<_>>();
+                (d.get("objects").and_then(Value::as_array).map_or(0, Vec::len), self.sel.places().iter().map(parts).collect::<Vec<_>>())
+            };
             if let Some(after) = step.after {
                 sel = Some(step.sel.there(&self.v));
                 (other.sel, other.after) = (after, Some(step.sel));
-            } else if count(&old) != count(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
+            } else if lists(&old) != lists(&self.v) || of(&old, &self.sel) != of(&self.v, &self.sel) {
                 sel = Some(if of(&self.v, &step.sel).is_some() { step.sel } else { Selection::None });
             }
             other.v = Some(old);
@@ -384,6 +406,7 @@ impl Doc {
         }
         self.last_edit = None;
         self.in_hand = false;
+        self.named.take();
         (Back { what, picture: step.picture, scene, sel }, other)
     }
 
@@ -638,12 +661,12 @@ impl Doc {
         }
     }
 
-    /// Saves to `path` (pretty JSON).
-    pub fn save(&mut self, path: &std::path::Path) -> Result<(), String> {
+    /// Saves to `path` (pretty JSON). The time the file has then.
+    pub fn save(&mut self, path: &Path) -> Result<Option<SystemTime>, String> {
         let text = serde_json::to_string_pretty(&self.v).map_err(|e| e.to_string())?;
-        std::fs::write(path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+        let at = write_whole(path, &(text + "\n")).map_err(|e| format!("{}: {e}", path.display()))?;
         self.set_unsaved(false);
-        Ok(())
+        Ok(at)
     }
 
     /// Saving wrote `keys` (the camera, the render settings): no edit of the
@@ -657,6 +680,79 @@ impl Doc {
             }
         }
     }
+}
+
+/// Writes `text` as the file `path`, whole or not at all: beside it, on the
+/// disk, and only then in its place. (Written over from its beginning, a
+/// scene saved to a full disk was an empty file.) The time the file has
+/// then: this one's, though another program writes it the next moment.
+pub fn write_whole(path: &Path, text: &str) -> std::io::Result<Option<SystemTime>> {
+    static N: AtomicU32 = AtomicU32::new(0);
+    // (through a link, to what it points at)
+    let to = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // (a file that may not be written is not replaced either, as its folder
+    // alone would allow)
+    let there = match File::options().write(true).open(&to) {
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        f => Some(f?.metadata()?),
+    };
+    // (it stays the file it is where it has other names as well, or is a
+    // device; and a link to nothing yet is the system's to follow)
+    if to.is_symlink() || there.as_ref().is_some_and(|m| !m.is_file() || m.nlink() > 1) {
+        return write_over(&to, text);
+    }
+    let part = to.with_file_name(format!(".ray-part-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let whole = || -> std::io::Result<Option<SystemTime>> {
+        let mut f = File::create_new(&part)?;
+        if let Some(was) = &there {
+            // (another's file in a folder shared: it would become ours)
+            let whose = |m: &Metadata| (m.uid(), m.gid());
+            let now = f.metadata()?;
+            if whose(&now) != whose(was) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if now.mode() != was.mode() {
+                f.set_permissions(was.permissions())?;
+            }
+        }
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&part, &to)?;
+        // (and that it is there now, too)
+        let _ = to.parent().map(File::open).and_then(Result::ok).map(|d| d.sync_all());
+        Ok(f.metadata()?.modified().ok())
+    };
+    match whole() {
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            // (the folder may not be written, but the file may)
+            match e.kind() {
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::ResourceBusy if there.is_some() => write_over(&to, text),
+                _ => Err(e),
+            }
+        }
+        done => done,
+    }
+}
+
+/// `write_whole` where the file is to be written in place: what it held is
+/// put back if that fails.
+fn write_over(to: &Path, text: &str) -> std::io::Result<Option<SystemTime>> {
+    let was = if to.is_file() { std::fs::read(to).ok() } else { None };
+    let write = |bytes: &[u8]| {
+        let mut f = File::create(to)?;
+        f.write_all(bytes)?;
+        let m = f.metadata()?;
+        if m.is_file() {
+            f.sync_all()?;
+        }
+        Ok(m.modified().ok())
+    };
+    write(text.as_bytes()).inspect_err(|_| {
+        if let Some(was) = &was {
+            let _ = write(was);
+        }
+    })
 }
 
 /// The node of scene `d` at `sub` of its object `top`.
@@ -746,6 +842,81 @@ pub fn label(n: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A folder for the test `what`, with one in it that may not be written.
+    fn folders(what: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ray-write-{}-{what}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("shut")).unwrap();
+        (dir.clone(), dir.join("shut"))
+    }
+
+    fn may(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A save that fails half way (a full disk: here a program that may write
+    /// files of 8 KB at most) leaves the file with what it held.
+    #[test]
+    fn a_save_that_fails_leaves_the_file() {
+        const IN: &str = "RAY_TEST_FULL_DISK";
+        if let Some(dir) = std::env::var_os(IN).map(std::path::PathBuf::from) {
+            // (this test again, as that program)
+            for f in ["scene.json", "shut/scene.json", "new.json"] {
+                assert!(write_whole(&dir.join(f), &"x".repeat(100_000)).is_err(), "{f}");
+            }
+            return;
+        }
+        let (dir, shut) = folders("full");
+        for d in [&dir, &shut] {
+            std::fs::write(d.join("scene.json"), "as it was").unwrap();
+        }
+        may(&shut, 0o555);
+        let limited = "trap '' XFSZ; ulimit -f 8; exec \"$0\" --exact ui::doc::tests::a_save_that_fails_leaves_the_file";
+        let out = std::process::Command::new("bash").args(["-c", limited]).arg(std::env::current_exe().unwrap()).env(IN, &dir).output().unwrap();
+        may(&shut, 0o755);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        for d in [&dir, &shut] {
+            assert_eq!(std::fs::read_to_string(d.join("scene.json")).unwrap(), "as it was", "{}", d.display());
+        }
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["scene.json", "shut"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What a file is stays as it is when it is saved: who may read it, a
+    /// link to it, its other names; one that may not be written is not.
+    #[test]
+    fn a_file_saved_is_the_file_it_was() {
+        let (dir, shut) = folders("same");
+        let at = |n: &str| dir.join(n);
+        let read = |n: &str| std::fs::read_to_string(at(n)).unwrap();
+        for f in ["own.json", "linked.json", "two.json", "locked.json", "shut/in.json"] {
+            std::fs::write(at(f), "before").unwrap();
+        }
+        may(&at("own.json"), 0o600);
+        may(&at("locked.json"), 0o444);
+        std::os::unix::fs::symlink("linked.json", at("link.json")).unwrap();
+        std::os::unix::fs::symlink("not yet.json", at("to nothing.json")).unwrap();
+        std::fs::hard_link(at("two.json"), at("two again.json")).unwrap();
+        may(&shut, 0o555);
+        let root = std::fs::write(shut.join("root"), "").is_ok();
+        for f in ["own.json", "link.json", "to nothing.json", "two.json", "shut/in.json", "new.json"] {
+            let time = write_whole(&at(f), "after").unwrap();
+            assert_eq!(read(f), "after", "{f}");
+            assert_eq!(time, std::fs::metadata(at(f)).unwrap().modified().ok(), "{f}");
+        }
+        assert_eq!(std::fs::metadata(at("own.json")).unwrap().mode() & 0o777, 0o600);
+        assert!(at("link.json").is_symlink() && read("linked.json") == "after");
+        assert!(at("to nothing.json").is_symlink() && read("not yet.json") == "after");
+        assert_eq!(read("two again.json"), "after");
+        assert!(root || (write_whole(&at("locked.json"), "after").is_err() && read("locked.json") == "before"));
+        may(&shut, 0o755);
+        assert!(std::fs::read_dir(&dir).unwrap().chain(std::fs::read_dir(&shut).unwrap()).flatten().all(|e| !e.file_name().to_string_lossy().starts_with('.')), "no parts left behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// Every change gives the document a new version, and no two documents
     /// ever share one (a scene opened after another at version 1 was taken
@@ -821,9 +992,10 @@ mod tests {
         let first = d.v.clone();
         let both = Selection::of(vec![(0, vec![]), (1, vec![])]);
         for x in 1..4 {
-            let mut v = d.v.clone();
-            v["objects"][0]["position"] = json!([x, 0, 0]);
-            d.put_more("move 2 objects".into(), v, &both);
+            d.frame(None, &both);
+            d.again_of("move 2 objects".into(), &both);
+            d.v["objects"][0]["position"] = json!([x, 0, 0]);
+            d.touch();
         }
         let moved = d.v.clone();
         let mut v = d.v.clone();
@@ -996,5 +1168,99 @@ mod tests {
         set(&mut d, 0, "radius", json!(9));
         d.frame(None, &at(1));
         assert_eq!(d.undo(&s).unwrap().sel, None);
+    }
+
+    /// An edit from outside (an assistant's, over the control socket) while
+    /// the user has hold of a slider or a field is a step of its own: what
+    /// the user does next is not taken back with it.
+    #[test]
+    fn an_edit_from_outside_is_a_step_of_its_own() {
+        let s = Settings::default();
+        let none = Selection::None;
+        for theirs in ["size", "radius"] {
+            let mut d = ball_and_box();
+            // (a slider held, not moved yet)
+            d.frame(Some(1), &none);
+            d.checkpoint(true);
+            d.node_mut(0, &[]).unwrap()[theirs] = json!(7);
+            d.touch();
+            // (of another thing, and of the same)
+            set(&mut d, 0, "radius", json!(2));
+            set(&mut d, 0, "radius", json!(3));
+            d.undo(&s).unwrap();
+            assert_eq!(d.node(0, &[]).unwrap()[theirs], json!(7), "the edit from outside stays");
+            d.undo(&s).unwrap();
+            assert_eq!(d.v, ball_and_box().v);
+            assert!(!d.can_undo());
+        }
+    }
+
+    /// The menu names the step that is there now: a look's slider, undone,
+    /// and another one leave the scene and the number of steps as they were.
+    #[test]
+    fn the_steps_name_is_not_an_old_one() {
+        let s = Settings::default();
+        let mut d = ball_and_box();
+        d.picture("exposure", s);
+        assert_eq!(d.undo_name().as_deref(), Some("exposure"));
+        d.undo(&s).unwrap();
+        d.picture("warmth", s);
+        assert_eq!(d.undo_name().as_deref(), Some("warmth"));
+    }
+
+    /// Undo of a part's Duplicate selects the part again, also where the one
+    /// that then stands in the copy's place looks just like it.
+    #[test]
+    fn undo_of_a_parts_copy_selects_the_part() {
+        let at = |sub: usize| Selection::Node { top: 0, sub: vec![sub] };
+        let mut d = Doc::new(json!({ "objects": [{ "type": "union", "children": [{ "type": "box" }, { "type": "box", "size": [2, 2, 2] }] }] }));
+        d.frame(None, &at(0));
+        let copy = d.duplicate(&at(0), [0.0; 3]);
+        assert_eq!(copy, at(1));
+        d.frame(None, &copy);
+        assert_eq!(d.undo(&Settings::default()).unwrap().sel, Some(at(0)));
+    }
+
+    /// A nudge key that repeats is one step for each object it moves, though
+    /// two have the same name.
+    #[test]
+    fn a_run_of_nudges_is_a_step() {
+        let s = Settings::default();
+        let mut d = Doc::new(json!({ "objects": [{ "type": "box", "name": "crate" }, { "type": "box", "name": "crate" }] }));
+        let before = d.v.clone();
+        for top in [0, 0, 0, 1, 1] {
+            d.frame(None, &Selection::Node { top, sub: vec![] });
+            d.again("move crate".into());
+            let y = d.node(top, &[]).unwrap()["position"][1].as_f64().unwrap_or(0.0);
+            d.node_mut(top, &[]).unwrap()["position"] = json!([0.0, y + 1.0, 0.0]);
+            d.touch();
+        }
+        assert_eq!(d.undo(&s).unwrap().what, "move crate");
+        assert_eq!((&d.objects()[0]["position"], d.objects()[1].get("position")), (&json!([0.0, 3.0, 0.0]), None));
+        d.undo(&s).unwrap();
+        assert!(d.v == before && !d.can_undo() && !d.dirty);
+    }
+
+    /// What a press of a nudge key that repeats takes of the history, in the
+    /// largest scene there is: `cargo test --release how_long_a_nudge -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_nudge_takes() {
+        let v: Value = serde_json::from_str(&std::fs::read_to_string("saves/bonsai.json").unwrap()).unwrap();
+        for top in [0, v["objects"].as_array().unwrap().len() - 1] {
+            let mut d = Doc::new(v.clone());
+            let mut ms: Vec<f64> = (0..60)
+                .map(|i| {
+                    let t = Instant::now();
+                    d.again("move it".into());
+                    d.node_mut(top, &[]).unwrap()["position"] = json!([0.0, i as f64 * 0.1, 0.0]);
+                    d.touch();
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .collect();
+            assert_eq!(undone(&mut d).len(), 1);
+            ms.sort_by(f64::total_cmp);
+            eprintln!("object {top}: a repeat takes {:.2} ms (the median of 60; the most {:.2})", ms[30], ms[59]);
+        }
     }
 }
