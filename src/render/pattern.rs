@@ -1146,9 +1146,11 @@ mod tests {
         };
         let soft = [(tex::CELLS, 0.0, 0.4), (tex::CELLS, 1.0, 0.2), (tex::CRACKS, 0.0, 0.1), (tex::CRACKS, -2.0, 1.0), (tex::NOISE, -2.0, 2.0), (tex::SPOTS, -3.0, 1.0), (tex::STRIPES, 1.0, 1.0), (tex::WAVES, 0.0, 4.0)];
         let coat = |kind: i32, warp: f32, sharp: f32| serde_json::json!({ "color": [0.85, 0.8, 0.7], "color2": [0.1, 0.15, 0.3], "texture": name(kind), "warp": warp, "sharpness": sharp });
+        // (not 0.5 thick: a quarter of a cell inside such a face, where the
+        // windows' numbers are taken, is the border of two)
         let walls = [
-            serde_json::json!({ "type": "box", "size": [0.5, 14, 400], "position": [-9, 7, -190], "material": coat(tex::WINDOWS, 0.0, 0.1) }),
-            serde_json::json!({ "type": "box", "size": [0.5, 14, 400], "position": [9, 7, -190], "material": coat(tex::WINDOWS, 0.0, 0.3) }),
+            serde_json::json!({ "type": "box", "size": [0.8, 14, 400], "position": [-9, 7, -190], "material": coat(tex::WINDOWS, 0.0, 0.1) }),
+            serde_json::json!({ "type": "box", "size": [0.8, 14, 400], "position": [9, 7, -190], "material": coat(tex::WINDOWS, 0.0, 0.3) }),
             serde_json::json!({ "type": "cylinder", "radius": 1.25, "height": 5, "position": [-4, 2.5, -9], "material": coat(tex::RIPPLES, 0.5, 1.0) }),
             serde_json::json!({ "type": "cylinder", "radius": 1.25, "height": 5, "position": [5, 2.5, -60], "material": coat(tex::RIPPLES, 1.0, 2.0) }),
         ];
