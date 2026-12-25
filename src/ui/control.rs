@@ -283,7 +283,7 @@ impl App {
             }})),
             "save" => {
                 match a.get("path").and_then(Value::as_str) {
-                    Some(p) => self.save_as(p.into())?,
+                    Some(p) => self.save_as(p.into(), a.get("replace").and_then(Value::as_bool).unwrap_or(false))?,
                     None => self.save()?,
                 }
                 Ok(json!({"saved": self.path.display().to_string(), "dirty": self.doc.dirty}))
@@ -318,7 +318,9 @@ impl App {
             }
             "open" => {
                 let p = a.get("path").and_then(Value::as_str).ok_or("open needs a path")?;
-                self.open(p.into())?;
+                // (said on screen too: whoever sits there may do something
+                // about it)
+                self.open(p.into()).inspect_err(|e| self.desk.toasts.push(&format!("open failed: {e}")))?;
                 // (a browser open over the last scene: done with, and a Save
                 // as would offer that scene's name for this one)
                 self.file_dialog = None;
