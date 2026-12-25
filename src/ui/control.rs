@@ -1196,16 +1196,22 @@ impl App {
             return Err(format!("{} points: 1 to {MOST}", at.len()));
         }
         let y = |h: Option<f32>| h.map(|h| (h as f64 * 1e4).round() / 1e4 + 0.0);
+        let end = Instant::now() + RAYS_ALL;
+        let short = |got: usize| if got < at.len() { Err(format!("no time here for more than {got} of the {} points: ask for so many at once", at.len())) } else { Ok(()) };
         let objs = self.doc.objects();
         if only.is_some() {
             let i = find(objs, only)?;
-            let s = Solids::new(&self.scene, objs.len());
+            let mut s = Solids::new(&self.scene, objs.len());
+            s.until = Some(end);
             if !s.solid(i) {
                 return Err(format!("{}: nothing solid of it", look::name_of(objs, i)));
             }
-            return Ok(json!({ "object": look::name_of(objs, i), "heights": s.heights(i, &at).into_iter().map(y).collect::<Vec<_>>() }));
+            let heights: Vec<Option<f64>> = s.heights(i, &at).into_iter().map(y).collect();
+            short(heights.len())?;
+            return Ok(json!({ "object": look::name_of(objs, i), "heights": heights }));
         }
-        let hits: Vec<Option<Pick>> = at.iter().map(|p| self.cast(Vec3::new(p[0], 900.0, p[1]), Vec3::new(0.0, -1.0, 0.0))).collect();
+        let hits: Vec<Option<Pick>> = at.iter().enumerate().take_while(|(i, _)| *i == 0 || Instant::now() < end).map(|(_, p)| self.cast(Vec3::new(p[0], 900.0, p[1]), Vec3::new(0.0, -1.0, 0.0))).collect();
+        short(hits.len())?;
         let names: Vec<Option<String>> = hits.iter().map(|p| self.scene.objects.get(p.as_ref()?.object as usize).map(|o| look::name_of(objs, o.doc_index))).collect();
         let mut out = json!({ "heights": hits.iter().map(|p| y(p.as_ref().map(|p| p.point.y))).collect::<Vec<_>>() });
         // (all on one, as a rule the ground: its name once)
@@ -1267,6 +1273,8 @@ fn merge(v: &mut Value, set: &Value) -> Result<(), String> {
 /// put, and all those of one call (as Set down may).
 const PLACE_ONE: Duration = Duration::from_millis(250);
 const PLACE_ALL: Duration = Duration::from_secs(2);
+/// And for the heights at many points.
+const RAYS_ALL: Duration = Duration::from_secs(1);
 
 /// What a screenshot is asked with when it is to be from elsewhere.
 /// (Or of a height: the window has a shape of its own.)

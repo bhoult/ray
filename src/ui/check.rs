@@ -699,6 +699,16 @@ mod tests {
                 }
             }
             println!("   placed: {:.2} s at most ({}), {about} only about; {} went up over 5 cm: {}", slow.0, name_in(&now.doc, slow.1), moved.len(), moved.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
+            // (and the heights of each at 200 places, for which it waits too)
+            let mut slow = (0.0f32, 0);
+            for i in (0..n).filter(|&i| ends_somewhere(&solids, i)) {
+                let b = solids.bounds(i).unwrap();
+                let at: Vec<[f32; 2]> = (0..200).map(|k| [b.min.x + b.size().x * ((k % 20) as f32 + 0.5) / 20.0, b.min.z + b.size().z * ((k / 20) as f32 + 0.5) / 10.0]).collect();
+                let (s, t) = (Solids::new(&now.scene, n), Instant::now());
+                s.heights(i, &at);
+                slow = if t.elapsed().as_secs_f32() > slow.0 { (t.elapsed().as_secs_f32(), i) } else { slow };
+            }
+            println!("   heights at 200 places: {:.2} s at most ({})", slow.0, name_in(&now.doc, slow.1));
             // (and its picture, from its own camera and views)
             let ask = Ask { of: vec![], within: Duration::from_secs(20), cam: crate::start_camera(&now.scene) };
             let t = Instant::now();

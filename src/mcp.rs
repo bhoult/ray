@@ -101,7 +101,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "add_objects",
-            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, what each touches, and what floats or has sunk in.",
+            "Add many objects at once (a list of scene nodes, each as add_object takes it, \"place\" too: on one before it in the list if need be). One undo step; one wrong node refuses them all, saying which and why. Returns the first new index, where the placed ones went, what each touches, and what floats or has sunk in. The first is then the selected object.",
             json!({"type": "object", "properties": {"nodes": {"type": "array", "items": {"type": "object"}}}, "required": ["nodes"]}),
             "add_many",
         ),
@@ -170,7 +170,7 @@ fn tools() -> Vec<(&'static str, &'static str, Value, &'static str)> {
         ),
         (
             "check_scene",
-            "What is wrong with the scene, measured: what floats just above what it was to stand on, has sunk into something, is hidden inside another object, shows black or burnt out, or could not be compiled; each with the move that puts it right. What is meant to be sunk in what is below it (a rock in the ground) is passed over once it is locked: true. Notes: what hangs in the air, what neither the camera nor a saved view sees.",
+            "What is wrong with the scene, measured: what floats just above what it was to stand on, has sunk into something, is hidden inside another object, shows black or burnt out, or could not be compiled; each with the move that puts it right. What is meant to be sunk in what is below it (a rock in the ground) is passed over once it is locked: true (nor does it fall or can it be dragged then). Notes: what hangs in the air, what neither the camera nor a saved view sees.",
             json!({"type": "object", "properties": {"objects": {"type": "array", "items": {"oneOf": [{"type": "integer"}, {"type": "string"}]}, "description": "Only these (default: all)."}, "timeout": {"type": "number", "description": "Seconds at most (default 8)."}}}),
             "check",
         ),

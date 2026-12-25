@@ -844,7 +844,8 @@ impl<'a> Solids<'a> {
     }
 
     /// How high its upper side is at these places (x, z), whatever is over it;
-    /// none where there is nothing of it.
+    /// none where there is nothing of it. Fewer than asked for: the time was
+    /// up (eight at least).
     pub fn heights(&self, top: usize, at: &[[f32; 2]]) -> Vec<Option<f32>> {
         let Some(b) = self.bounds(top) else { return vec![None; at.len()] };
         let end = |y: f32, none: f32| if y.is_finite() { y } else { none };
@@ -852,6 +853,9 @@ impl<'a> Solids<'a> {
         let mut out = Vec::with_capacity(at.len());
         query(self.scene, &self.s, |ctx, regs| {
             for eight in at.chunks(8) {
+                if !out.is_empty() && self.late() {
+                    break;
+                }
                 let mut y = [Some(from); 8];
                 // (again from just above it: from far up the numbers are coarse)
                 for _ in 0..2 {
@@ -1155,6 +1159,9 @@ mod tests {
             assert!(h.is_some_and(|h| h >= t.min_h - 0.01 && h <= t.max_h + 0.01), "{h:?}");
         }
         assert_eq!(s.heights(3, &[[0.0, 0.0]]), [None]);
+        // (the window waits for these: no longer than it is given)
+        let s = Solids { until: Some(Instant::now() - std::time::Duration::from_millis(1)), ..s };
+        assert_eq!((s.heights(0, &[[0.0, 0.0]; 20]).len(), s.heights(0, &[[0.0, 0.0]; 3]).len()), (8, 3));
     }
 
     #[test]
