@@ -4,6 +4,7 @@
 //! synthesizer that runs on the scene's clock, a frame of the video at a
 //! time.
 
+use super::game::Game;
 use super::physics::{Heard, Other};
 use super::{App, emitter};
 use crate::audio::family::Family;
@@ -28,6 +29,9 @@ const TRACK_VOLUME: f32 = 0.55;
 /// or, a good deal softer than before, after `ECHO`.
 const AGAIN: f64 = 0.07;
 const ECHO: f64 = 0.3;
+/// What stands fast does not muffle a blow on itself by what of it is as near
+/// as this to the blow (metres).
+const STRUCK: f32 = 0.6;
 /// Blows heard a frame, and a second, at most (the loudest of them).
 const BLOWS_A_FRAME: usize = 8;
 const BLOWS_A_SECOND: f32 = 45.0;
@@ -55,8 +59,10 @@ impl Ears {
     /// How far something stands between them and `p`, 0..1: the share of
     /// eight ways there, to points about it, that something is in, as much
     /// as it is large (a post hardly hides a sound). `not` are the objects
-    /// the sound is of.
-    pub fn wall(&self, ctx: &Ctx, regs: &mut Regs, p: Vec3, not: &[usize]) -> f32 {
+    /// the sound is of; and of `near` only what is farther than that from
+    /// `p` is in the way: a house's walls are, not the floor or the wall of
+    /// it that was struck.
+    pub fn wall(&self, ctx: &Ctx, regs: &mut Regs, p: Vec3, not: &[usize], near: (&[usize], f32)) -> f32 {
         let d = p - self.at;
         let (far, about) = (d.length(), 0.15 * self.near);
         // (what is as near as that is beside it)
@@ -78,14 +84,16 @@ impl Ears {
         let o = V8::splat(self.at);
         let ray = Ray::new(o, o - V8::splat(ctx.anchor), V8::new(lanes(|v| v.x), lanes(|v| v.y), lanes(|v| v.z)), I8::splat(-1));
         let hit = intersect(ctx, regs, &ray, F8::splat(end), M8::all_true(), 1e-3);
-        let in_it = |o: i32| {
-            let Some(o) = usize::try_from(o).ok().and_then(|o| ctx.scene.objects.get(o)) else { return 0.0 };
+        let (who, t) = (hit.obj.to_array(), hit.t.to_array());
+        let in_it = |i: usize| {
+            let Some(o) = usize::try_from(who[i]).ok().and_then(|o| ctx.scene.objects.get(o)) else { return 0.0 };
             // (as broad as it is the other way than along: a post is thin)
             let s = o.aabb.size();
             let broad = s.x.max(s.y).min(s.x.min(s.y).max(s.z));
-            if not.contains(&o.doc_index) || o.ghost { 0.0 } else { (broad / (0.5 * self.near)).min(1.0) }
+            let its_own = not.contains(&o.doc_index) || near.0.contains(&o.doc_index) && (self.at + ways[i] * t[i] - p).length() < near.1;
+            if its_own || o.ghost { 0.0 } else { (broad / (0.5 * self.near)).min(1.0) }
         };
-        hit.obj.to_array().map(in_it).iter().sum::<f32>() / 8.0
+        (0..8).map(in_it).sum::<f32>() / 8.0
     }
 }
 
@@ -154,7 +162,7 @@ impl Score {
     pub fn physics(&mut self, scene: &Scene, heard: &Heard, now: f64, dt: f32, ears: &Ears, out: &mut Vec<Cmd>) -> [Rub; RUBS] {
         // (what is between: looked at only for what is heard)
         let s = Settings::default();
-        let wall = |p: Vec3, not: &[usize]| query(scene, &s, |ctx, regs| ears.wall(ctx, regs, p, not));
+        let wall = |p: Vec3, not: &[usize], struck: Option<usize>| query(scene, &s, |ctx, regs| ears.wall(ctx, regs, p, not, (struck.as_slice(), STRUCK * ears.near)));
         self.lately = (self.lately - dt * BLOWS_A_SECOND).max(0.0);
         self.wet_lately = (self.wet_lately - dt * SPLASHES_A_SECOND).max(0.0);
         if self.last.len() > 512 {
@@ -185,12 +193,12 @@ impl Score {
             self.last.insert(key, (t, f));
             self.lately += 1.0;
             left -= 1;
-            let other = match b.b {
-                Other::Body(o) => o,
-                Other::Fixed(i) => scene.objects.get(i as usize).map_or(b.a, |o| o.doc_index),
-                Other::Walker => b.a,
+            let (other, struck) = match b.b {
+                Other::Body(o) => (o, None),
+                Other::Fixed(i) => (b.a, scene.objects.get(i as usize).map(|o| o.doc_index)),
+                Other::Walker => (b.a, None),
             };
-            place.wall = wall(b.at, &[b.a, other]);
+            place.wall = wall(b.at, &[b.a, other], struck);
             let part = part_of(scene, b.a, b.at);
             if let Some(o) = part
                 && liquid(scene, o, b.at)
@@ -222,7 +230,7 @@ impl Score {
             }
             self.wet_lately += 1.0;
             // (what splashes does not hide its own splash)
-            place.wall = wall(s.at, &[s.a]);
+            place.wall = wall(s.at, &[s.a], None);
             // (what is in the water already only stirs it)
             let k = if s.enters { 1.0 } else { 0.3 };
             out.push(Cmd::Play(Sound::Splash { size: s.size, speed: s.v }, Place { gain: place.gain * k, ..place }, s.t));
@@ -246,7 +254,7 @@ impl Score {
         for (top, at, mut r) in rubs {
             let have = self.rubbing.iter().position(|r| *r == Some(top)).or_else(|| self.rubbing.iter().position(Option::is_none));
             if let Some(i) = have {
-                r.wall = wall(at, &[top]);
+                r.wall = wall(at, &[top], None);
                 (self.rubbing[i], out[i]) = (Some(top), r);
             }
         }
@@ -300,14 +308,45 @@ impl Track {
 
 /// The walker as it was a frame ago.
 #[derive(Clone, Copy, Default)]
-struct Walk {
+pub(super) struct Walk {
     grounded: bool,
     wet: bool,
     down: f64,
-    feet: [f64; 3],
+    /// how far it had gone on its feet (Game::walked)
+    walked: f64,
     /// metres (a person's) since the last step, seconds since the last stroke
     since_step: f64,
     since_stroke: f64,
+}
+
+impl Walk {
+    /// As `g` is, its next step still to come.
+    pub(super) fn of(g: &Game) -> Walk {
+        Walk { grounded: g.grounded, wet: g.wet > 0.02, down: 0.0, walked: g.walked, since_step: 0.0, since_stroke: 0.0 }
+    }
+
+    /// As `g` is a frame later, and how hard a foot has come down meanwhile
+    /// (0..1), if one has.
+    pub(super) fn next(&self, g: &Game) -> (Walk, Option<f64>) {
+        let tall = g.height / super::game::HUMAN;
+        let across = g.vel[0].hypot(g.vel[2]) / tall;
+        let mut walk = Walk { down: -g.vel[1] / tall, since_step: self.since_step, since_stroke: self.since_stroke, ..Walk::of(g) };
+        if !g.grounded {
+            return (walk, None);
+        }
+        // (what it has walked, not what it tries to: into a wall, nothing;
+        // nor what it was carried along by what it stands on)
+        walk.since_step += ((g.walked - self.walked) / tall).clamp(0.0, 2.0);
+        let step = if !self.grounded && self.down > 1.0 {
+            Some((0.35 + self.down / 12.0).min(1.0))
+        } else {
+            (walk.since_step > (0.5 + 0.2 * across).min(1.7)).then_some((0.22 + across / 14.0).min(0.7))
+        };
+        if step.is_some() {
+            walk.since_step = 0.0;
+        }
+        (walk, step)
+    }
 }
 
 /// Whether a walker that was `was` a frame ago, now `grounded` or `wet`, has
@@ -320,6 +359,15 @@ fn plunges(was: &Walk, grounded: bool, wet: bool) -> bool {
 /// whatever was held when that ended.
 fn gun_charge(playing: bool, gun: Option<f64>, now: f64) -> f32 {
     gun.filter(|_| playing).map_or(0.0, |t0| ((now - t0) as f32 / super::physics::GUN_CHARGE).clamp(0.02, 1.0))
+}
+
+/// Something that burns: where, how large, which of the document's objects
+/// it is made of, and how far those reach about there as a part of it.
+struct Fire {
+    at: Vec3,
+    size: f32,
+    of: Vec<usize>,
+    reach: f32,
 }
 
 /// The directions the place is felt out in: is it open to the sky, or a room?
@@ -342,9 +390,9 @@ pub struct State {
     /// how far the place goes, direction by direction (infinite: the sky)
     reach: [f32; ROUND],
     ray: usize,
-    /// burning things (where, how big), whether anything grows here, and of
+    /// burning things, whether anything grows here, and of
     /// which scene that is and when it was looked up
-    fires: Vec<(Vec3, f32)>,
+    fires: Vec<Fire>,
     green: bool,
     /// how far something stands before each fire heard
     fire_wall: [f32; FIRES],
@@ -398,7 +446,7 @@ impl State {
 /// Things on fire, by their names and that they glow: "campfire", "flame"
 /// (a fractal flame is a volume and no fire), "torch"; and whether anything
 /// grows here.
-fn look(scene: &Scene) -> (Vec<(Vec3, f32)>, bool) {
+fn look(scene: &Scene) -> (Vec<Fire>, bool) {
     let has = |name: &str, words: &[&str]| {
         let n = name.to_lowercase();
         words.iter().any(|w| n.contains(w))
@@ -407,7 +455,7 @@ fn look(scene: &Scene) -> (Vec<(Vec3, f32)>, bool) {
     const GREEN: &[&str] = &["grass", "forest", "leaf", "leaves", "needles", "moss", "pine", "palm", "meadow", "bush"];
     let burns: Vec<bool> = scene.materials.iter().map(|m| has(&m.name, FIRE) && (m.emission.max_comp() > 0.0 || m.emission2.max_comp() > 0.0)).collect();
     let green = scene.materials.iter().any(|m| has(&m.name, GREEN));
-    let mut fires: Vec<(Vec3, f32)> = Vec::new();
+    let mut fires: Vec<Fire> = Vec::new();
     if burns.iter().any(|b| *b) {
         // (an emitter's sparks are of the fire, not fires)
         for o in scene.objects.iter().filter(|o| o.doc_index < emitter::BASE && o.aabb.is_finite()) {
@@ -419,14 +467,25 @@ fn look(scene: &Scene) -> (Vec<(Vec3, f32)>, bool) {
             if let Some(b) = b {
                 let (at, size) = ((b.min + b.max) * 0.5, b.size().max_comp());
                 // (one fire of the several tongues it is made of)
-                match fires.iter_mut().find(|f| (f.0 - at).length() < 1.0) {
-                    Some(f) => f.1 = f.1.max(size),
-                    None => fires.push((at, size)),
+                match fires.iter_mut().find(|f| (f.at - at).length() < 1.0) {
+                    Some(f) => {
+                        (f.size, f.reach) = (f.size.max(size), f.reach.max((f.at - at).length() + size));
+                        if !f.of.contains(&o.doc_index) {
+                            f.of.push(o.doc_index);
+                        }
+                    }
+                    None => fires.push(Fire { at, size, of: vec![o.doc_index], reach: size }),
                 }
             }
         }
     }
     (fires, green)
+}
+
+/// How far something stands between the ears and a fire (not the fire, nor
+/// the logs it burns on: it hid itself from whoever was small beside it).
+fn fire_wall(scene: &Scene, settings: &Settings, ears: &Ears, fire: &Fire) -> f32 {
+    query(scene, settings, |ctx, regs| ears.wall(ctx, regs, fire.at, &[], (&fire.of, fire.reach)))
 }
 
 impl App {
@@ -541,7 +600,7 @@ impl App {
         }
         beds.room = closed;
         let ears = Ears { at: cam.pos, right: cam.r, near };
-        let mut fires: Vec<(usize, Place)> = self.sound.fires.iter().map(|(at, size)| (ears.place(*at), size)).map(|(p, s)| Place { gain: p.gain * (s / 0.6).clamp(0.05, 1.5), ..p }).enumerate().collect();
+        let mut fires: Vec<(usize, Place)> = self.sound.fires.iter().map(|f| (ears.place(f.at), f.size)).map(|(p, s)| Place { gain: p.gain * (s / 0.6).clamp(0.05, 1.5), ..p }).enumerate().collect();
         fires.sort_by(|a, b| b.1.gain.total_cmp(&a.1.gain));
         fires.truncate(FIRES);
         // (the loudest, each keeping its place among them; what stands before
@@ -549,8 +608,7 @@ impl App {
         fires.sort_by_key(|f| f.0);
         let i = self.sound.ray % FIRES;
         if let Some((k, _)) = fires.get(i) {
-            let at = self.sound.fires[*k].0;
-            self.sound.fire_wall[i] = query(&self.scene, &self.settings, |ctx, regs| ears.wall(ctx, regs, at, &[]));
+            self.sound.fire_wall[i] = fire_wall(&self.scene, &self.settings, &ears, &self.sound.fires[*k]);
         }
         beds.fires = std::array::from_fn::<_, FIRES, _>(|i| fires.get(i).map_or(Place::default(), |f| Place { wall: self.sound.fire_wall[i], ..f.1 }));
         beds
@@ -585,20 +643,10 @@ impl App {
         // (its velocity is in its own frame, where up is y)
         let across = g.vel[0].hypot(g.vel[2]) / tall;
         let speed = (across * across + (g.vel[1] / tall).powi(2)).sqrt();
-        let was = self.sound.walk.unwrap_or(Walk { grounded: g.grounded, wet: g.wet > 0.02, feet: g.feet, ..Default::default() });
+        let was = self.sound.walk.unwrap_or_else(|| Walk::of(g));
         let wet = g.wet > 0.02;
-        let mut walk = Walk { grounded: g.grounded, wet, down: -g.vel[1] / tall, feet: g.feet, ..was };
-        let mut step = None;
-        if g.grounded {
-            // (what it has walked, not what it tries to: into a wall, nothing)
-            let moved = (g.feet[0] - was.feet[0]).hypot(g.feet[2] - was.feet[2]) / tall;
-            walk.since_step += moved.min(2.0);
-            if !was.grounded && was.down > 1.0 {
-                step = Some((0.35 + was.down / 12.0).min(1.0));
-            } else if walk.since_step > (0.5 + 0.2 * across).min(1.7) {
-                step = Some((0.22 + across / 14.0).min(0.7));
-            }
-        } else if was.grounded && g.vel[1] / tall > 1.5 && g.power == 0.0 {
+        let (mut walk, step) = was.next(g);
+        if !g.grounded && was.grounded && g.vel[1] / tall > 1.5 && g.power == 0.0 {
             out.push(Cmd::Play(Sound::Whoosh { force: 0.25 }, HERE, 0.0));
         }
         if (g.diving || (!g.grounded && wet)) && speed > 0.4 {
@@ -613,7 +661,6 @@ impl App {
             walk.since_stroke = 0.0;
         }
         if let Some(force) = step {
-            walk.since_step = 0.0;
             let down = Vec3::new(-up[0] as f32, -up[1] as f32, -up[2] as f32);
             let cam = self.view_cam();
             let family = pick_ray(&self.scene, &cam, &self.settings, cam.pos, down)
@@ -665,7 +712,7 @@ mod tests {
         assert_eq!(at(2, Vec3::new(3.0, 2.5, 0.0)), Family::Metal);
         assert_eq!(at(0, Vec3::ZERO), Family::Stone);
         let (fires, green) = look(&s);
-        assert!(fires.len() == 1 && (fires[0].0.z - 6.0).abs() < 0.1 && green, "{fires:?}");
+        assert!(fires.len() == 1 && (fires[0].at.z - 6.0).abs() < 0.1 && green, "{} fires", fires.len());
     }
 
     /// Farther is fainter, and to the right is right.
@@ -714,7 +761,7 @@ mod tests {
         ] });
         let s = Scene::from_value(&doc, &mut TerrainCache::default()).unwrap();
         let ears = Ears { at: Vec3::new(0.0, 1.6, 2.0), ..EARS };
-        let wall = |p: Vec3, not: &[usize]| query(&s, &Settings::default(), |ctx, regs| ears.wall(ctx, regs, p, not));
+        let wall = |p: Vec3, not: &[usize]| query(&s, &Settings::default(), |ctx, regs| ears.wall(ctx, regs, p, not, (&[], 0.0)));
         assert!(wall(Vec3::new(0.0, 0.0, -5.0), &[2, 0]) > 0.95, "{}", wall(Vec3::new(0.0, 0.0, -5.0), &[2, 0]));
         assert_eq!(wall(Vec3::new(0.0, 0.0, -1.0), &[2, 0]), 0.0, "in front of it");
         assert_eq!(wall(Vec3::new(0.0, 0.0, 1.0), &[]), 0.0, "on the floor at its feet");
@@ -728,7 +775,7 @@ mod tests {
         for far in [1.0, 3.0, 10.0, 60.0] {
             for near in [0.2, 1.0, 1.8] {
                 let ears = Ears { at: Vec3::new(0.0, 0.9 * near, 0.0), near, ..EARS };
-                let w = query(&open, &Settings::default(), |ctx, regs| ears.wall(ctx, regs, Vec3::new(0.3, 0.0, -far), &[5]));
+                let w = query(&open, &Settings::default(), |ctx, regs| ears.wall(ctx, regs, Vec3::new(0.3, 0.0, -far), &[5], (&[], 0.0)));
                 assert_eq!(w, 0.0, "{far} m off on the open floor, ears {near}");
             }
         }
@@ -743,6 +790,74 @@ mod tests {
         let far = Heard { blows: vec![Blow { a: 2, b: Other::Fixed(0), at: Vec3::new(0.0, 0.0, -5.0), v: 5.0, m: 20.0, t: 0.0 }], ..Default::default() };
         Score::default().physics(&s, &far, 0.0, 0.016, &ears, &mut out);
         assert!(out.len() == 2 && out.iter().all(|c| matches!(c, Cmd::Play(_, p, _) if p.wall > 0.95)), "{out:?}");
+    }
+
+    /// A fire does not muffle itself, however small the ears' owner: a ball
+    /// of it, or the night scene's camp fire among its logs; a wall before it
+    /// does.
+    #[test]
+    fn a_fire_is_not_in_its_own_way() {
+        let heard = |s: &Scene, ears: &Ears| {
+            let fires = look(s).0;
+            assert!(!fires.is_empty());
+            fire_wall(s, &Settings::default(), ears, &fires[0])
+        };
+        let s = scene();
+        let mut wrong = Vec::new();
+        for near in [0.2, 0.4, 1.0, 1.8] {
+            let w = heard(&s, &Ears { near, ..EARS });
+            if w > 0.0 {
+                wrong.push(format!("a ball of it, ears {near}: {w}"));
+            }
+        }
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/saves/night.json")).unwrap()).unwrap();
+        let night = Scene::from_value(&v, &mut TerrainCache::default()).unwrap();
+        let fire = look(&night).0[0].at;
+        for tall in [1.8, 1.2, 0.7, 0.3] {
+            for far in [1.5, 3.0, 6.0] {
+                let ears = Ears { at: Vec3::new(fire.x + far, 0.15 + 0.92 * tall, fire.z), near: tall / 1.8, ..EARS };
+                let w = heard(&night, &ears);
+                if w > 0.1 {
+                    wrong.push(format!("{tall} m tall, {far} m from the camp fire: {w:.2}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "how far each is behind itself:\n{}", wrong.join("\n"));
+        // (the same with a wall put up between)
+        let wall = serde_json::json!({ "type": "box", "size": [0.2, 6, 8], "position": [fire.x + 1.5, 3, fire.z] });
+        v["objects"].as_array_mut().unwrap().push(wall);
+        let night = Scene::from_value(&v, &mut TerrainCache::default()).unwrap();
+        let ears = Ears { at: Vec3::new(fire.x + 3.0, 1.6, fire.z), ..EARS };
+        assert!(heard(&night, &ears) > 0.95, "{}", heard(&night, &ears));
+    }
+
+    /// What falls on the floor of a house modelled as one object is muffled
+    /// by that one's walls to who stands outside, not to who is in there; and
+    /// neither a floor nor a wall muffles a blow on its own near side.
+    #[test]
+    fn a_house_muffles_what_falls_in_it() {
+        let part = |size: [f64; 3], at: [f64; 3]| serde_json::json!({ "type": "box", "size": size, "position": at });
+        let doc = serde_json::json!({ "objects": [
+            { "type": "plane" },
+            { "type": "union", "locked": true, "children": [part([8.0, 0.2, 8.0], [0.0, 0.1, 0.0]), part([8.0, 3.0, 0.2], [0.0, 1.5, 3.9]), part([8.0, 3.0, 0.2], [0.0, 1.5, -3.9]), part([0.2, 3.0, 8.0], [3.9, 1.5, 0.0]), part([0.2, 3.0, 8.0], [-3.9, 1.5, 0.0])] },
+            { "type": "box", "size": [0.4, 0.4, 0.4], "position": [0, 0.4, 0] }
+        ] });
+        let s = Scene::from_value(&doc, &mut TerrainCache::default()).unwrap();
+        assert_eq!(s.objects.len(), 3);
+        let heard = |ear: Vec3, at: Vec3| {
+            let mut out = Vec::new();
+            let heard = Heard { blows: vec![Blow { a: 2, b: Other::Fixed(1), at, v: 5.0, m: 20.0, t: 0.0 }], ..Default::default() };
+            Score::default().physics(&s, &heard, 0.0, 0.016, &Ears { at: ear, ..EARS }, &mut out);
+            let walls: Vec<f32> = out.iter().filter_map(|c| if let Cmd::Play(_, p, _) = c { Some(p.wall) } else { None }).collect();
+            assert!(walls.len() == 2 && walls[0] == walls[1], "{walls:?}");
+            walls[0]
+        };
+        let floor = Vec3::new(0.0, 0.2, 0.0);
+        assert!(heard(Vec3::new(0.0, 1.6, 8.0), floor) > 0.95, "outside: {}", heard(Vec3::new(0.0, 1.6, 8.0), floor));
+        for ear in [Vec3::new(0.0, 1.8, 3.0), Vec3::new(-3.0, 0.5, -3.0), Vec3::new(1.0, 2.8, 0.0)] {
+            assert_eq!(heard(ear, floor), 0.0, "in there, at {ear:?}");
+            assert_eq!(heard(ear, Vec3::new(3.8, 1.5, 0.5)), 0.0, "against its wall, from {ear:?}");
+        }
     }
 
     /// Two things that slide about as loud as each other keep their places

@@ -985,6 +985,38 @@ mod tests {
         assert!(p.at(1).z == z && p.compiled == compiled, "made heavy, it goes on from {z} to {}", p.at(1).z);
     }
 
+    /// Carried along by what it stands on it takes no steps; walking about
+    /// on that, as many as on the ground.
+    #[test]
+    fn it_takes_no_steps_where_it_is_carried() {
+        let count = |input: Input, fast: f32| {
+            let deck = json!({ "type": "box", "size": [40, 0.4, 40], "position": [0, 1.0, 0], "mass": 500, "gravity": false });
+            let mut p = Play::new(json!([floor(), deck]), [0.0, 1.2, 0.0], 1.8);
+            p.run(IDLE, 0.1);
+            let mut walk = super::super::sound::Walk::of(&p.g);
+            let mut steps = 0;
+            for _ in 0..180 {
+                if fast > 0.0 {
+                    if p.world.bodies.is_empty() {
+                        p.world.bodies.push(physics::body_of(&p.doc, 1).unwrap());
+                    }
+                    p.world.bodies[0].v = Vec3::new(fast, 0.0, 0.0);
+                }
+                p.frame(input, DT);
+                let (now, step) = walk.next(&p.g);
+                walk = now;
+                steps += step.is_some() as usize;
+            }
+            (steps, p.g.feet_world()[0])
+        };
+        let (idle, went) = count(IDLE, 2.0);
+        assert!(went > 4.0, "it should have been carried: {went} m");
+        assert_eq!(idle, 0, "steps, standing on what goes {went} m");
+        let (ground, _) = count(GO, 0.0);
+        let (deck, _) = count(GO, 2.0);
+        assert!(ground >= 6 && ground.abs_diff(deck) <= 1, "{ground} steps on the ground, {deck} on the deck");
+    }
+
     /// When game mode ends, what the walker was pushing is no longer being
     /// pushed: it slides to a stop like anything else.
     #[test]

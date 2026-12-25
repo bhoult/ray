@@ -190,6 +190,9 @@ pub struct Game {
     edge: f64,
     /// a jump was asked for in a frame of no time
     owed: bool,
+    /// how far it has gone on its own feet (metres across; not what it stood
+    /// on, with it): its steps are heard by that
+    pub walked: f64,
     /// it stepped up onto a ledge and is not yet over it: it stands, for so
     /// much further across, on its way there (level, unit)
     over: f64,
@@ -355,7 +358,7 @@ impl Game {
     pub fn stand(probe: &mut Probe, feet: D3, height: f64) -> Game {
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
         let grounded = ground(probe, feet, height);
-        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], early: 0.0, late: 0.0, edge: 0.0, owed: false, over: 0.0, onto: [0.0; 3], ease: [0.0; 2], lifted: 0.0, rising: 0.0, against: Vec::new() }
+        Game { feet, vel: [0.0; 3], height, grounded, jetting: false, power: 0.0, lift: 0.0, lean: 0.0, diving: false, wet: 0.0, climbing: false, climb_from: 0.0, climb_spent: false, since: Instant::now(), frame: None, turn: None, still: None, resting: false, on: None, carried: [0.0; 3], early: 0.0, late: 0.0, edge: 0.0, owed: false, walked: 0.0, over: 0.0, onto: [0.0; 3], ease: [0.0; 2], lifted: 0.0, rising: 0.0, against: Vec::new() }
     }
 
     /// The world changed under it (the scene: an edit, something moving;
@@ -616,6 +619,9 @@ impl Game {
         let (from, stood) = (self.feet, self.grounded);
         self.lifted = 0.0;
         self.advance(probe, look, input, dt, gravity, water);
+        if stood && self.grounded && self.turn.is_none() {
+            self.walked += (self.feet[0] - from[0]).hypot(self.feet[2] - from[2]);
+        }
         // (walking, the eye's rise does not change all at once: over the
         // edge of a step, or where a slope begins, its feet's does. On a
         // slope it soon goes as they do, no way behind)
